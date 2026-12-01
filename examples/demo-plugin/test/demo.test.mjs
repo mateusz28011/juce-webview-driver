@@ -7,11 +7,10 @@
  * parameter in C++, and the window as the OS compositor draws it.
  */
 import { test, after } from 'node:test';
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 // Inside this repo the client is imported from the checkout. In your own project:
 //   import { connect, expect } from 'juce-webview-driver';
 import { connect, expect } from '../../../tools/e2e.mjs';
+import { checkMeterRows, readMeterRows } from './meter-pixels.mjs';
 
 const page = await connect({ timeout: 5000, activate: 'WebView Driver Demo' }).catch((e) => {
   throw new Error(`Could not reach the demo. Is the Debug standalone running? (${e.message})`);
@@ -40,10 +39,18 @@ test('a native screenshot captures the WebGL meter', async (t) => {
   if (!(await page.capabilities()).screenshotAvailable)
     return t.skip('native screenshots are not available on this platform');
 
+  // A known gain, so the screenshot has a known picture: the teal bar fills the
+  // left quarter, the dark track the rest.
+  const gain = 0.25;
+  await page.backend('setGain', gain);
+  await expect(page.getByTestId('gain-value')).toHaveText('0.25');
   // The meter really drew with WebGL (a null context would leave it blank).
   await expect(page.locator('[data-testid=meter][data-rendered=true]')).toHaveCount(1);
+  const box = await page.evaluate(`(() => { const r = document.querySelector('[data-testid=meter]').getBoundingClientRect(); return { w: r.width, h: r.height }; })()`);
   const png = await page.getByTestId('meter').screenshot();
 
-  assert.ok(fs.statSync(png).size > 0, `screenshot written to ${png}`);
   t.diagnostic(`meter screenshot: ${png}`);
+  // data-rendered only says the page called WebGL. The pixels say the capture saw
+  // it: a blank PNG or a crop of the wrong region fails here.
+  checkMeterRows(await readMeterRows(page, png), { gain, box });
 });
