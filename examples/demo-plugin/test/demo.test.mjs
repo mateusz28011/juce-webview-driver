@@ -40,7 +40,7 @@ test('a native screenshot captures the WebGL meter', async (t) => {
     return t.skip('native screenshots are not available on this platform');
 
   // A known gain, so the screenshot has a known picture: the teal bar fills the
-  // 60% of the width, the dark track the rest. Not the 0.25 the previous test
+  // left 60% of the width, the dark track the rest. Not the 0.25 the previous test
   // left behind, so setGain really changes the meter.
   const gain = 0.6;
   await page.backend('setGain', gain);
