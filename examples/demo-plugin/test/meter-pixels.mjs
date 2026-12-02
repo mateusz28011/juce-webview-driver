@@ -20,7 +20,8 @@ export const ROWS = [0.15, 0.5, 0.85];
 // through the display's colour space, so classify by shape, not by exact values.
 // Both are opaque: a transparent pixel is not the meter, whatever its RGB says.
 const isBar = (r, g, b, a) => a > 250 && g > 150 && b > 120 && r < 130 && g - r > 80;
-const isTrack = (r, g, b, a) => a > 250 && Math.max(r, g, b) < 70;
+// Dark, but not pure black: an empty or failed capture is black, the track is not.
+const isTrack = (r, g, b, a) => a > 250 && Math.max(r, g, b) < 70 && Math.max(r, g, b) >= 12;
 
 /**
  * Throws unless every row in `rows` (RGBA bytes, sampled at ROWS) shows the bar
@@ -30,6 +31,10 @@ const isTrack = (r, g, b, a) => a > 250 && Math.max(r, g, b) < 70;
 export function checkMeterRows({ width, height, rows }, { gain, box, tolerance = 0.04 }) {
   if (!(width > 0 && height > 0)) throw new Error(`meter screenshot is empty (${width}x${height})`);
   if (rows.length !== ROWS.length) throw new Error(`got ${rows.length} pixel rows, expected ${ROWS.length}`);
+
+  // A native capture is at least 1 device px per CSS px: a thumbnail is no proof.
+  if (width < Math.floor(box.w * 0.9) || height < Math.floor(box.h * 0.9))
+    throw new Error(`screenshot is ${width}x${height}, too small for the ${box.w}x${box.h} meter`);
 
   // A crop of some other region rarely keeps the element's shape.
   const aspect = width / height, expectedAspect = box.w / box.h;
@@ -68,26 +73,27 @@ function checkRow(row, width, where, { gain, tolerance }) {
 /** Decode `pngPath` in the page and return { width, height, rows } for the ROWS. */
 export async function readMeterRows(page, pngPath) {
   const b64 = fs.readFileSync(pngPath).toString('base64');
-  // Ship the PNG in slices so no single eval request gets large.
-  await page.evaluate(`(window.__meterPng = '', true)`);
-  for (let i = 0; i < b64.length; i += 30000)
-    await page.evaluate(`(window.__meterPng += ${JSON.stringify(b64.slice(i, i + 30000))}, true)`);
-
-  await page.evaluate(`(() => {
-    window.__meterPx = null;
-    const bytes = Uint8Array.from(atob(window.__meterPng), (c) => c.charCodeAt(0));
-    createImageBitmap(new Blob([bytes], { type: 'image/png' })).then((bmp) => {
-      const c = document.createElement('canvas');
-      c.width = bmp.width; c.height = bmp.height;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(bmp, 0, 0);
-      const rows = ${JSON.stringify(ROWS)}.map((f) =>
-        Array.from(ctx.getImageData(0, Math.floor(bmp.height * f), bmp.width, 1).data));
-      window.__meterPx = JSON.stringify({ width: bmp.width, height: bmp.height, rows });
-    }).catch((e) => { window.__meterPx = JSON.stringify({ error: String(e) }); });
-    return true;
-  })()`);
   try {
+    // Ship the PNG in slices so no single eval request gets large.
+    await page.evaluate(`(window.__meterPng = '', true)`);
+    for (let i = 0; i < b64.length; i += 30000)
+      await page.evaluate(`(window.__meterPng += ${JSON.stringify(b64.slice(i, i + 30000))}, true)`);
+
+    await page.evaluate(`(() => {
+      window.__meterPx = null;
+      const bytes = Uint8Array.from(atob(window.__meterPng), (c) => c.charCodeAt(0));
+      createImageBitmap(new Blob([bytes], { type: 'image/png' })).then((bmp) => {
+        const c = document.createElement('canvas');
+        c.width = bmp.width; c.height = bmp.height;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(bmp, 0, 0);
+        const rows = ${JSON.stringify(ROWS)}.map((f) =>
+          Array.from(ctx.getImageData(0, Math.floor(bmp.height * f), bmp.width, 1).data));
+        window.__meterPx = JSON.stringify({ width: bmp.width, height: bmp.height, rows });
+        bmp.close();
+      }).catch((e) => { window.__meterPx = JSON.stringify({ error: String(e) }); });
+      return true;
+    })()`);
     await page.waitForFunction(`window.__meterPx !== null`);
     const result = JSON.parse(await page.readBig(`window.__meterPx`));
     if (result.error) throw new Error(`the page could not decode ${pngPath}: ${result.error}`);

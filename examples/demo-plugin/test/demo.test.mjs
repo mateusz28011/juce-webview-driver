@@ -40,10 +40,15 @@ test('a native screenshot captures the WebGL meter', async (t) => {
     return t.skip('native screenshots are not available on this platform');
 
   // A known gain, so the screenshot has a known picture: the teal bar fills the
-  // left quarter, the dark track the rest.
-  const gain = 0.25;
+  // 60% of the width, the dark track the rest. Not the 0.25 the previous test
+  // left behind, so setGain really changes the meter.
+  const gain = 0.6;
   await page.backend('setGain', gain);
-  await expect(page.getByTestId('gain-value')).toHaveText('0.25');
+  await expect(page.getByTestId('gain-value')).toHaveText('0.60');
+  // Two animation frames after the redraw, so the compositor has the new picture.
+  await page.evaluate(`(window.__frames = false, requestAnimationFrame(() => requestAnimationFrame(() => { window.__frames = true; })), true)`);
+  await page.waitForFunction(`window.__frames === true`);
+  await page.evaluate(`(delete window.__frames, true)`);
   // The meter really drew with WebGL (a null context would leave it blank).
   await expect(page.locator('[data-testid=meter][data-rendered=true]')).toHaveCount(1);
   const box = await page.evaluate(`(() => { const r = document.querySelector('[data-testid=meter]').getBoundingClientRect(); return { w: r.width, h: r.height }; })()`);

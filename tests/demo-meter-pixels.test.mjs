@@ -83,3 +83,12 @@ test('rejects rows of the wrong length or count', () => {
   assert.throws(() => checkMeterRows({ ...img, rows: [img.rows[0], img.rows[1].slice(4), img.rows[2]] }, { gain, box }), /bytes/);
   assert.throws(() => checkMeterRows({ ...img, rows: img.rows.slice(1) }, { gain, box }), /pixel rows/);
 });
+
+test('rejects a thumbnail with the right shape', () => {
+  assert.throws(() => checkMeterRows(image(40, 10, meter(gain)), { gain, box }), /too small/);
+});
+
+test('rejects a pure black track', () => {
+  const black = (x, w) => (x < w * gain ? BAR : [0, 0, 0]);
+  assert.throws(() => checkMeterRows(image(640, 160, black), { gain, box }), /dark track/);
+});
