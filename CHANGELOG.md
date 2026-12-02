@@ -5,6 +5,13 @@ commit comparisons are available from the linked GitHub Releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
+  ASCII-only `juce::String` assertion at launch: the capture script and the
+  driver's `DBG` messages are plain ASCII, and the script is read as UTF-8
+  (#24).
+
 ## [0.8.1] - 2026-10-13
 
 ### Fixed
