@@ -636,7 +636,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
 
             if (overflow)
             {
-                DBG ("[webview_driver] client fell " << (int) (kMaxOutboundBytes >> 20) << " MB behind — closing connection");
+                DBG ("[webview_driver] client fell " << (int) (kMaxOutboundBytes >> 20) << " MB behind - closing connection");
                 requestAbort();
             }
             else
@@ -655,7 +655,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 queue.erase (it);
                 if (++droppedSinkFrames % 256 == 1)
                 {
-                    DBG ("[webview_driver] sink backpressure: dropped " << (int) droppedSinkFrames << " event(s) — client too slow");
+                    DBG ("[webview_driver] sink backpressure: dropped " << (int) droppedSinkFrames << " event(s) - client too slow");
                 }
                 return true;
             }
@@ -1467,7 +1467,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 const size_t len  = nl - start;
                 if (len > kMaxLineBytes || ! acceptsPreAuthLine (*conn, line, len))
                 {
-                    DBG ("[webview_driver] request line over the size limit (or oversized and unauthenticated) — closing connection");
+                    DBG ("[webview_driver] request line over the size limit (or oversized and unauthenticated) - closing connection");
                     keepReading = false;
                     break;
                 }
@@ -1477,7 +1477,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
 
             if (acc.size() > kMaxLineBytes) // a single line flooding past the cap: drop the connection
             {
-                DBG ("[webview_driver] line exceeded " << (int) kMaxLineBytes << " bytes without a newline — closing connection");
+                DBG ("[webview_driver] line exceeded " << (int) kMaxLineBytes << " bytes without a newline - closing connection");
                 break;
             }
 
@@ -1489,7 +1489,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 const auto first = acc.find_first_not_of (" \t\r");
                 if (first == std::string::npos || acc[first] != '{')
                 {
-                    DBG ("[webview_driver] oversized unauthenticated line is not a JSON object — closing connection");
+                    DBG ("[webview_driver] oversized unauthenticated line is not a JSON object - closing connection");
                     break;
                 }
             }
@@ -1525,7 +1525,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         }
         catch (...)
         {
-            DBG ("[webview_driver] could not start connection threads — dropping client");
+            DBG ("[webview_driver] could not start connection threads - dropping client");
             {
                 std::lock_guard<std::mutex> lk (connMutex);
                 connections.erase (std::remove (connections.begin(), connections.end(), conn), connections.end());
@@ -1812,7 +1812,7 @@ withCapture (juce::WebBrowserComponent::Options options, std::weak_ptr<WebViewDr
                        + juce::JSON::toString (juce::var (hooks.get()), true) + ";\n";
 
     return options
-        .withUserScript (prelude + juce::String (kCaptureScript))
+        .withUserScript (prelude + juce::String::fromUTF8 (kCaptureScript))
         .withNativeFunction ("__webviewDriverSink",
             [bridge] (const juce::Array<juce::var>& args,
                       juce::WebBrowserComponent::NativeFunctionCompletion completion)

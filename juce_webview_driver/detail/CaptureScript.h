@@ -39,7 +39,7 @@ inline const char* kCaptureScript = R"WVDJS(
 
   function clip(s) {
     try { s = String(s); } catch (e) { return '<unstringifiable>'; }
-    return s.length > MAXLEN ? s.slice(0, MAXLEN) + '…[+' + (s.length - MAXLEN) + ']' : s;
+    return s.length > MAXLEN ? s.slice(0, MAXLEN) + '\u2026[+' + (s.length - MAXLEN) + ']' : s;
   }
   function safeStringify(v) {
     try {
@@ -321,7 +321,7 @@ inline const char* kCaptureScript = R"WVDJS(
 
   // --- navigation / reload signal: this script re-injects at document-start on every
   //     committed navigation, so emitting here tells a client the page (re)loaded and
-  //     any state it injected was wiped — the failure that otherwise looks like nothing
+  //     any state it injected was wiped - the failure that otherwise looks like nothing
   //     happened. window.location/document guarded so it stays safe in odd contexts. ---
   if (hookOn('navigation')) try {
     send('navigation', {
