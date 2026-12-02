@@ -11,8 +11,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const MODULE = new URL('../juce_webview_driver/', import.meta.url);
+const MODULE = fileURLToPath(new URL('../juce_webview_driver/', import.meta.url));
 
 const sources = (dir) =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
@@ -68,10 +69,10 @@ test('the literal scanner finds plain, raw and character literals and skips comm
 
 test('no string literal in the module holds a non-ASCII character', () => {
   const offenders = [];
-  for (const file of sources(MODULE.pathname))
+  for (const file of sources(MODULE))
     for (const { text, line } of literals(fs.readFileSync(file, 'utf8'))) {
       const bad = [...text].find((ch) => ch.codePointAt(0) > 0x7f);
-      if (bad) offenders.push(`${path.relative(MODULE.pathname, file)}:${line} has '${bad}'`);
+      if (bad) offenders.push(`${path.relative(MODULE, file)}:${line} has '${bad}'`);
     }
   assert.deepEqual(offenders, [], 'juce::String asserts on non-ASCII literals; use an escape');
 });
