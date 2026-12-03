@@ -57,3 +57,16 @@ test('the README links the API reference and the testing guide', () => {
   assert.match(readme, /\]\(docs\/api\.md\)/);
   assert.match(readme, /\]\(docs\/testing-guide\.md\)/);
 });
+
+test('relative links in the shipped docs stay inside the npm package', () => {
+  const files = JSON.parse(read('package.json')).files;
+  const shipped = (p) => files.some((f) => (f.endsWith('/') ? p.startsWith(f) : p === f));
+  const broken = [];
+  for (const doc of files.filter((f) => /^docs\/.*\.md$/.test(f)))
+    for (const m of read(doc).matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)) {
+      if (/^[a-z]+:/i.test(m[1])) continue;
+      const target = new URL(m[1], `file:///${doc}`).pathname.slice(1).replace(/\/$/, '');
+      if (!shipped(target)) broken.push(`${doc}: ${m[1]}`);
+    }
+  assert.deepEqual(broken, [], 'link these with an absolute GitHub URL');
+});

@@ -183,7 +183,7 @@ open and close a menu), so:
 
 Live tests usually skip when no host is running, and `node:test` exits 0 when
 everything was skipped. For a CI job meant to test the live app, fail when no
-test executed: [`examples/node-test`](../examples/node-test) shows a runner that
+test executed: [`examples/node-test`](https://github.com/mateusz28011/juce-webview-driver/tree/main/examples/node-test) shows a runner that
 does this, and bounds the whole run with a timeout that also stops its workers.
 
 ## Out of reach by design

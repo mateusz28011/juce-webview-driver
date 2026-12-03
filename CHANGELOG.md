@@ -19,6 +19,12 @@ commit comparisons are available from the linked GitHub Releases.
   `instance` is unchanged.
 - The `hello` reply carries the host process id (`pid`; `page.caps.pid`; the CLI
   `hello` prints it).
+- Each bridge start draws a random `instanceId`, published in its discovery
+  record and its `hello` reply (`page.caps.instanceId`). `waitForInstance` and
+  `connect({ instance })` require it to match the record's, so a later bridge of
+  the same process on the same port (another editor, possibly running without a
+  token) is no longer taken for the selected one. Records from hosts older than
+  `instanceId` get the pid check only, as before.
 - `page.activate()` and `connect({ activateHost: true })` bring the host to the
   front by that pid on macOS, so the right copy of an app that runs twice is
   raised. `$WEBVIEW_DRIVER_OSASCRIPT` swaps the `osascript` binary it runs, for
@@ -26,8 +32,8 @@ commit comparisons are available from the linked GitHub Releases.
 - `page.evaluateAsync(expr, { timeout })` awaits a promise-valued expression:
   one deadline covers the whole call, a rejection surfaces as an error, and a
   timeout or reload drops the pending page-side slot; a slot whose client
-  disconnected is dropped by a page timer once nobody polls it for 10 s. `page.evaluate` is
-  unchanged.
+  disconnected is dropped by a page timer once nobody polls it for its lease
+  (the call's timeout plus 5 s, at least 10 s). `page.evaluate` is unchanged.
 - `page.fetchResource(path, { as, baseUrl })` reads text, JSON or bytes with the
   page's `fetch`, by default from the JUCE ResourceProvider root
   (`juce://juce.backend/` on macOS and Linux, `https://juce.backend/` on Windows);
@@ -42,12 +48,44 @@ commit comparisons are available from the linked GitHub Releases.
   plugin. Both ship in the npm package.
 - `examples/node-test`: a `node:test` live run that fails when a required run
   executed no test. It counts leaf cases that ran, takes pass or fail from the
-  `node:test` run summary, and has a `--timeout` that also stops its workers.
+  `node:test` run summary, and has a `--timeout` that also stops its workers:
+  SIGTERM, then SIGKILL after `LIVE_KILL_GRACE_MS` (default 5 s), with their
+  exit verified. On a Node release without a run summary it uses the
+  failures it saw.
 - Pointer actions start over within their timeout when the element was replaced
   between the actionability check and the dispatch, as they already did for a
   covered hit point.
 
+### Changed
+
+- A target with `pointer-events: none` (or inside a `pointer-events: none`
+  wrapper) now fails actionability, since a real pointer would not reach it:
+  locate its interactive ancestor, or pass `force: true`.
+- `readBig({ timeoutMs })` now bounds the whole read, every slice and helper
+  re-injection included, and the chunked fallback buffer has a lease, so a
+  client that disconnects mid-read does not leave it in the page.
+
 ### Fixed
+
+- Scroll containers under mirrored (`scaleX(-1)`), rotated or skewed transforms
+  clip on the side they are drawn on: their scrollport is mapped through the
+  composed transform, and the hit point must lie inside it. A positioned reveal
+  scrolls such a container in its own direction.
+- A pointer action no longer scrolls containers for a target that is already
+  hittable though partly clipped, no longer scrolls the window for a fixed
+  target, and undoes a window scroll that did not move a stuck sticky target.
+- A locator wait that times out after a retried dispatch reports the timeout it
+  was given, not the time that was left.
+- `evaluateAsync` and `fetchResource` no longer lose a live call when the page
+  is busy for longer than 10 s between polls or the expression blocks
+  synchronously; a lost slot reports `slot lost: page reloaded, or not polled
+  within the lease`.
+- `page.activate()` and `connect({ activateHost: true })` are a no-op off macOS
+  even when the host does not report its pid.
+- `startedAt` in the discovery record uses a `.` before the milliseconds under
+  a decimal-comma C locale, and `startedAfter` accepts records from modules
+  that wrote a comma.
+- Links from the shipped docs to files outside the npm package point at GitHub.
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
   ASCII-only `juce::String` assertion at launch: the capture script and the
