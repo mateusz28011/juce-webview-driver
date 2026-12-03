@@ -8,7 +8,7 @@ WebGL meter. The Debug build embeds `juce_webview_driver`, and
 1. moves the slider in the WebView and checks the parameter **in C++**;
 2. changes the parameter **from C++** and checks the WebView follows;
 3. takes a native screenshot of the WebGL meter and checks its pixels: the teal
-   bar must fill the left quarter at gain 0.25, the dark track the rest;
+   bar must fill the left 60% at gain 0.6, the dark track the rest;
 4. clicks a preset button that its sideways-scrolling strip has clipped, so the
    click must scroll the strip first;
 5. evaluates an expression whose value is `undefined` (on Windows, WebView2
