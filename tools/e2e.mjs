@@ -132,6 +132,12 @@ export function fileLogger(file, { echo = true } = {}) {
 }
 const defaultLogFile = () => process.env.WEBVIEW_DRIVER_LOG_FILE || path.join(os.tmpdir(), 'webview_driver_e2e.log');
 // ---- page-side helpers, injected once per session -------------------------
+// The revision of the page helper bundle (PAGE_HELPERS), stamped on it as window.__wvd.v.
+// Raise it whenever this client starts calling a helper an earlier bundle lacks:
+// a bundle with no stamp (0.8.x) or an older one is injected again before use.
+// Helpers are only ever added, never renamed or removed, so an older client
+// still finds its own in a newer bundle.
+const WVD_REVISION = 2;
 // Defines window.__wvd.{resolveAll, resolve, state}. resolveAll returns matches
 // for a selector; state(el) reports everything the actionability loop needs in
 // ONE round-trip (WKWebView eval is synchronous and does not await promises, so
@@ -196,6 +202,27 @@ export const PAGE_HELPERS = `(() => {
   // real pointer's would. Points outside the part of el its containers show
   // are never probed, so a clipping container under a clipped row is no hit.
   var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
+  // Is n in the top layer (a modal <dialog>, an open popover, the fullscreen
+  // element)? It is drawn above everything, positioned against the viewport:
+  // no ancestor clips or transforms it. A selector this engine does not know
+  // throws (an older WebKit has no :popover-open); that one does not apply.
+  // WebKit 15.4 and 15.5 have modal dialogs but no :modal: there an open
+  // <dialog> counts when a hit test at its centre lands on it (a modal one is
+  // drawn above everything; a modeless one that a box clips there is not).
+  var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
+  var topLayer = function (n) {
+    try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
+    if (typeof n.matches !== 'function') return false;
+    var knowsModal = false;
+    for (var i = 0; i < TOP_LAYER.length; i++) {
+      try { if (n.matches(TOP_LAYER[i])) return true; if (i === 0) knowsModal = true; } catch (e) {}
+    }
+    if (knowsModal || !/^dialog$/i.test(n.tagName || '') || !n.open) return false;
+    try {
+      var r = n.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!at && owns(n, at);
+    } catch (e) { return false; }
+  };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
   // document's root, where filter and backdrop-filter (and will-change for
@@ -270,6 +297,7 @@ export const PAGE_HELPERS = `(() => {
     for (var n = p; n && n.nodeType !== 9; n = flatParent(n)) {
       var cs = null; try { cs = getComputedStyle(n); } catch (e) {}
       if (cs && transformable(n, cs)) L = mul(ownLinear(cs), L);
+      if (topLayer(n)) break;
     }
     var span = function (m) {
       var xs = [0, m[0] * w, m[2] * h, m[0] * w + m[2] * h], ys = [0, m[1] * w, m[3] * h, m[1] * w + m[3] * h];
@@ -343,11 +371,14 @@ export const PAGE_HELPERS = `(() => {
   // An ancestor clips el only if it contains el's containing block: walking up
   // the flat tree, a position:fixed box skips ancestors until one that
   // establishes a containing block for it (transform, filter, contain, ...), an
-  // absolute box until a positioned one or such an ancestor.
+  // absolute box until a positioned one or such an ancestor. The walk ends at
+  // a top-layer element: nothing above it clips it, and a fixed one stays put
+  // when the window scrolls, whatever its ancestors' transforms.
   var clippers = function (el) {
     var de = document.documentElement, out = [];
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
+    if (topLayer(el)) { out.fixed = mode === 'fixed'; return out; }
     // The root element's overflow always applies to the viewport (clipped above).
     // So does the body's, unless the root's own overflow is not visible: then the
     // body is a scroll container of its own and clips like any other.
@@ -361,11 +392,13 @@ export const PAGE_HELPERS = `(() => {
       var cs = getComputedStyle(p);
       if (mode === 'abs' && ((!!cs.position && cs.position !== 'static') || fixedContainer(cs))) mode = 'flow';
       else if (mode === 'fixed' && fixedContainer(cs)) mode = 'flow';
-      if (mode !== 'flow') continue;
-      var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
-      if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') out.push({ p: p, x: clipX, y: clipY });
-      if (cs.position === 'absolute') mode = 'abs';
-      else if (cs.position === 'fixed') mode = 'fixed';
+      if (mode === 'flow') {
+        var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
+        if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') out.push({ p: p, x: clipX, y: clipY });
+        if (cs.position === 'absolute') mode = 'abs';
+        else if (cs.position === 'fixed') mode = 'fixed';
+      }
+      if (topLayer(p)) { out.fixed = mode === 'fixed'; return out; }
     }
     // The walk stops at a body whose overflow belongs to the viewport, or at the
     // root: neither clips here, but either can still be the containing block of
@@ -454,8 +487,8 @@ export const PAGE_HELPERS = `(() => {
   // The generated action code calls hitAt/revealAt/stateAt: closures over this
   // bundle's own functions, so an older client that re-injects its bundle (and
   // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
-  // turn this client's positioned action into a centre one. The W.hitPoint/
-  // W.scrollIntoViewIfNeeded/W.state names stay for page-side callers.
+  // turn this client's positioned action into a centre one. W.hitPoint stays
+  // for page-side callers; W.scrollIntoViewIfNeeded and W.state are 0.8.1's (below).
   var hitAt = W.hitAt = W.hitPoint = function (el, pos) {
     try {
       var v = visibleRect(el), cl = clippers(el);
@@ -519,7 +552,7 @@ export const PAGE_HELPERS = `(() => {
   // scroll-behavior:smooth container has arrived before the re-check. Idempotent
   // once revealed; an occluded but unclipped element is left alone. pos: the
   // explicit action point, if any (see hitPoint): then only that point counts.
-  W.revealAt = W.scrollIntoViewIfNeeded = function (el, pos) {
+  W.revealAt = function (el, pos) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
@@ -558,13 +591,53 @@ export const PAGE_HELPERS = `(() => {
       return true;
     } catch (e) { return false; }
   };
-  W.stateAt = W.state = function (el, pos) {
+  W.stateAt = function (el, pos) {
     const cs = getComputedStyle(el), r = el.getBoundingClientRect();
     const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const tag = el.tagName;
     const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
     return { visible: visible, enabled: !disabled, editable: editable, hit: !!hitAt(el, pos),
+             box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
+             value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
+  };
+  // --- 0.8.1's scrollIntoViewIfNeeded and state, verbatim. A 0.8.x client on the
+  //     same page calls them by these names after this bundle loads, and must
+  //     get what its own bundle gave (centre scroll, five-point hit test). This
+  //     client calls revealAt/stateAt instead. Every other name a 0.8.1 bundle
+  //     defines is 0.8.1's text too (tests/e2e.test.mjs checks). ---
+  W.scrollIntoViewIfNeeded = function (el) {
+    try {
+      var de = document.documentElement;
+      var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
+      if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
+      var r = el.getBoundingClientRect();
+      if (r.x >= 0 && r.y >= 0 && r.x + r.width <= vw && r.y + r.height <= vh) return false;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      return true;
+    } catch (e) { return false; }
+  };
+  W.state = function (el) {
+    const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+    const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
+    const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
+    const tag = el.tagName;
+    const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
+    // Hit-test several points across the element box, not just the exact centre.
+    // In dense layouts (compact columns, a Radix indicator span, a focus ring) a
+    // thin occluder over the centre pixel would otherwise read as not-clickable
+    // even though the control is fully reachable. A real blocking overlay covers
+    // the whole box, so every probe point fails the same way — only a small
+    // centre-only occluder is bypassed, which is exactly the false negative to fix.
+    let hit = false;
+    try {
+      const pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      hit = pts.some(function (p) {
+        const top = document.elementFromPoint(r.x + r.width * p[0], r.y + r.height * p[1]);
+        return !!top && (top === el || el.contains(top) || top.contains(el));
+      });
+    } catch (e) {}
+    return { visible: visible, enabled: !disabled, editable: editable, hit: hit,
              box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
              value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
   };
@@ -617,27 +690,44 @@ export const PAGE_HELPERS = `(() => {
     };
     setTimeout(check, rec.lease + 1);
   };
+  //     0.8.x clients' trio, unchanged from 0.8.1 (no lease):
   W._big = W._big || {};
-  W._bigLease = W._bigLease || {};
-  W.bigInit = function (key, v, lease) {
+  W.bigInit = function (key, v) {
     var s = (v == null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
     if (s === undefined) s = '';
-    W._big[key] = s;
-    var rec = { seen: W._now(), lease: +lease || 0 };
-    if (rec.lease > 0) {
-      W._bigLease[key] = rec;
-      expireLater(W._bigLease, key, rec, function () { delete W._big[key]; delete W._bigLease[key]; });
-    } else delete W._bigLease[key];
-    return s.length;
+    W._big[key] = s; return s.length;
   };
   W.bigAt = function (key, off, n) {
     var s = W._big[key]; if (typeof s !== 'string') return null;
-    var rec = W._bigLease[key]; if (rec) rec.seen = W._now();
     var end = Math.min(off + n, s.length);
     if (end < s.length && end - off > 1) { var c = s.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
     return s.slice(off, end);
   };
-  W.bigFree = function (key) { delete W._big[key]; delete W._bigLease[key]; return 1; };
+  W.bigFree = function (key) { delete W._big[key]; return 1; };
+  //     This client's trio, with a lease, under names and a store no 0.8.x
+  //     bundle writes: an older client that injects its bundle mid-read (it
+  //     reuses window.__wvd and redefines its own names) cannot swap them out.
+  W._buf = W._buf || {};
+  W._bufLease = W._bufLease || {};
+  W.bufInit = function (key, v, lease) {
+    var s = (v == null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
+    if (s === undefined) s = '';
+    W._buf[key] = s;
+    var rec = { seen: W._now(), lease: +lease || 0 };
+    if (rec.lease > 0) {
+      W._bufLease[key] = rec;
+      expireLater(W._bufLease, key, rec, function () { delete W._buf[key]; delete W._bufLease[key]; });
+    } else delete W._bufLease[key];
+    return s.length;
+  };
+  W.bufAt = function (key, off, n) {
+    var s = W._buf[key]; if (typeof s !== 'string') return null;
+    var rec = W._bufLease[key]; if (rec) rec.seen = W._now();
+    var end = Math.min(off + n, s.length);
+    if (end < s.length && end - off > 1) { var c = s.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
+    return s.slice(off, end);
+  };
+  W.bufFree = function (key) { delete W._buf[key]; delete W._bufLease[key]; return 1; };
   // --- evaluateAsync slots: eval is synchronous (WKWebView does not await a
   //     returned promise), so a promise is parked in a keyed slot and polled.
   //     State: 0 pending, 1 resolved (value = JSON text, '' for undefined),
@@ -729,6 +819,7 @@ export const PAGE_HELPERS = `(() => {
     var out = build(root || document.body);
     return out || [];
   };
+  W.v = ${WVD_REVISION};
   window.__wvd = W;
   return 'ok';
 })()`;
@@ -742,9 +833,10 @@ const probeCode = (sel, idx, scroll = false, pos = null) => `JSON.stringify((() 
   return { n: a.length, state: el ? window.__wvd.stateAt(el, pos) : null };
 })())`;
 /** Returned (instead of evaluating the snippet) when window.__wvd is gone — a page
-    reload wipes it. The session re-injects PAGE_HELPERS and retries once. */
+    reload wipes it — or older than this client (another, older client injected
+    it after a reload). The session re-injects PAGE_HELPERS and retries once. */
 const WVD_MISSING = '__wvd_helpers_missing__';
-const needWvd = (code) => `(window.__wvd ? (\n${code}\n) : ${JSON.stringify(WVD_MISSING)})`;
+const needWvd = (code) => `(window.__wvd && window.__wvd.v >= ${WVD_REVISION} ? (\n${code}\n) : ${JSON.stringify(WVD_MISSING)})`;
 /** CSS double-quoted string literal (for attribute selectors built from data). */
 const cssString = (s) => '"' + String(s).replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\a ').replace(/\r/g, '\\d ') + '"';
 /** KeyboardEvent.code for a KeyboardEvent.key, as a US-layout keyboard reports it. */
@@ -1051,7 +1143,10 @@ class Session {
         });
     }
     async evalRaw(code, opts) {
-        const r = await this.request({ op: 'eval', code }, opts);
+        // keepUndefined: ask the host to report a value of `undefined` as such (a
+        // missing `result`). Opt-in, so a 0.8.x client keeps WebView2's `null`; a host
+        // older than 0.9 ignores the field.
+        const r = await this.request({ op: 'eval', code, keepUndefined: true }, opts);
         if (!r.ok)
             throw new BridgeOpError(r.error, 'eval failed');
         return r.result;
@@ -1349,13 +1444,13 @@ export class Page {
         // The buffer outlives the longest gap between two slice reads: a whole
         // `timeoutMs`, or without one a request's own default timeout, plus a margin.
         const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? REQUEST_TIMEOUT_MS) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
+        const len = await this.session.evalWvd(`window.__wvd.bufInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? REQUEST_TIMEOUT_MS) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
         if (typeof len !== 'number' || !Number.isFinite(len) || len < 0)
             throw new Error(`readBig: bad length ${safeJson(len)}`);
         try {
             let out = '';
             for (let off = 0; off < len;) {
-                const piece = await this.session.evalRaw(`window.__wvd.bigAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
+                const piece = await this.session.evalRaw(`window.__wvd.bufAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
                 if (typeof piece !== 'string' || piece.length === 0)
                     throw new Error(`readBig: buffer lost at offset ${off}/${len}: page reloaded, or not read within the lease`);
                 out += piece;
@@ -1366,7 +1461,7 @@ export class Page {
         finally {
             // Sent on its own bound, not awaited: freeing must not stretch the read.
             if (!this.session.closed)
-                this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => { });
+                this.session.evalRaw(`(window.__wvd && window.__wvd.bufFree ? window.__wvd.bufFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => { });
         }
     }
     /** Structured accessibility snapshot of the page (or a subtree) — a compact

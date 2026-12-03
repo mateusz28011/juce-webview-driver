@@ -36,13 +36,14 @@ function el({ tag = 'DIV', text = '', attrs = {}, style = {}, rect = { x: 0, y: 
 // qsa: Map(selector -> element list); the fake querySelectorAll just serves it,
 // so these tests pin __wvd's own logic (parsing, filtering, dedup, geometry) —
 // not the browser's CSS engine.
-function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {}, windowProps = null } = {}) {
+function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {}, windowProps = null, document: docProps = {} } = {}) {
   const document = {
     querySelectorAll: (s) => qsa.get(s) || [],
     elementFromPoint,
     getElementById: (id) => byId[id] || null,
     body,
     documentElement,
+    ...docProps,
   };
   const win = { document, ...(viewport ? { innerWidth: viewport.w, innerHeight: viewport.h } : {}) };
   if (windowProps) Object.setPrototypeOf(win, windowProps);
@@ -105,10 +106,10 @@ test('pick: default is the LAST match; an index picks that match', () => {
 
 // ---- actionability probe (state) ----------------------------------------------
 
-test('state: visible + enabled + editable + value/checked surface', () => {
+test('stateAt: visible + enabled + editable + value/checked surface', () => {
   const input = el({ tag: 'INPUT', text: '', rect: { x: 10, y: 10, w: 100, h: 20 }, value: 'abc', checked: false });
   const W = installHelpers({ elementFromPoint: () => input });
-  const s = W.state(input);
+  const s = W.stateAt(input);
   assert.equal(s.visible, true);
   assert.equal(s.enabled, true);
   assert.equal(s.editable, true, 'INPUT without readOnly is editable');
@@ -116,36 +117,36 @@ test('state: visible + enabled + editable + value/checked surface', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(s.box)), { x: 10, y: 10, w: 100, h: 20 });
 
   const disabled = el({ tag: 'BUTTON', disabled: true });
-  assert.equal(installHelpers({ elementFromPoint: () => disabled }).state(disabled).enabled, false);
+  assert.equal(installHelpers({ elementFromPoint: () => disabled }).stateAt(disabled).enabled, false);
   const ariaDisabled = el({ tag: 'BUTTON', attrs: { 'aria-disabled': 'true' } });
-  assert.equal(installHelpers({ elementFromPoint: () => ariaDisabled }).state(ariaDisabled).enabled, false);
+  assert.equal(installHelpers({ elementFromPoint: () => ariaDisabled }).stateAt(ariaDisabled).enabled, false);
   const readOnly = el({ tag: 'INPUT', readOnly: true });
-  assert.equal(installHelpers({ elementFromPoint: () => readOnly }).state(readOnly).editable, false);
+  assert.equal(installHelpers({ elementFromPoint: () => readOnly }).stateAt(readOnly).editable, false);
 });
 
-test('state: display:none / zero-size / opacity:0 are not visible', () => {
+test('stateAt: display:none / zero-size / opacity:0 are not visible', () => {
   for (const style of [{ display: 'none' }, { visibility: 'hidden' }, { opacity: '0' }]) {
     const e = el({ style });
-    assert.equal(installHelpers().state(e).visible, false, JSON.stringify(style));
+    assert.equal(installHelpers().stateAt(e).visible, false, JSON.stringify(style));
   }
   const zero = el({ rect: { x: 0, y: 0, w: 0, h: 0 } });
-  assert.equal(installHelpers().state(zero).visible, false, 'zero-size box');
+  assert.equal(installHelpers().stateAt(zero).visible, false, 'zero-size box');
 });
 
-test('state: hit-test probes multiple points — a centre-only occluder does not block', () => {
+test('stateAt: hit-test probes multiple points — a centre-only occluder does not block', () => {
   const target = el({ rect: { x: 0, y: 0, w: 100, h: 100 } });
   const occluder = el();
   // Occluder covers ONLY the centre point; the 4 quarter-points reach the target.
   const centreOnly = (x, y) => (x === 50 && y === 50 ? occluder : target);
-  assert.equal(installHelpers({ elementFromPoint: centreOnly }).state(target).hit, true,
+  assert.equal(installHelpers({ elementFromPoint: centreOnly }).stateAt(target).hit, true,
     'reachable at a quarter point despite an occluded centre');
   // A real blocking overlay covers every probe point.
-  assert.equal(installHelpers({ elementFromPoint: () => occluder }).state(target).hit, false,
+  assert.equal(installHelpers({ elementFromPoint: () => occluder }).stateAt(target).hit, false,
     'fully-covered element is not hittable');
   // Hitting a DESCENDANT of the target still counts (el.contains(top)).
   const child = el();
   const parent = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, contains: (o) => o === child });
-  assert.equal(installHelpers({ elementFromPoint: () => child }).state(parent).hit, true);
+  assert.equal(installHelpers({ elementFromPoint: () => child }).stateAt(parent).hit, true);
 });
 
 // ---- aria snapshot -------------------------------------------------------------
@@ -184,20 +185,20 @@ test('ariaSnapshot: aria-label wins, aria-labelledby resolves through getElement
 
 // ---- scroll into view, call records, chunked reads ------------------------------
 
-test('scrollIntoViewIfNeeded: scrolls an off-viewport element into view, leaves a visible one alone', () => {
+test('revealAt: scrolls an off-viewport element into view, leaves a visible one alone', () => {
   const calls = [];
   const far = el({ rect: { x: 10, y: 2000, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
   const near = el({ rect: { x: 10, y: 10, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
   const W = installHelpers({ viewport: { w: 800, h: 600 } });
-  assert.equal(W.scrollIntoViewIfNeeded(near), false);
+  assert.equal(W.revealAt(near), false);
   assert.equal(calls.length, 0);
-  assert.equal(W.scrollIntoViewIfNeeded(far), true);
+  assert.equal(W.revealAt(far), true);
   // The stub never moves, so `nearest` leaves it clipped and the helper centres it.
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),
     [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }, { block: 'center', inline: 'center', behavior: 'instant' }]);
   const partly = el({ rect: { x: 790, y: 10, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
-  assert.equal(W.scrollIntoViewIfNeeded(partly), true, 'partly clipped counts as off-viewport');
-  assert.equal(installHelpers().scrollIntoViewIfNeeded(far), false, 'no viewport size known -> no-op');
+  assert.equal(W.revealAt(partly), true, 'partly clipped counts as off-viewport');
+  assert.equal(installHelpers().revealAt(far), false, 'no viewport size known -> no-op');
 });
 
 // A list inside a scroll container (overflow:auto) at the top of a tall viewport:
@@ -221,41 +222,41 @@ function nestedScroller({ rowY, shownY = 40, onScroll = () => {} } = {}) {
   return { row, scroller, rowRect, calls, elementFromPoint };
 }
 
-test('state: a row clipped out of its scroll container is not hittable, though its ancestor is under the point', () => {
+test('stateAt: a row clipped out of its scroll container is not hittable, though its ancestor is under the point', () => {
   const s = nestedScroller({ rowY: 300 });
   const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
-  assert.equal(W.state(s.row).hit, false, 'only the container/body is under the row box');
+  assert.equal(W.stateAt(s.row).hit, false, 'only the container/body is under the row box');
   s.rowRect.y = 40;
-  assert.equal(W.state(s.row).hit, true, 'scrolled into the container: hittable');
+  assert.equal(W.stateAt(s.row).hit, true, 'scrolled into the container: hittable');
 });
 
-test('scrollIntoViewIfNeeded: reveals a row clipped by a nested scroll container (nearest, then centre)', () => {
+test('revealAt: reveals a row clipped by a nested scroll container (nearest, then centre)', () => {
   const s = nestedScroller({ rowY: 300 });
   const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), true, 'fits the viewport but the container clips it');
+  assert.equal(W.revealAt(s.row), true, 'fits the viewport but the container clips it');
   assert.deepEqual(JSON.parse(JSON.stringify(s.calls)), [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }],
     'nearest was enough: the row is visible and hittable afterwards');
   assert.equal(s.rowRect.y, 40);
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), false, 'idempotent once revealed');
+  assert.equal(W.revealAt(s.row), false, 'idempotent once revealed');
   assert.equal(s.calls.length, 1);
 });
 
-test('scrollIntoViewIfNeeded: centres when nearest leaves the row unreachable', () => {
+test('revealAt: centres when nearest leaves the row unreachable', () => {
   // After a `nearest` scroll a sticky header sits over the row; only centring frees it.
   const s = nestedScroller({ rowY: 300, onScroll: (o, r) => { r.y = o.block === 'nearest' ? 80 : 40; } });
   const header = el();
   const efp = (x, y) => (y >= 75 && y < 100 ? header : s.elementFromPoint(x, y));
   const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), true);
+  assert.equal(W.revealAt(s.row), true);
   assert.deepEqual(JSON.parse(JSON.stringify(s.calls)),
     [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }, { block: 'center', inline: 'center', behavior: 'instant' }]);
-  assert.equal(W.state(s.row).hit, true);
+  assert.equal(W.stateAt(s.row).hit, true);
 });
 
-test('scrollIntoViewIfNeeded: an occluded but unclipped element is not scrolled', () => {
+test('revealAt: an occluded but unclipped element is not scrolled', () => {
   const s = nestedScroller({ rowY: 40 });
   const W = installHelpers({ elementFromPoint: () => el(), viewport: { w: 800, h: 600 } });
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), false, 'an overlay is not a reason to scroll');
+  assert.equal(W.revealAt(s.row), false, 'an overlay is not a reason to scroll');
   assert.equal(s.calls.length, 0);
 });
 
@@ -266,15 +267,15 @@ test('clipping ignores overflow ancestors a fixed or absolute element escapes', 
   s.row._style.position = 'fixed';
   const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
   const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
-  assert.equal(W.state(s.row).hit, true);
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), false);
+  assert.equal(W.stateAt(s.row).hit, true);
+  assert.equal(W.revealAt(s.row), false);
   // position:absolute whose containing block lies above the scroller escapes it too.
   s.row._style.position = 'absolute';
-  assert.equal(W.state(s.row).hit, true);
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), false);
+  assert.equal(W.stateAt(s.row).hit, true);
+  assert.equal(W.revealAt(s.row), false);
   // ...but not when the scroller itself is positioned (it is the containing block).
   s.scroller._style.position = 'relative';
-  assert.equal(W.state(s.row).hit, false);
+  assert.equal(W.stateAt(s.row).hit, false);
 });
 test('a transformed scroller clips fixed and absolute targets (it is their containing block)', () => {
   for (const position of ['fixed', 'absolute']) {
@@ -283,8 +284,8 @@ test('a transformed scroller clips fixed and absolute targets (it is their conta
     s.scroller._style.transform = 'translateZ(0)'; // static, but transformed
     const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
     const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
-    assert.equal(W.state(s.row).hit, false, `${position}: clipped by the transformed scroller`);
-    assert.equal(W.scrollIntoViewIfNeeded(s.row), true, `${position}: scrolled into it`);
+    assert.equal(W.stateAt(s.row).hit, false, `${position}: clipped by the transformed scroller`);
+    assert.equal(W.revealAt(s.row), true, `${position}: scrolled into it`);
   }
   // will-change / filter / contain establish the containing block too.
   for (const style of [{ willChange: 'transform' }, { filter: 'blur(1px)' }, { contain: 'paint' }]) {
@@ -292,8 +293,91 @@ test('a transformed scroller clips fixed and absolute targets (it is their conta
     s.row._style.position = 'fixed';
     Object.assign(s.scroller._style, style);
     const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
-    assert.equal(W.state(s.row).hit, false, JSON.stringify(style));
+    assert.equal(W.stateAt(s.row).hit, false, JSON.stringify(style));
   }
+});
+
+test('a top-layer element (modal dialog, open popover, fullscreen) escapes every clip above it', () => {
+  // A modal <dialog>, an open popover or the fullscreen element is drawn in
+  // the top layer: no ancestor clips it, not even a transformed (or contained)
+  // scroller that would be the containing block of an ordinary fixed box.
+  // A selector the engine does not know throws; that must not break the probe.
+  const kinds = {
+    modal: { matches: (s) => s === ':modal' },
+    popover: { matches: (s) => { if (s === ':modal') throw new SyntaxError('unsupported'); return s === ':popover-open'; } },
+    fullscreen: { fullscreen: true },
+  };
+  for (const [kind, opts] of Object.entries(kinds)) {
+    for (const style of [{ transform: 'translateZ(0)' }, { containerType: 'inline-size' }]) {
+      const s = nestedScroller({ rowY: 300 });
+      s.row._style.position = 'fixed';
+      Object.assign(s.scroller._style, style);
+      if (opts.matches) s.row.matches = opts.matches;
+      const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+      const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 },
+        document: opts.fullscreen ? { fullscreenElement: s.row } : {} });
+      const what = `${kind} ${JSON.stringify(style)}`;
+      assert.equal(W.stateAt(s.row).hit, true, `${what}: viewport-contained, hittable`);
+      assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(s.row))), { l: 0, t: 300, r: 200, b: 320 }, what);
+      assert.equal(W.revealAt(s.row), false, `${what}: nothing to scroll`);
+    }
+  }
+});
+
+test('a button inside a top-layer dialog is clipped by the dialog, not by the dialog\'s ancestors', () => {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', transform: 'scale(1)' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 250, w: 300, h: 100 }, parentNode: outer,
+    style: { position: 'fixed', overflowX: 'auto', overflowY: 'auto' }, matches: (s) => s === ':modal' });
+  const btnRect = { x: 10, y: 300, w: 50, h: 20 };
+  const btn = el({ tag: 'BUTTON', rect: btnRect, parentNode: dialog });
+  const W = installHelpers({ elementFromPoint: () => btn, viewport: { w: 800, h: 600 } });
+  assert.equal(W.stateAt(btn).hit, true, 'the transformed overflow:hidden ancestor does not clip the dialog');
+  btnRect.y = 360; // below the dialog's own scrollport: the dialog clips it
+  assert.equal(W.stateAt(btn).hit, false, 'the dialog still clips its own content');
+});
+
+test('without :modal (WebKit 15.4, 15.5) an open dialog is top layer only where a hit test lands on it', () => {
+  // The engine throws on :modal. A modal dialog is drawn above everything, so a
+  // hit test at its centre finds it: it escapes the clipping, transformed box.
+  // A modeless one (show()) inside that box is clipped there: it stays clipped.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  for (const modal of [true, false]) {
+    const s = nestedScroller({ rowY: 300 });
+    s.row.tagName = 'DIALOG';
+    s.row.open = true;
+    s.row.matches = noModal;
+    s.row._style.position = modal ? 'fixed' : 'absolute';
+    s.scroller._style.transform = 'translateZ(0)';
+    const efp = (x, y) => (modal && y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+    const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+    assert.equal(W.stateAt(s.row).hit, modal, modal ? 'modal: top layer, hittable' : 'modeless: clipped by the box');
+  }
+  // A closed dialog is never top layer.
+  const s = nestedScroller({ rowY: 300 });
+  Object.assign(s.row, { tagName: 'DIALOG', open: false, matches: noModal });
+  s.row._style.position = 'fixed';
+  s.scroller._style.transform = 'translateZ(0)';
+  const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
+  assert.equal(W.stateAt(s.row).hit, false);
+});
+
+test('inside a top-layer dialog under a mirrored ancestor, the inner scroller clips as drawn, without the mirror', () => {
+  // The inner scroller's scrollport is its left half (a 50 px scrollbar on the
+  // right). The mirrored (scale: -1 1), clipping ancestor does not apply to the
+  // top layer: mapping the scrollport through it would show the right half.
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 20, h: 20 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', scale: '-1 1' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: outer,
+    style: { position: 'fixed' }, matches: (sel) => sel === ':modal' });
+  const inner = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: dialog, style: { overflowX: 'auto', overflowY: 'auto' },
+    offsetWidth: 100, offsetHeight: 100, clientLeft: 0, clientTop: 0, clientWidth: 50, clientHeight: 100 });
+  const left = el({ tag: 'BUTTON', rect: { x: 10, y: 10, w: 20, h: 20 }, parentNode: inner });
+  const right = el({ tag: 'BUTTON', rect: { x: 70, y: 10, w: 20, h: 20 }, parentNode: inner });
+  const efp = (x, y) => (y >= 10 && y < 30 ? (x >= 10 && x < 30 ? left : x >= 70 && x < 90 ? right : inner) : inner);
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.stateAt(left).hit, true, 'in the scrollport as drawn');
+  assert.equal(W.stateAt(right).hit, false, 'under the scrollbar: the inner clip applies');
 });
 
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
@@ -305,7 +389,7 @@ test('clipping follows composed ancestry: a slotted row is clipped by a scroller
   const row = el({ tag: 'BUTTON', rect: { x: 0, y: 300, w: 200, h: 20 }, parentNode: host, assignedSlot: slot });
   const W = installHelpers({ elementFromPoint: () => host, viewport: { w: 800, h: 600 } });
   assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(row))), { l: 0, t: 300, r: 200, b: 100 }, 'empty: clipped away');
-  assert.equal(W.state(row).hit, false);
+  assert.equal(W.stateAt(row).hit, false);
 });
 
 test('clipping uses the scrollport, not the border box: a row under a thick border is clipped', () => {
@@ -313,7 +397,7 @@ test('clipping uses the scrollport, not the border box: a row under a thick bord
   const s = nestedScroller({ rowY: 10 });
   Object.assign(s.scroller, { clientLeft: 0, clientTop: 40, clientWidth: 200, clientHeight: 20, offsetWidth: 200, offsetHeight: 100 });
   const W = installHelpers({ elementFromPoint: (x, y) => (y >= 40 && y < 60 ? s.elementFromPoint(x, y) : s.scroller), viewport: { w: 800, h: 600 } });
-  assert.equal(W.state(s.row).hit, false, 'the scroller border is under every point of the row');
+  assert.equal(W.stateAt(s.row).hit, false, 'the scroller border is under every point of the row');
   // A transformed (scaled 2x) scroller scales its scrollport too.
   const t = nestedScroller({ rowY: 0 });
   Object.assign(t.scroller, { clientLeft: 5, clientTop: 5, clientWidth: 90, clientHeight: 40, offsetWidth: 100, offsetHeight: 50 });
@@ -331,13 +415,13 @@ test('the body clips like a scroll container when the root element does not prop
   body.contains = (o) => o === body || o === row;
   const efp = (x, y) => (y < 200 ? body : html);
   const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 }, body, documentElement: html });
-  assert.equal(W.state(row).hit, false, 'clipped by the body');
-  assert.equal(W.scrollIntoViewIfNeeded(row), true, 'scrolls the body');
+  assert.equal(W.stateAt(row).hit, false, 'clipped by the body');
+  assert.equal(W.revealAt(row), true, 'scrolls the body');
   assert.ok(calls.length > 0);
   // With the root's overflow visible, the body's overflow belongs to the viewport.
   html._style.overflowX = html._style.overflowY = 'visible';
   const W2 = installHelpers({ elementFromPoint: () => row, viewport: { w: 800, h: 600 }, body, documentElement: html });
-  assert.equal(W2.state(row).hit, true, 'the viewport, not the body, clips');
+  assert.equal(W2.stateAt(row).hit, true, 'the viewport, not the body, clips');
 });
 
 test('hitPoint: the target, its composed descendants and its ancestors count, an unrelated element does not', () => {
@@ -353,12 +437,12 @@ test('hitPoint: the target, its composed descendants and its ancestors count, an
   assert.ok(installHelpers({ elementFromPoint: () => inner, viewport: { w: 800, h: 600 } }).hitPoint(s.row));
 });
 
-test('scrollIntoViewIfNeeded: a scroll-behavior:smooth scroller is scrolled instantly', () => {
+test('revealAt: a scroll-behavior:smooth scroller is scrolled instantly', () => {
   // The stub only moves for an instant scroll, as a smooth scroll lands later.
   const s = nestedScroller({ rowY: 300, onScroll: (o, r) => { r.y = o.behavior === 'instant' ? 40 : 300; } });
   s.scroller._style.scrollBehavior = 'smooth';
   const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
-  assert.equal(W.scrollIntoViewIfNeeded(s.row), true);
+  assert.equal(W.revealAt(s.row), true);
   assert.equal(s.calls.length, 1, 'nearest landed at once; no centre scroll cancelled it');
   assert.equal(s.calls[0].behavior, 'instant');
 });
@@ -483,8 +567,8 @@ test('hitPoint with a position tests exactly that point of the bounding box', ()
   top = target;
   assert.equal(W.hitPoint(target, { x: 40, y: 5 }), null, 'x == width is outside the box');
   assert.equal(W.hitPoint(target, { x: 5, y: -1 }), null);
-  assert.equal(W.state(target, { x: 5, y: 15 }).hit, true);
-  assert.equal(W.state(target, { x: 50, y: 15 }).hit, false, 'state() reports the hit at that point');
+  assert.equal(W.stateAt(target, { x: 5, y: 15 }).hit, true);
+  assert.equal(W.stateAt(target, { x: 50, y: 15 }).hit, false, 'state() reports the hit at that point');
 });
 
 test('hitPoint with a position refuses a point clipped by the viewport', () => {
@@ -534,21 +618,21 @@ test('leased async slots and transfer buffers expire on their own; polled ones s
   const W = installHelpers({ globals: { setTimeout } });
   W.asyncStart('abandoned', () => 'x'.repeat(1e6), 40);
   W.asyncStart('polled', () => new Promise(() => {}), 40);
-  W.bigInit('abandonedBuf', 'y'.repeat(1000), 40);
-  W.bigInit('readBuf', 'zz', 40);
+  W.bufInit('abandonedBuf', 'y'.repeat(1000), 40);
+  W.bufInit('readBuf', 'zz', 40);
   await settle();
   assert.equal(W._async.abandoned.s, 1, 'settled within its lease');
   const t0 = Date.now();
   while (Date.now() - t0 < 200) {
     assert.equal(W.asyncPoll('polled'), 0);
-    assert.equal(W.bigAt('readBuf', 0, 1), 'z');
+    assert.equal(W.bufAt('readBuf', 0, 1), 'z');
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal('abandoned' in W._async, false, 'an abandoned settled slot is dropped with no further call');
-  assert.equal(W.bigAt('abandonedBuf', 0, 1), null, 'an abandoned transfer buffer too');
+  assert.equal(W.bufAt('abandonedBuf', 0, 1), null, 'an abandoned transfer buffer too');
   assert.equal(W.asyncPoll('polled'), 0, 'a polled slot survives');
-  assert.equal(W.bigAt('readBuf', 1, 1), 'z', 'a buffer being read survives');
-  W.asyncFree('polled'); W.bigFree('readBuf');
+  assert.equal(W.bufAt('readBuf', 1, 1), 'z', 'a buffer being read survives');
+  W.asyncFree('polled'); W.bufFree('readBuf');
   // No lease (an older client): no timer, the buffer stays until freed.
   W.bigInit('legacy', 'q');
   await new Promise((r) => setTimeout(r, 60));
@@ -638,8 +722,8 @@ test('a mirrored scroller (scaleX(-1)) with a thick left border clips on the mir
   const efp = (x, y) => (inRect({ x: 0, y: 40, w: 40, h: 20 }, x, y) ? visible : x < 160 ? s.scroller : underBorder);
   const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
   assert.deepEqual(plain(W.visibleRect(visible)), { l: 0, t: 40, r: 40, b: 60 });
-  assert.equal(W.state(visible).hit, true, 'the visible button is hittable');
-  assert.equal(W.state(underBorder).hit, false, 'under the mirrored border nothing is visible, whatever is topmost');
+  assert.equal(W.stateAt(visible).hit, true, 'the visible button is hittable');
+  assert.equal(W.stateAt(underBorder).hit, false, 'under the mirrored border nothing is visible, whatever is topmost');
 });
 
 test('a rotated scroller (90deg) maps its scrollport through the rotation', () => {
@@ -650,9 +734,9 @@ test('a rotated scroller (90deg) maps its scrollport through the rotation', () =
   const inside = s.child({ x: 10, y: 10, w: 40, h: 20 });
   const underBorder = s.child({ x: 65, y: 10, w: 30, h: 20 });
   const W = installHelpers({ elementFromPoint: (x, y) => (x < 60 ? inside : underBorder), viewport: { w: 800, h: 600 } });
-  assert.equal(W.state(inside).hit, true);
+  assert.equal(W.stateAt(inside).hit, true);
   assert.deepEqual(plain(W.visibleRect(inside)), { l: 10, t: 10, r: 50, b: 30 });
-  assert.equal(W.state(underBorder).hit, false);
+  assert.equal(W.stateAt(underBorder).hit, false);
 });
 
 test('a scroller rotated 45deg: only points inside its scrollport quad count', () => {
@@ -771,7 +855,7 @@ test('a display:contents ancestor\'s transform does not mirror the scroller belo
     const right = el({ tag: 'BUTTON', rect: { x: 165, y: 40, w: 30, h: 20 }, parentNode: scroller });
     const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
     assert.deepEqual(plain(W.visibleRect(right)), { l: 165, t: 40, r: 195, b: 60 }, display);
-    assert.equal(W.state(right).hit, true, `${display}: the button inside the scrollport is hittable`);
+    assert.equal(W.stateAt(right).hit, true, `${display}: the button inside the scrollport is hittable`);
   }
 });
 
@@ -789,7 +873,7 @@ test('getBoxQuads is used only when its quad spans the whole bounding rect', () 
     s.scroller.getBoxQuads = () => [quad];
     const right = s.child({ x: 165, y: 40, w: 30, h: 20 });
     const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
-    assert.equal(W.state(right).hit, kind === 'fragment', kind === 'full'
+    assert.equal(W.stateAt(right).hit, kind === 'fragment', kind === 'full'
       ? 'a quad that matches the box is accepted: the scroller is mirrored'
       : 'a fragment quad is ignored: the unmirrored fallback applies');
   }

@@ -186,7 +186,13 @@ what comes back for one depends on the platform and is never its value (use
 of `undefined` resolves to `undefined` everywhere when `code` is one expression
 statement (`void 0`, `f()`, `void 0; // done`); on Windows a script of several
 statements or a declaration still resolves to `null`, since WebView2 serialises a
-top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)). Values over ~100 KB stall WKWebView: use
+top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)).
+On Windows this is opt-in: the client asks for it in each request
+(`keepUndefined`, see [the protocol](protocol.md)), and a request that does not
+ask, as a 0.8.x client sends, keeps `null`. Against a host built with a 0.8.x
+module an `undefined` value times out on macOS and Linux and is `null` on
+Windows. On Windows a single WebView2 request of an eval that asks also fails
+after 30 s whatever `timeoutMs` says (see the known limits below). Values over ~100 KB stall WKWebView: use
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
 
@@ -197,9 +203,24 @@ expression statement; anything else keeps WebView2's `null`. Such a script runs
 inside a wrapper (and, if it ends with `;` and comments, cut before them), so
 line numbers in its stack traces count from the wrapper: the script's first
 line is not reported as line 1. A statement script (`f(); // done`) may take up
-to nine WebView2 requests to classify. For the same result on every platform,
-end the script with the expression whose value you need, or return JSON
+to nine WebView2 requests to classify (a plain expression one, two when it
+throws or its value serialises to `null`); a request that does not ask for
+`undefined` takes one. For the same result on every platform, end the script
+with the expression whose value you need, or return JSON
 (`JSON.stringify(...)`).
+
+Evals that ask for `undefined` (every eval of a 0.9 client) run one at a time,
+in the order sent. A WebView2 request of theirs left unanswered for 30 s fails
+its eval and every asking eval queued behind it (those never ran). The limit is
+per request, not per eval: an eval that waited in the queue, or whose
+classification takes several requests, can take longer than 30 s in all, and a
+single request fails after 30 s even when `timeoutMs` is longer. A request that
+does not ask (a 0.8.x client's, `eval_big`'s) goes to WebView2 at once, as in
+0.8.x, with no deadline and behind nothing. WebView2 runs scripts in the order
+they are submitted, so those requests run in the order sent among themselves;
+one may run before an asking eval sent earlier that is still queued or being
+classified. A script whose request or `timeoutMs` ran out may still run in the
+page afterwards: the host cannot withdraw it from WebView2.
 
 ### `page.evaluateAsync(expr, options?)`
 
@@ -387,11 +408,20 @@ last match).
 Pointer actions (`click`, `dblclick`, `hover`) wait until the element is visible,
 enabled (not for `hover`), hit-testable, and its box held still across two polls.
 
-- **Hit-testing** probes up to five points (more when a rotated container hides
-  some of them) across the part of the element its scroll containers show: the viewport and the scrollport (padding box) of every
-  overflow container on its containing-block chain, so `position: fixed` and
-  `absolute` boxes skip the containers they escape, slotted content follows the
-  flat tree, and a `body` that is its own scroll container clips too. The
+- **Hit-testing** probes points across the part of the element its scroll
+  containers show, in order: the centre and four quarter points of that part,
+  a 5×5 grid over it when a rotated or skewed container cuts into it, the centre and quarter
+  points of the whole box where they are visible, and the visible polygon's
+  centre with a point halfway to each of its vertices. The shown part is
+  usually a rectangle, clipped or not: 15 points. A rotated or skewed
+  container that cuts into it adds the grid and more polygon points (40 or
+  more). The first point that reaches the element wins. The part shown is bounded by the viewport and
+  the scrollport (padding box) of every overflow container on its
+  containing-block chain, so `position: fixed` and `absolute` boxes skip the
+  containers they escape, slotted content follows the flat tree, a `body` that
+  is its own scroll container clips too, and the chain ends at a top-layer
+  element (a modal `<dialog>`, an open popover, the fullscreen element), which
+  no ancestor clips. The
   element, one of its composed descendants or one of its composed ancestors
   counts as hit (so a `pointer-events: none` target, or one under its parent's
   `::after`, is hit through that ancestor, as in 0.8.x); anything else under

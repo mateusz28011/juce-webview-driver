@@ -242,7 +242,8 @@ sink-frame format, and discovery details are in [docs/protocol.md](docs/protocol
 - **eval errors** are only reported on WKWebView; on WebView2 a failed eval looks
   like a `null` result — rely on the console/error stream there.
 - **`undefined` on WebView2:** an eval of one expression statement (`void 0`,
-  `f()`, `void 0; // done`) returns `undefined` everywhere. A script of several statements or a declaration
+  `f()`, `void 0; // done`) returns `undefined` everywhere, for a client that asks
+  for it (the 0.9 clients do; a 0.8.x client keeps `null`). A script of several statements or a declaration
   (`var x = 1; void 0`) returns `null` on WebView2, whose `ExecuteScript`
   serialises `undefined` as `null`; JUCE does not expose the `ICoreWebView2` that
   a DevTools-protocol evaluation would need.

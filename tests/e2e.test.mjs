@@ -53,7 +53,7 @@ afterEach(() => { for (const p of openPages.splice(0)) { try { p.close(); } catc
 // connected socket so a test can push unsolicited `sink` frames (the live
 // console/network/error stream) via the returned pushSink() helper.
 function startMock({ onEval, onEvalBig, onShot, onShotStream, onLayerTree, hello = {}, dropOnHello = false, bigChunk = 60000 } = {}) {
-  const state = { evals: [], token: null, sockets: [], helloCount: 0 };
+  const state = { evals: [], evalMessages: [], token: null, sockets: [], helloCount: 0 };
   const server = net.createServer((sock) => {
     sock.on('error', () => {});
     state.sockets.push(sock);
@@ -89,6 +89,7 @@ function startMock({ onEval, onEvalBig, onShot, onShotStream, onLayerTree, hello
         }
         if (m.op === 'eval') {
           state.evals.push(m.code);
+          state.evalMessages.push(m);
           let result;
           try { result = onEval ? onEval(m.code, state) : 'ok'; }
           catch (e) { reply({ op: 'eval', ok: false, error: { code: 'EVAL_ERROR', message: String(e) } }); continue; }
@@ -266,16 +267,16 @@ test('selectors (text= / role= / css) reach the page resolver verbatim', async (
 
 // Serve a scripted big value on BOTH readBig paths: the native eval_big op (the
 // mock calls onEval with {big:true} and wants the raw value) and the client-side
-// fallback's keyed bigInit/bigAt/bigFree protocol (parses key/offsets from the code).
+// fallback's keyed bufInit/bufAt/bufFree protocol (parses key/offsets from the code).
 function chunkResponder(getValue) {
   const bufs = new Map();
   return (code, _state, ctx) => {
     if (ctx && ctx.big) return getValue();
-    let m = code.match(/__wvd\.bigInit\("([^"]+)"/);
+    let m = code.match(/__wvd\.bufInit\("([^"]+)"/);
     if (m) { const s = hostString(getValue()); bufs.set(m[1], s); return s.length; }
-    m = code.match(/__wvd\.bigAt\("([^"]+)", (\d+), (\d+)\)/);
+    m = code.match(/__wvd\.bufAt\("([^"]+)", (\d+), (\d+)\)/);
     if (m) { const s = bufs.get(m[1]); return s == null ? null : hostSlice(s, +m[2], +m[3]); }
-    m = code.match(/__wvd\.bigFree\("([^"]+)"\)/);
+    m = code.match(/__wvd\.bufFree\("([^"]+)"\)/);
     if (m) { bufs.delete(m[1]); return 1; }
     return undefined;
   };
@@ -336,7 +337,7 @@ test('readBig() reassembles a value larger than the chunk size', async () => {
   const chunk = chunkResponder(() => big);
   const onEval = (code, state, ctx) => {
     if (code.includes('window.__wvd =')) return 'ok';
-    if (code.includes('__wvd.bigAt(')) chunkCalls++;
+    if (code.includes('__wvd.bufAt(')) chunkCalls++;
     const c = chunk(code, state, ctx); if (c !== undefined) return c;
     return 'ok';
   };
@@ -703,16 +704,16 @@ test('readBig uses the native eval_big op when the host advertises it', async ()
     const page = await openPage(port);
     const out = await page.readBig('window.bigState');
     assert.equal(out, big, 'gets the full native result in one request');
-    // PAGE_HELPERS defines W.bigInit, so match the fallback CALL (window.__wvd.bigInit(...)).
-    assert.ok(!state.evals.some((c) => c.includes('__wvd.bigInit(')), 'did not fall back to the __wvd chunk loop');
+    // PAGE_HELPERS defines W.bufInit, so match the fallback CALL (window.__wvd.bufInit(...)).
+    assert.ok(!state.evals.some((c) => c.includes('__wvd.bufInit(')), 'did not fall back to the __wvd chunk loop');
     page.close();
   } finally { server.close(); }
 });
 
 test('readBig falls back to the __wvd chunk loop on a host without eval_big', async () => {
   const onEval = (code) => {
-    if (code.includes('__wvd.bigInit(')) return 5;
-    if (code.includes('__wvd.bigAt(')) return 'HELLO';
+    if (code.includes('__wvd.bufInit(')) return 5;
+    if (code.includes('__wvd.bufAt(')) return 'HELLO';
     return 'ok';
   };
   const { server, port, state } = await startMock({
@@ -723,7 +724,7 @@ test('readBig falls back to the __wvd chunk loop on a host without eval_big', as
     const page = await openPage(port);
     const out = await page.readBig('window.x');
     assert.equal(out, 'HELLO');
-    assert.ok(state.evals.some((c) => c.includes('__wvd.bigInit(')), 'used the client-side chunk fallback');
+    assert.ok(state.evals.some((c) => c.includes('__wvd.bufInit(')), 'used the client-side chunk fallback');
     page.close();
   } finally { server.close(); }
 });
@@ -1378,7 +1379,7 @@ test('readBig: host value contract + surrogate-safe chunking, identical on both 
         // chunk:3 puts a slice boundary right after 'ab' + a high surrogate.
         assert.equal(await page.readBig(expr, { chunk: 3 }), want, `${native ? 'eval_big' : 'fallback'}: ${expr}`);
       }
-      assert.ok(await until(() => Object.keys(ctx.__wvd._big).length === 0), 'fallback buffers are freed after each read');
+      assert.ok(await until(() => Object.keys(ctx.__wvd._buf).length === 0), 'fallback buffers are freed after each read');
     } finally { server.close(); }
   }
 });
@@ -1406,6 +1407,36 @@ test('after a page reload wipes window.__wvd, the helpers self-heal (re-inject +
     assert.equal(state.evals.filter((c) => c.includes('window.__wvd = W')).length, 2, 're-injected exactly once');
     vm.runInContext("delete window.__wvd", ctx);
     assert.equal(await page.readBig('"after reload"'), 'after reload');
+  } finally { server.close(); }
+});
+
+test('an older helper bundle on the page (a 0.8.x client injected it after a reload) is upgraded before use', async () => {
+  // 0.8.x bundles carry no version stamp and lack the helpers this client calls
+  // (stateAt, revealAt, ...): using them as they are would throw in the page.
+  const emitted = [];
+  const { ctx, onEval } = vmPage({ __JUCE__: { backend: { emitEvent: (n, p) => emitted.push(p.name), addEventListener() {} } } });
+  const { server, state, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    const injections = () => state.evals.filter((c) => c.includes('window.__wvd = W')).length;
+    assert.equal(injections(), 1);
+    const stamp = vm.runInContext('window.__wvd.v', ctx);
+    assert.equal(typeof stamp, 'number');
+    // What a 0.8.x client leaves behind: no stamp, the old names only.
+    vm.runInContext('window.__wvd = { fire: window.__wvd.fire, resolveAll: window.__wvd.resolveAll }', ctx);
+    assert.equal(await page.fireBackend('doThing'), true);
+    assert.deepEqual(emitted, ['doThing']);
+    assert.equal(injections(), 2, 're-injected once');
+    assert.equal(vm.runInContext('window.__wvd.v', ctx), stamp);
+    assert.equal(vm.runInContext('typeof window.__wvd.stateAt', ctx), 'function');
+    // An older stamp is upgraded too; a newer one (a newer client's bundle) is used as it is.
+    vm.runInContext(`window.__wvd.v = ${stamp - 1}`, ctx);
+    await page.fireBackend('again');
+    assert.equal(injections(), 3);
+    vm.runInContext(`window.__wvd.v = ${stamp + 1}`, ctx);
+    await page.fireBackend('newer');
+    assert.equal(injections(), 3);
+    assert.deepEqual(emitted, ['doThing', 'again', 'newer']);
   } finally { server.close(); }
 });
 
@@ -2055,10 +2086,10 @@ test('readBig (chunk fallback): successive chunks that use up the budget reject;
     const value = 'abcdefghij';
     const onEval = (code) => {
       if (code.includes('window.__wvd =')) return 'ok';
-      if (code.includes('__wvd.bigInit(')) { seen.init = code; return value.length; }
-      const m = code.match(/__wvd\.bigAt\("[^"]+", (\d+), (\d+)\)/);
+      if (code.includes('__wvd.bufInit(')) { seen.init = code; return value.length; }
+      const m = code.match(/__wvd\.bufAt\("[^"]+", (\d+), (\d+)\)/);
       if (m) { seen.at++; clock.skew += 4; return value.slice(+m[1], +m[1] + +m[2]); }
-      if (code.includes('__wvd.bigFree(')) { seen.free++; return 1; }
+      if (code.includes('__wvd.bufFree(')) { seen.free++; return 1; }
       return 'ok';
     };
     const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
@@ -2113,8 +2144,8 @@ test('the page-side lease covers the call: at least its own timeout plus a margi
   const seen = {};
   const onEval = (code) => {
     if (code.includes('window.__wvd =')) return 'ok';
-    if (code.includes('__wvd.bigInit(')) { seen.init = code; return 2; }
-    if (code.includes('__wvd.bigAt(')) return 'ab';
+    if (code.includes('__wvd.bufInit(')) { seen.init = code; return 2; }
+    if (code.includes('__wvd.bufAt(')) return 'ab';
     return 1;
   };
   const mock = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
@@ -2162,7 +2193,7 @@ test('readBig without a timeout leases its fallback buffer past a slow slice req
       win.__wvd._now = () => now;
       return 'ok';
     }
-    if (code.includes('__wvd.bigAt(') && slow) { slow = false; advance(15000); }
+    if (code.includes('__wvd.bufAt(') && slow) { slow = false; advance(15000); }
     return vm.runInContext(code, ctx);
   };
   const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
@@ -2170,4 +2201,187 @@ test('readBig without a timeout leases its fallback buffer past a slow slice req
     const page = await openPage(port);
     assert.equal(await page.readBig('"x".repeat(50)', { chunk: 20 }), 'x'.repeat(50));
   } finally { server.close(); }
+});
+
+test('a 0.8.1 client injecting its helper bundle mid-read does not swap out the fallback read', async () => {
+  // A 0.8.x client reuses window.__wvd and redefines its own helpers (bigInit,
+  // bigAt, bigFree: no lease) while this client reads a leased buffer. Slices
+  // 15 s apart must keep refreshing the lease (20 s here) to the end.
+  const BUNDLE_081 = fs.readFileSync(new URL('./reference/page-helpers-0.8.1.js', import.meta.url), 'utf8');
+  let now = 1000;
+  const timers = [];
+  const advance = (ms) => {
+    now += ms;
+    for (const t of timers.splice(0).sort((a, b) => a.at - b.at)) { if (t.at <= now) t.fn(); else timers.push(t); }
+  };
+  const win = { document: { querySelectorAll: () => [] } };
+  win.window = win;
+  const ctx = vm.createContext({ window: win, document: win.document, getComputedStyle: () => ({}),
+    setTimeout: (fn, ms) => { timers.push({ fn, at: now + ms }); return timers.length; } });
+  let slices = 0;
+  const onEval = (code) => {
+    if (code.includes('window.__wvd = W')) {
+      vm.runInContext(PAGE_HELPERS, ctx);
+      win.__wvd._now = () => now;
+      return 'ok';
+    }
+    if (/__wvd\.(bufAt|bigAt)\(/.test(code)) { // bigAt: the name the 0.9 client used before
+      if (++slices === 2) assert.equal(vm.runInContext(BUNDLE_081, ctx), 'ok', 'the 0.8.1 bundle installs over ours');
+      if (slices > 1) advance(15000);
+    }
+    return vm.runInContext(code, ctx);
+  };
+  const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.readBig('"x".repeat(50)', { chunk: 10, timeoutMs: 15000 }), 'x'.repeat(50));
+    assert.equal(slices, 5);
+    assert.equal(typeof win.__wvd.bigAt, 'function', 'the 0.8.1 client keeps its own helpers');
+  } finally { server.close(); }
+});
+
+test('evaluate asks the host for undefined; a request without the field gets null from a 0.9 host on WebView2', async () => {
+  // A 0.9 host with WebView2: undefined is recovered (no `result`) only when asked.
+  const onEval = (code, state) => {
+    const m = state.evalMessages[state.evalMessages.length - 1];
+    if (code === 'void 0') return m.keepUndefined === true ? { __raw: '{"id":$ID,"op":"eval","ok":true}' } : null;
+    return 'ok';
+  };
+  const { server, state, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.evaluate('void 0'), undefined);
+    const sent = state.evalMessages.filter((m) => m.code === 'void 0');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].keepUndefined, true, 'the client opts in');
+    assert.ok(state.evalMessages.every((m) => m.keepUndefined === true || m.code.includes('window.__wvd = W')),
+      'every eval of the session opts in (the helper injection needs no answer but ok)');
+    assert.equal(await page.evaluate('null'), 'ok');
+  } finally { server.close(); }
+});
+
+// ---- a 0.8.1 client and this one on the same page ------------------------------
+// Both reuse window.__wvd and redefine their helpers on each injection. Whatever
+// a 0.8.1 client calls must keep 0.8.1's behaviour after this bundle installs,
+// and this client must keep working after a 0.8.1 bundle installs over it.
+
+// One page: a button partly left of an 800x600 viewport (x -80..20). The hit test
+// sees only what is inside the viewport; scrollIntoView moves the button the way
+// a browser would (centre, or the nearest edge).
+function mixedPage() {
+  const VW = 800, VH = 600;
+  const events = [];
+  let who = null;
+  const btn = {
+    tagName: 'BUTTON', textContent: 'Go', children: [], childNodes: [],
+    rect: null,
+    getAttribute: () => null,
+    getBoundingClientRect() { const r = this.rect; return { x: r.x, y: r.y, width: r.w, height: r.h, left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }; },
+    contains(o) { return o === btn; },
+    scrollIntoView(o = {}) {
+      const r = btn.rect;
+      if (o.inline === 'center') r.x = (VW - r.w) / 2; else if (r.x < 0) r.x = 0; else if (r.x + r.w > VW) r.x = VW - r.w;
+      if (o.block === 'center') r.y = (VH - r.h) / 2; else if (r.y < 0) r.y = 0; else if (r.y + r.h > VH) r.y = VH - r.h;
+    },
+    dispatchEvent(e) { events.push({ who, type: e.type, x: e.clientX, y: e.clientY }); return true; },
+  };
+  const reset = () => { btn.rect = { x: -80, y: 10, w: 100, h: 20 }; };
+  reset();
+  const style = { display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflow: 'visible', overflowX: 'visible', overflowY: 'visible', transform: 'none' };
+  const document = {
+    querySelectorAll: (s) => (s === '#go' ? [btn] : []),
+    elementFromPoint: (x, y) => {
+      if (x < 0 || y < 0 || x >= VW || y >= VH) return null;
+      const r = btn.rect;
+      return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h ? btn : null;
+    },
+    getElementById: () => null,
+  };
+  class Ev { constructor(type, init) { Object.assign(this, init); this.type = type; } }
+  const ctx = vm.createContext({ document, innerWidth: VW, innerHeight: VH, getComputedStyle: () => style, MouseEvent: Ev, PointerEvent: Ev });
+  ctx.window = ctx;
+  const onEval = (code) => vm.runInContext(code, ctx);
+  return { ctx, btn, events, reset, onEval, as: (w) => { who = w; } };
+}
+
+const CLIENT_081 = new URL('./reference/client-0.8.1/e2e.mjs', import.meta.url);
+const BUNDLE_081_FILE = new URL('./reference/page-helpers-0.8.1.js', import.meta.url);
+
+// Runs a 0.8.1 client's click, hover and a W.state read with the bundles loaded
+// in `order` ('081' alone, '081+09' or '09+081'); a 0.9 client clicks too when
+// it is connected. Returns what each one dispatched and saw.
+async function mixedRun(order) {
+  const { connect: connect081 } = await import(CLIENT_081.href);
+  const p = mixedPage();
+  const { server, port } = await startMock({ onEval: p.onEval });
+  const pages = [];
+  const open = async (v) => {
+    const pg = v === '081'
+      ? await connect081({ host: '127.0.0.1', port, token: 'T', timeout: 2000, interval: 10, log: () => {} })
+      : await openPage(port, { timeout: 2000, interval: 10 });
+    pages.push(pg);
+    return pg;
+  };
+  try {
+    const seq = order.split('+');
+    const byV = {};
+    for (const v of seq) byV[v] = await open(v);
+    const legacy = byV['081'];
+    const out = {};
+    p.reset();
+    out.stateBefore = JSON.parse(vm.runInContext('JSON.stringify(window.__wvd.state(document.querySelectorAll("#go")[0]))', p.ctx));
+    p.as('081'); p.reset();
+    await legacy.locator('#go').click();
+    out.click = p.events.filter((e) => e.who === '081' && e.type === 'click');
+    out.clickRect = { ...p.btn.rect };
+    p.reset();
+    const mark = p.events.length;
+    await legacy.locator('#go').hover();
+    out.hover = p.events.slice(mark).filter((e) => e.who === '081' && e.type === 'mouseover');
+    out.stateAfter = JSON.parse(vm.runInContext('JSON.stringify(window.__wvd.state(document.querySelectorAll("#go")[0]))', p.ctx));
+    if (byV['09']) {
+      p.as('09'); p.reset();
+      await byV['09'].locator('#go').click();
+      out.click09 = p.events.filter((e) => e.who === '09' && e.type === 'click');
+      out.rect09 = { ...p.btn.rect };
+    }
+    return out;
+  } finally {
+    for (const pg of pages) pg.close();
+    server.close();
+  }
+}
+
+test('a connected 0.8.1 client clicks, hovers and reads state as it did alone, with this bundle loaded before or after its own', async () => {
+  const alone = await mixedRun('081');
+  // 0.8.1 alone: the button is scrolled to the viewport centre and clicked there.
+  assert.deepEqual(alone.click.map((e) => [e.x, e.y]), [[400, 300]]);
+  assert.deepEqual(alone.hover.map((e) => [e.x, e.y]), [[400, 300]]);
+  for (const order of ['081+09', '09+081']) {
+    const mixed = await mixedRun(order);
+    assert.deepEqual(mixed.click, alone.click, `${order}: the 0.8.1 click lands where it did alone`);
+    assert.deepEqual(mixed.hover, alone.hover, `${order}: the 0.8.1 hover too`);
+    assert.deepEqual(mixed.stateBefore, alone.stateBefore, `${order}: W.state of a partly hidden button is 0.8.1's`);
+    assert.deepEqual(mixed.stateAfter, alone.stateAfter, `${order}: W.state after the scroll too`);
+    // This client still clicks the button, inside its box and the viewport.
+    assert.equal(mixed.click09.length, 1, `${order}: the 0.9 client clicked`);
+    const [c] = mixed.click09, r = mixed.rect09;
+    assert.ok(c.x >= Math.max(0, r.x) && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h, `${order}: the 0.9 click is on the visible button (${JSON.stringify({ c, r })})`);
+  }
+});
+
+test('every helper the 0.8.1 bundle defines has 0.8.1\'s code in this bundle', () => {
+  // A 0.8.1 client calls these names; the only way to keep its behaviour
+  // whichever bundle installed last is for both bundles to define them alike.
+  const text = fs.readFileSync(BUNDLE_081_FILE, 'utf8').replace(/\r\n/g, '\n'); // a Windows checkout may have CRLF
+  const load = (src) => {
+    const ctx = vm.createContext({ document: { querySelectorAll: () => [] }, getComputedStyle: () => ({}) });
+    ctx.window = ctx;
+    vm.runInContext(src, ctx);
+    return ctx.__wvd;
+  };
+  const old = load(text), cur = load(PAGE_HELPERS);
+  const names = Object.keys(old).filter((k) => typeof old[k] === 'function');
+  assert.ok(names.length >= 15, `found the 0.8.1 helpers (${names.join(', ')})`);
+  for (const k of names) assert.equal(String(cur[k]), String(old[k]), `W.${k} is 0.8.1's`);
 });

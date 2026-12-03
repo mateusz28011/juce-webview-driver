@@ -128,6 +128,37 @@ juce::var makeEvalReply (const juce::var& id, bool ok, const juce::var& result,
     return juce::var (r.get());
 }
 
+// Runs `code` through `fn`. keepUndefined()'s evaluator tells undefined from null
+// only when `recoverUndefined` (one at a time, with a deadline per request);
+// otherwise it submits the script as written at once, in one request with no
+// deadline, as before it existed (WebView2's `null` for `undefined`). Any other
+// evaluator runs the script as it always did.
+void runEval (const WebViewDriver::EvalFn& fn, const juce::String& code, bool recoverUndefined,
+              WebViewDriver::EvalCallback done)
+{
+    if (auto* k = fn.target<detail::KeepUndefined>(); k != nullptr && ! recoverUndefined)
+        k->asWritten (code, std::move (done));
+    else
+        fn (code, std::move (done));
+}
+
+// An evaluator that was replaced or stopped: keepUndefined()'s fails what it still
+// owes with `why` and ignores late answers, on the message thread.
+void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why)
+{
+    if (old == nullptr || old.target<detail::KeepUndefined>() == nullptr)
+        return;
+    auto cancel = [retired = std::move (old), why]
+    {
+        if (auto* k = retired.target<detail::KeepUndefined>())
+            k->cancel (why);
+    };
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        cancel();
+    else
+        juce::MessageManager::callAsync (std::move (cancel));
+}
+
 juce::var makeBoundsReply (const juce::var& id, juce::Rectangle<int> b)
 {
     auto r = makeReply (id, "bounds", ! b.isEmpty());
@@ -1079,11 +1110,15 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     void handleEval (const std::shared_ptr<Connection>& conn, const juce::var& id, const juce::var& msg)
     {
         const auto code = msg.getProperty ("code", juce::var()).toString();
+        // Opt-in (protocol 2, additive): only a client that asks gets `undefined`
+        // recovered on WebView2; any other request keeps its `null`, as in 0.8.x.
+        const bool keepUndefined = msg.getProperty ("keepUndefined", false).isBool()
+                                && (bool) msg.getProperty ("keepUndefined", false);
         std::weak_ptr<Impl>       weakSelf = shared_from_this();
         std::weak_ptr<Connection> weakConn = conn;
 
         // evaluateJavascript MUST be called on the message thread.
-        juce::MessageManager::callAsync ([weakSelf, weakConn, id, code]()
+        juce::MessageManager::callAsync ([weakSelf, weakConn, id, code, keepUndefined]()
         {
             auto self = weakSelf.lock();
             if (! self || ! self->running.load()) return;
@@ -1100,7 +1135,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 return;
             }
 
-            fn (code, [weakConn, id] (bool ok, juce::var result, juce::String error)
+            runEval (fn, code, keepUndefined, [weakConn, id] (bool ok, juce::var result, juce::String error)
             {
                 if (auto c = weakConn.lock())
                     c->write (makeLine (makeEvalReply (id, ok, result, ok ? juce::String() : juce::String ("EVAL_ERROR"), error)));
@@ -1129,9 +1164,11 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //     truncated ok — if a chunk is missing or shorter than that.
     //
     // Each eval completion fires on the message thread, so the whole state machine
-    // runs there. The job holds no reference to its own callbacks: the evaluator
-    // holds the only strong refs (via the pending completion), so a finished — or
-    // abandoned — job is freed rather than leaking its accumulated result.
+    // runs there. The job holds no reference to its own callbacks: only the
+    // evaluator's pending completion does (on Windows also keepUndefined's queue
+    // and deadline timer, which let go of it the moment that evaluation settles),
+    // so a finished job is freed at once rather than holding its accumulated
+    // result, and an abandoned one when its evaluation fails or is dropped.
     struct EvalBigJob : public std::enable_shared_from_this<EvalBigJob>
     {
         EvalBigJob (EvalFn f, std::weak_ptr<Connection> c, juce::var requestId, juce::String k)
@@ -1172,7 +1209,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         void start (const juce::String& code)
         {
             auto self = shared_from_this();
-            fn (initScript (code), [self] (bool ok, juce::var result, juce::String error)
+            runEval (fn, initScript (code), false, [self] (bool ok, juce::var result, juce::String error)
             {
                 self->onInit (ok, result, error);
             });
@@ -1200,7 +1237,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 return succeed(); // the last chunk read already deleted the page copy
 
             auto self = shared_from_this();
-            fn (chunkScript(), [self] (bool ok, juce::var result, juce::String error)
+            runEval (fn, chunkScript(), false, [self] (bool ok, juce::var result, juce::String error)
             {
                 self->onChunk (ok, result, error);
             });
@@ -1232,7 +1269,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
 
         void cleanup()
         {
-            fn (cleanupScript(), [] (bool, juce::var, juce::String) {});
+            runEval (fn, cleanupScript(), false, [] (bool, juce::var, juce::String) {});
         }
 
         void fail (const juce::String& message)
@@ -1763,14 +1800,19 @@ void WebViewDriver::stop()
     for (auto& c : conns)
         c->teardown(); // shutdown first, join both threads, then close the fd
 
+    WebViewDriver::EvalFn oldEval;
     {
         std::lock_guard<std::mutex> lk (impl->fnMutex);
+        oldEval            = std::move (impl->evalFn);
         impl->evalFn       = nullptr;
         impl->boundsFn     = nullptr;
         impl->screenshotFn = nullptr;
         impl->streamFn     = nullptr;
         impl->layerScopeFn = nullptr;
     }
+    // The connections are closed already: what the evaluator still owes is let go
+    // of (its late answers dispatch nothing more), and nobody hears the error.
+    retireEvaluator (std::move (oldEval), "not completed: the bridge stopped");
 }
 
 bool WebViewDriver::isRunning() const noexcept { return impl->running.load(); }
@@ -1778,8 +1820,15 @@ int  WebViewDriver::getPort()   const noexcept { return impl->port; }
 
 void WebViewDriver::setEvalFunction (EvalFn fn)
 {
-    std::lock_guard<std::mutex> lk (impl->fnMutex);
-    impl->evalFn = std::move (fn);
+    EvalFn old;
+    {
+        std::lock_guard<std::mutex> lk (impl->fnMutex);
+        old = std::exchange (impl->evalFn, std::move (fn));
+    }
+    // connect() again: the old evaluator's evals in flight and queued (eval_big
+    // jobs included) fail now with this error, not 30 s later or never, and its
+    // late answers dispatch nothing.
+    retireEvaluator (std::move (old), "not completed: evaluator replaced");
 }
 
 void WebViewDriver::setBoundsFunction (BoundsFn fn)

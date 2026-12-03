@@ -142,7 +142,7 @@ else()
         WEBVIEW_DRIVER_ENABLED=1
         JUCE_MODAL_LOOPS_PERMITTED=1)
 
-    # The [reveal] case drives the page with the real Node client.
+    # The [reveal] cases drive the page with the real Node client.
     find_program(WVD_NODE_EXECUTABLE node)
     if(NOT WVD_NODE_EXECUTABLE)
         message(FATAL_ERROR "juce_webview_driver tests: the hosted WebView fixture cannot be built: node was not found "
@@ -151,7 +151,8 @@ else()
     endif()
     target_compile_definitions(webview_driver_hosted_tests PRIVATE
         WVD_NODE_EXECUTABLE="${WVD_NODE_EXECUTABLE}"
-        WVD_REVEAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/reveal-click.mjs")
+        WVD_REVEAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/reveal-click.mjs"
+        WVD_TOP_LAYER_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/top-layer-click.mjs")
 
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver

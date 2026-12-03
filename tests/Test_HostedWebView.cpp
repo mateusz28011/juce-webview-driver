@@ -44,6 +44,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
@@ -340,7 +341,13 @@ public:
         return juce::JSON::toString (result, true);
     }
 
-    juce::String describe (const juce::String& code) { return describeReply (request ("eval", { { "code", code } })); }
+    /** Evaluates `code` as a 0.9 client does (asking for `undefined`), or as a 0.8.x
+        client does (`keepUndefined` false: the field is left out). */
+    juce::String describe (const juce::String& code, bool keepUndefined = true)
+    {
+        return describeReply (keepUndefined ? request ("eval", { { "code", code }, { "keepUndefined", true } })
+                                            : request ("eval", { { "code", code } }));
+    }
 
     /** The requests keepUndefined sent, with Evaluator::webView2Style. */
     std::vector<juce::String> sentScripts;
@@ -440,6 +447,67 @@ Files rotatedScrollerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
+// A page whose <dialog> and popover sit inside #frame, a 60x20 box at the top
+// left with a transform and overflow:hidden: the containing block of an
+// ordinary fixed box, which would clip it to nothing. Opened, each is in the
+// top layer, drawn in the middle of the viewport, and the buttons inside get
+// their clicks. Each click records the button it landed on.
+Files topLayerPage()
+{
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd top layer fixture</title><style>"
+                              "html, body { margin: 0; padding: 0; overflow: hidden; }"
+                              "#frame { position: absolute; left: 0; top: 0; width: 60px; height: 20px;"
+                              " overflow: hidden; transform: translate(0, 0); }"
+                              "dialog, [popover] { margin: auto; width: 160px; height: 80px; padding: 0; border: 0; }"
+                              "button { width: 120px; height: 40px; margin: 20px; padding: 0; border: 0; }"
+                              "</style></head><body>"
+                              "<div id=\"frame\">"
+                              "<dialog id=\"dlg\"><button id=\"in-dialog\">in dialog</button></dialog>"
+                              "<div id=\"pop\" popover=\"manual\"><button id=\"in-popover\">in popover</button></div>"
+                              "</div>"
+                              "<script>window.clicks = [];"
+                              "for (const b of document.querySelectorAll('button'))"
+                              " b.addEventListener('click', () => clicks.push(b.id));\n"
+                              + pageGlobals + "</script></body></html>" } };
+}
+
+// Runs a client script (tests/hosted/*.mjs) on Node against page while this
+// thread pumps the message loop the bridge's evals run on, and returns the JSON
+// object it printed last.
+juce::var runClientScript (HostedPage& page, const char* nodePath, const char* scriptPath)
+{
+    const juce::File node (nodePath), script (scriptPath);
+    if (! node.existsAsFile())
+        FAIL (("node not found at " + node.getFullPathName()).toStdString());
+
+    juce::ChildProcess client;
+    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
+                                               page.discoveryFile().getFullPathName() },
+                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
+    // Drain the pipe while the client runs (a full pipe would stall it); the read
+    // ends at EOF, once the client has exited or been killed.
+    juce::String output;
+    std::thread drain ([&] { output = client.readAllProcessOutput(); });
+    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
+    bool terminated = finished;
+    if (! finished)
+    {
+        client.kill();
+        terminated = client.waitForProcessToFinish (10000); // reaps it
+    }
+    drain.join(); // the killed client's end of the pipe is closed: EOF
+    INFO ("client output: " << output);
+    REQUIRE (terminated);
+    REQUIRE (finished);
+    CHECK (client.getExitCode() == 0);
+
+    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
+    const auto result = juce::JSON::parse (line);
+    REQUIRE (result.isObject());
+    CHECK (result.getProperty ("error", {}).toString().isEmpty());
+    return result;
+}
+
 // A page that cannot open (no display, no WebView2 runtime, a setup failure)
 // fails the case with the reason.
 #define OPEN_PAGE(page)                                                                         \
@@ -528,6 +596,35 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
     CHECK (sink.isObject());
 
     CHECK_FALSE (page.tookFocus());
+}
+
+TEST_CASE ("A hosted WebView answers a request that does not ask for undefined as a 0.8.x host did",
+           "[hosted][webview2_serialisation]")
+{
+    // keepUndefined over a WebView2-style evaluator: the script runs once, as
+    // written, and its undefined arrives as null.
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+    for (const auto* code : { "void 0", "void 0; // done", "++calls, void 0" })
+    {
+        INFO (code);
+        const auto first = page.sentScripts.size();
+        CHECK (page.describe (code, false) == "null");
+        REQUIRE (page.sentScripts.size() == first + 1);
+        CHECK (page.sentScripts[first] == code);
+    }
+    CHECK (page.describe ("calls", false) == "1");
+
+    // The WebView as connect() wires it: WebView2 gives null, as 0.8.x did; WKWebView
+    // and WebKitGTK give undefined (a 0.8.x host's reply there was not JSON at all).
+    HostedPage connected (plainPage(), Evaluator::asConnected);
+    OPEN_PAGE (connected)
+   #if JUCE_WINDOWS
+    CHECK (connected.describe ("void 0", false) == "null");
+   #else
+    CHECK (connected.describe ("void 0", false) == "undefined");
+   #endif
+    CHECK (connected.describe ("void 0") == "undefined");
 }
 
 TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each script once",
@@ -694,13 +791,17 @@ TEST_CASE ("A hosted WebView runs pipelined evals in the order they were sent",
     HostedPage page (plainPage(), Evaluator::webView2Style);
     OPEN_PAGE (page)
 
-    // The first is a statement script, whose fallback takes several requests; the
-    // second must still run after it.
-    const int first  = page.send ("eval", { { "code", "v = 1; void 0" } });
-    const int second = page.send ("eval", { { "code", "v = 2" } });
+    // A 0.8.x client's request (run as written) goes to the WebView at once and
+    // runs first. Of the two that ask for undefined, the first is a statement
+    // script, whose fallback takes several requests; the second must still run
+    // after it.
+    const int legacy = page.send ("eval", { { "code", "v = v * 10" } });
+    const int first  = page.send ("eval", { { "code", "v = 1; void 0" }, { "keepUndefined", true } });
+    const int second = page.send ("eval", { { "code", "v = v + 2" }, { "keepUndefined", true } });
+    CHECK (HostedPage::describeReply (page.reply (legacy)) == "100");
     CHECK (HostedPage::describeReply (page.reply (first)) == "null");
-    CHECK (HostedPage::describeReply (page.reply (second)) == "2");
-    CHECK (page.describe ("v") == "2");
+    CHECK (HostedPage::describeReply (page.reply (second)) == "3");
+    CHECK (page.describe ("v") == "3");
 
     CHECK_FALSE (page.tookFocus());
 }
@@ -746,31 +847,11 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
    #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_REVEAL_CLICK_SCRIPT)
     FAIL ("node was not found at configure time: the client half of this case runs on Node");
    #else
-    const juce::File node (WVD_NODE_EXECUTABLE), script (WVD_REVEAL_CLICK_SCRIPT);
-    if (! node.existsAsFile())
-        FAIL (("node not found at " + node.getFullPathName()).toStdString());
-
     HostedPage page (rotatedScrollerPage(), Evaluator::asConnected);
     OPEN_PAGE (page)
 
-    // The real client (tools/e2e.mjs) drives the page in a child process while
-    // this thread pumps the message loop the bridge's evals run on.
-    juce::ChildProcess client;
-    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
-                                               page.discoveryFile().getFullPathName() },
-                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
-    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
-    if (! finished)
-        client.kill();
-    const auto output = client.readAllProcessOutput();
-    INFO ("client output: " << output);
-    REQUIRE (finished);
-    CHECK (client.getExitCode() == 0);
-
-    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
-    const auto result = juce::JSON::parse (line);
-    REQUIRE (result.isObject());
-    CHECK (result.getProperty ("error", {}).toString().isEmpty());
+    // The real client (tools/e2e.mjs) drives the page in a child process.
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_REVEAL_CLICK_SCRIPT);
 
     // #corner: hit where its corner shows, without scrolling (a probe grid over
     // its box misses the triangle, and a reveal would scroll).
@@ -799,6 +880,39 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
     INFO ("scroll after the reveal: " << juce::JSON::toString (far.getProperty ("scroll", {}), true));
     CHECK ((double) scroll->getReference (1) > 0.0);
 
+    CHECK_FALSE (page.tookFocus());
+   #endif
+}
+
+TEST_CASE ("The client hits and clicks a modal dialog and a popover drawn in the top layer from inside a transformed, clipping box",
+           "[hosted][reveal][top-layer]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_TOP_LAYER_CLICK_SCRIPT)
+    FAIL ("node was not found at configure time: the client half of this case runs on Node");
+   #else
+    HostedPage page (topLayerPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_TOP_LAYER_CLICK_SCRIPT);
+    INFO ("client result: " << juce::JSON::toString (result, true));
+    // The modal dialog: every engine the fixture runs on has showModal().
+    const auto dialog = result.getProperty ("dialog", {});
+    CHECK ((bool) dialog.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (dialog.getProperty ("clicks", {}), true) == "[\"in-dialog\"]");
+
+    // The popover: in the top layer where the engine has the Popover API, else an
+    // ordinary box that the frame clips away.
+    const auto popover = result.getProperty ("popover", {});
+    INFO ("Popover API: " << (bool) popover.getProperty ("supported", false));
+    if ((bool) popover.getProperty ("supported", false))
+    {
+        CHECK ((bool) popover.getProperty ("hit", false));
+        CHECK (juce::JSON::toString (popover.getProperty ("clicks", {}), true) == "[\"in-dialog\", \"in-popover\"]");
+    }
+    else
+    {
+        CHECK_FALSE ((bool) popover.getProperty ("hit", true));
+    }
     CHECK_FALSE (page.tookFocus());
    #endif
 }
