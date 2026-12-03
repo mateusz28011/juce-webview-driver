@@ -218,11 +218,6 @@ public:
         holder.removeFromDesktop();
         juce::Desktop::getInstance().removeFocusChangeListener (this);
         discovery.deleteFile();
-
-       #if JUCE_LINUX || JUCE_BSD
-        // Reap whatever the WebKitGTK child left behind (JUCE reaps the child itself).
-        for (int status = 0; waitpid (-1, &status, WNOHANG) > 0;) {}
-       #endif
     }
 
     /** Empty when the page is ready and the client is authenticated; else why not. */
@@ -571,6 +566,37 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
 TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
            "[hosted][teardown]")
 {
+    // JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with
+    // the child already dead that write raises SIGPIPE, which would end this run.
+    struct IgnoreSigpipe
+    {
+        struct sigaction old {};
+        IgnoreSigpipe()
+        {
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset (&ignore.sa_mask);
+            sigaction (SIGPIPE, &ignore, &old);
+        }
+        ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
+    };
+
+    // However the test ends, nothing it started outlives it.
+    struct KillLeftovers
+    {
+        ~KillLeftovers()
+        {
+            const auto leftovers = descendantsOf (getpid());
+            for (auto pid : leftovers)
+                kill (pid, SIGKILL);
+            for (auto pid : leftovers)
+                waitpid (pid, nullptr, 0); // our own children; others fail with ECHILD at once
+        }
+    };
+
+    const KillLeftovers killLeftovers;
+    const IgnoreSigpipe ignoreSigpipe;
+
     std::set<pid_t> tree;
     {
         HostedPage page (plainPage(), Evaluator::asConnected);
