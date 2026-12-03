@@ -905,3 +905,29 @@ test('an ancestor under the point counts as a hit, as in 0.8.1: a pointer-events
     assert.equal(installHelpers({ body, viewport: { w: 800, h: 600 }, elementFromPoint: () => el() }).hitAt(target), null);
   }
 });
+
+test('a filter on <html> does not contain a fixed target: revealAt leaves the window alone', () => {
+  // Filter Effects: filter and backdrop-filter on the root element do not
+  // establish a containing block (and so neither does will-change for them).
+  // The fixed target stays fixed to the viewport, so no window scroll can
+  // reveal it, and none may be tried.
+  for (const style of [{ filter: 'brightness(0.8)' }, { backdropFilter: 'blur(2px)' }, { webkitBackdropFilter: 'blur(2px)' }, { willChange: 'filter' }]) {
+    const scrolls = [];
+    const windowProps = { scrollX: 0, scrollY: 0,
+      scrollBy: (o) => scrolls.push(['by', o.left, o.top]), scrollTo: (x, y) => scrolls.push(['to', x, y]) };
+    const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 }, style });
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html });
+    const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, parentNode: body, style: { position: 'fixed' } });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html, elementFromPoint: () => body });
+    W.revealAt(fixed, { x: 5, y: 5 });
+    assert.deepEqual(scrolls, [], `${JSON.stringify(style)}: no window scroll`);
+  }
+  // On <body> a filter does contain it (the body is not the root).
+  const scrolls = [];
+  const windowProps = { scrollX: 0, scrollY: 0, scrollBy: (o) => scrolls.push(o.top), scrollTo: () => {} };
+  const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 } });
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html, style: { filter: 'brightness(0.8)' } });
+  const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, parentNode: body, style: { position: 'fixed' } });
+  installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html, elementFromPoint: () => body }).revealAt(fixed, { x: 5, y: 5 });
+  assert.ok(scrolls.length > 0, 'a filtered body contains it: the window is scrolled');
+});

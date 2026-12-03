@@ -197,12 +197,14 @@ export const PAGE_HELPERS = `(() => {
   // are never probed, so a clipping container under a clipped row is no hit.
   var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
   // Does this style make the element a containing block for position:fixed (and
-  // therefore also position:absolute) descendants?
-  var fixedContainer = function (cs) {
+  // therefore also position:absolute) descendants? root: the element is the
+  // document's root, where filter and backdrop-filter (and will-change for
+  // them) do not (Filter Effects); a transform there does.
+  var fixedContainer = function (cs, root) {
     var set = function (v) { return !!v && v !== 'none'; };
     return set(cs.transform) || set(cs.translate) || set(cs.rotate) || set(cs.scale) || set(cs.perspective)
-      || set(cs.filter) || set(cs.backdropFilter) || set(cs.webkitBackdropFilter)
-      || /paint|layout|strict|content/.test(cs.contain || '') || /transform|perspective|filter/.test(cs.willChange || '')
+      || (!root && (set(cs.filter) || set(cs.backdropFilter) || set(cs.webkitBackdropFilter)))
+      || /paint|layout|strict|content/.test(cs.contain || '') || (root ? /transform|perspective/ : /transform|perspective|filter/).test(cs.willChange || '')
       || (!!cs.containerType && cs.containerType !== 'normal');
   };
   // The 2x2 linear part [a, b, c, d] (as in matrix(a, b, c, d, e, f)) of one
@@ -368,7 +370,7 @@ export const PAGE_HELPERS = `(() => {
     // The walk stops at a body whose overflow belongs to the viewport, or at the
     // root: neither clips here, but either can still be the containing block of
     // a fixed box (a transform on it), which then scrolls with the document.
-    for (; mode === 'fixed' && p; p = p === de ? null : flatParent(p)) if (fixedContainer(getComputedStyle(p))) mode = 'flow';
+    for (; mode === 'fixed' && p; p = p === de ? null : flatParent(p)) if (fixedContainer(getComputedStyle(p), p === de)) mode = 'flow';
     // Still fixed at the root: the viewport is its containing block, so
     // scrolling the window does not move it.
     out.fixed = mode === 'fixed';
