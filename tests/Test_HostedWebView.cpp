@@ -40,6 +40,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
@@ -140,8 +141,13 @@ bool processExists (pid_t pid)
 pid_t webKitChild()
 {
     for (auto pid : descendantsOf (getpid()))
-        if (juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().contains ("--juce-gtkwebkitfork-child"))
+    {
+        // The arguments are NUL-separated, so read bytes: a String ends at argv[0].
+        juce::MemoryBlock cmdline;
+        juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsData (cmdline);
+        if (std::string (static_cast<const char*> (cmdline.getData()), cmdline.getSize()).find ("--juce-gtkwebkitfork-child") != std::string::npos)
             return pid;
+    }
     return 0;
 }
 #endif
