@@ -27,7 +27,7 @@ even though you "already allowed it". Fix it by signing the Standalone with a
    Keychain Access → Certificate Assistant → Create a Certificate →
    Self-Signed Root, type "Code Signing", e.g. named "My Local Codesign".
 2. Re-sign the built app with it after every build. A CMake `POST_BUILD` step
-   does this automatically; [`examples/demo-plugin/CMakeLists.txt`](../examples/demo-plugin/CMakeLists.txt)
+   does this automatically; [`examples/demo-plugin/CMakeLists.txt`](https://github.com/mateusz28011/juce-webview-driver/blob/main/examples/demo-plugin/CMakeLists.txt)
    has a copyable one driven by `-DLOCAL_CODESIGN_IDENTITY="My Local Codesign"`.
    By hand:
 
