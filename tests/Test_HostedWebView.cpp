@@ -128,6 +128,15 @@ std::set<pid_t> descendantsOf (pid_t root)
     return out;
 }
 
+// The start time in /proc/<pid>/stat (field 22): with the pid, it names one
+// process, so a pid reused since it was read is never taken for it.
+juce::String processStartTime (pid_t pid)
+{
+    const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
+    const auto fields = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
+    return fields.size() > 19 ? fields[19] : juce::String();
+}
+
 bool processExists (pid_t pid)
 {
     const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
@@ -763,12 +772,25 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
     };
 
-    // However the test ends, nothing it started outlives it.
+    // However the test ends, nothing it started outlives it: the processes below
+    // this one now, and those recorded before the kill, which the kill may have
+    // reparented away from this process (each checked by its start time).
     struct KillLeftovers
     {
+        std::map<pid_t, juce::String> known; // pid -> start time
+
+        void remember (const std::set<pid_t>& pids)
+        {
+            for (auto pid : pids)
+                known.emplace (pid, processStartTime (pid));
+        }
+
         ~KillLeftovers()
         {
-            const auto leftovers = descendantsOf (getpid());
+            std::set<pid_t> leftovers = descendantsOf (getpid());
+            for (const auto& [pid, started] : known)
+                if (started.isNotEmpty() && processStartTime (pid) == started)
+                    leftovers.insert (pid);
             for (auto pid : leftovers)
                 kill (pid, SIGKILL);
             for (auto pid : leftovers)
@@ -776,7 +798,7 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         }
     };
 
-    const KillLeftovers killLeftovers;
+    KillLeftovers killLeftovers;
     const IgnoreSigpipe ignoreSigpipe;
 
     std::set<pid_t> tree;
@@ -788,6 +810,7 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         const auto child = webKitChild();
         REQUIRE (child != 0);
         tree = descendantsOf (getpid());
+        killLeftovers.remember (tree);
         REQUIRE (tree.count (child) == 1);
 
         // The child dies without a goodbye, as when it crashes or a CI job is cancelled.
