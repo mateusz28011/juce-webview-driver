@@ -523,10 +523,10 @@ struct KeepUndefinedQueue
     ScheduleFn schedule;
     std::deque<std::shared_ptr<KeepUndefinedEvaluation>> queue;
     std::shared_ptr<KeepUndefinedEvaluation> current; // the evaluation in flight, if any
-    // Run as written, unanswered. Held weakly: only the WebView's pending
-    // completion owns such an evaluation, so an eval_big job (which holds this
-    // evaluator to read its next chunk) and the evaluator never own each other.
-    std::vector<std::weak_ptr<KeepUndefinedEvaluation>> direct;
+    // Run as written, unanswered. Owned here, so one whose answer the WebView
+    // drops is still failed when the evaluator is replaced. (An eval_big job
+    // holds this evaluator only weakly, so the two never own each other.)
+    std::vector<std::shared_ptr<KeepUndefinedEvaluation>> direct;
     bool busy = false;
     bool cancelled = false;
     std::atomic<bool> retired { false }; // set by retire(), on any thread
@@ -595,9 +595,8 @@ struct KeepUndefinedQueue
         if (current != nullptr)
             owed.push_front (std::move (current));
         current = nullptr;
-        for (auto& w : direct)
-            if (auto e = w.lock())
-                owed.push_back (std::move (e));
+        for (auto& e : direct)
+            owed.push_back (std::move (e));
         direct.clear();
         for (auto& e : owed)
             e->settle (false, juce::var(), why);
@@ -751,9 +750,7 @@ struct KeepUndefined
 
         auto e  = std::make_shared<KeepUndefinedEvaluation>();
         e->done = std::move (done);
-        auto& d = queue->direct;
-        d.erase (std::remove_if (d.begin(), d.end(), [] (const auto& w) { return w.expired(); }), d.end());
-        d.push_back (e);
+        queue->direct.push_back (e);
 
         std::weak_ptr<KeepUndefinedQueue> weak = queue;
         // Retired since refused(): submit() fails it (it is in `direct`) instead.
@@ -763,9 +760,7 @@ struct KeepUndefined
             if (q == nullptr || ! q->live() || e->settled)
                 return;
             auto& pending = q->direct;
-            pending.erase (std::remove_if (pending.begin(), pending.end(),
-                                           [&e] (const auto& w) { return w.expired() || w.lock() == e; }),
-                           pending.end());
+            pending.erase (std::remove (pending.begin(), pending.end(), e), pending.end());
             e->settle (ok, std::move (value), std::move (error));
         });
     }

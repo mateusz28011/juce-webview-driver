@@ -142,6 +142,33 @@ void runEval (const WebViewDriver::EvalFn& fn, const juce::String& code, bool re
         fn (code, std::move (done));
 }
 
+// An evaluator held without keeping keepUndefined()'s alive: that evaluator owns
+// the requests it has sent, so a holder whose callback is among them must not
+// own it back. Any other evaluator is held as it is.
+struct WeakEvaluator
+{
+    std::weak_ptr<detail::KeepUndefinedQueue> queue;
+    std::function<juce::String()>             makeNonce;
+    WebViewDriver::EvalFn                     other;
+
+    static WeakEvaluator of (WebViewDriver::EvalFn fn)
+    {
+        if (auto* k = fn.target<detail::KeepUndefined>())
+            return { k->queue, k->makeNonce, nullptr };
+        return { {}, nullptr, std::move (fn) };
+    }
+
+    // The evaluator, or nullptr once keepUndefined()'s is gone.
+    WebViewDriver::EvalFn lock() const
+    {
+        if (other)
+            return other;
+        if (auto q = queue.lock())
+            return detail::KeepUndefined { std::move (q), makeNonce };
+        return nullptr;
+    }
+};
+
 // An evaluator that was replaced or stopped: keepUndefined()'s is retired before
 // this returns, on any thread, so a late answer dispatches nothing (no eval_big
 // chunk read or cleanup through it) and no request reaches its WebView. What it
@@ -1181,17 +1208,19 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //
     // Each eval completion fires on the message thread, so the whole state machine
     // runs there. The job holds no reference to its own callbacks: only the
-    // evaluator's pending completion does (keepUndefined, on Windows, tracks an
-    // eval_big request only weakly, so the job and the evaluator it holds never
-    // own each other), so a finished job is freed at once rather than holding its
-    // accumulated result, and an abandoned one when its evaluation fails or is dropped.
+    // evaluator's pending completion does, so a finished job is freed at once
+    // rather than holding its accumulated result, and an abandoned one when its
+    // evaluation fails or is dropped. keepUndefined's evaluator (Windows) owns
+    // the requests it sent until they are answered or it is replaced, so the job
+    // holds it weakly: the two never own each other, and a request whose answer
+    // WebView2 drops still fails, and is cleaned up, when connect() replaces it.
     struct EvalBigJob : public std::enable_shared_from_this<EvalBigJob>
     {
         EvalBigJob (std::weak_ptr<Impl> o, EvalFn f, std::weak_ptr<Connection> c, juce::var requestId, juce::String k)
-            : owner (std::move (o)), fn (std::move (f)), conn (std::move (c)), id (std::move (requestId)), key (std::move (k)) {}
+            : owner (std::move (o)), evaluator (WeakEvaluator::of (std::move (f))), conn (std::move (c)), id (std::move (requestId)), key (std::move (k)) {}
 
         std::weak_ptr<Impl>       owner;
-        EvalFn                    fn;
+        WeakEvaluator             evaluator;
         std::weak_ptr<Connection> conn;
         juce::var                 id;
         juce::String              key;
@@ -1224,10 +1253,20 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                    "if(g&&typeof g==='object')delete g['" + key + "'];return 0;})()";
         }
 
+        // Through the evaluator the job started with, as written; failed at once
+        // if that evaluator is gone.
+        void run (const juce::String& script, WebViewDriver::EvalCallback done) const
+        {
+            if (auto fn = evaluator.lock())
+                runEval (fn, script, false, std::move (done));
+            else
+                done (false, juce::var(), "not run: evaluator replaced");
+        }
+
         void start (const juce::String& code)
         {
             auto self = shared_from_this();
-            runEval (fn, initScript (code), false, [self] (bool ok, juce::var result, juce::String error)
+            run (initScript (code), [self] (bool ok, juce::var result, juce::String error)
             {
                 self->onInit (ok, result, error);
             });
@@ -1255,7 +1294,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                 return succeed(); // the last chunk read already deleted the page copy
 
             auto self = shared_from_this();
-            runEval (fn, chunkScript(), false, [self] (bool ok, juce::var result, juce::String error)
+            run (chunkScript(), [self] (bool ok, juce::var result, juce::String error)
             {
                 self->onChunk (ok, result, error);
             });
@@ -1291,7 +1330,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         void cleanup()
         {
             const auto script = cleanupScript();
-            runEval (fn, script, false, [o = owner, script] (bool ok, juce::var, juce::String)
+            run (script, [o = owner, script] (bool ok, juce::var, juce::String)
             {
                 if (ok)
                     return;
