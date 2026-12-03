@@ -275,6 +275,13 @@ export const PAGE_HELPERS: string = `(() => {
     for (var x = n; x; x = x.parentNode || x.host) if (x === el) return true;
     return false;
   };
+  // Does a pointer at a point where n is topmost reach el? n is el, one of its
+  // composed descendants, or one of its composed ancestors (as in 0.8.1): a
+  // pointer-events:none target, or one under its parent's own hit area (a
+  // ::before/::after overlay), gets the events through that ancestor, as a
+  // real pointer's would. Points outside the part of el its containers show
+  // are never probed, so a clipping container under a clipped row is no hit.
+  var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants?
   var fixedContainer = function (cs) {
@@ -520,15 +527,13 @@ export const PAGE_HELPERS: string = `(() => {
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
   // focus ring) a thin occluder over the centre pixel would otherwise read as
   // not-clickable even though the control is fully reachable. A real blocking
-  // overlay covers the whole box, so every probe point fails the same way. Only
-  // the element itself or one of its composed descendants counts as a hit: an
-  // ancestor under the point (often the clipping container) means the pointer
-  // would land somewhere else.
+  // overlay covers the whole box, so every probe point fails the same way. The
+  // element, a composed descendant or a composed ancestor counts as a hit (see
+  // reaches); anything else under the point means the pointer would land there.
   // Returns the first reachable point and the element under it, or null.
   // With pos ({x, y}: CSS px from the top-left of el's bounding client rect, i.e.
   // after transforms) ONLY that point is tested: it must lie in the visible part
-  // of the box and el (or a composed descendant) must be topmost there; under a
-  // rotation the box corners lie outside el itself and so are not actionable.
+  // of the box, and what is topmost there must reach el (see reaches).
   // The generated action code calls hitAt/revealAt/stateAt: closures over this
   // bundle's own functions, so an older client that re-injects its bundle (and
   // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
@@ -543,7 +548,7 @@ export const PAGE_HELPERS: string = `(() => {
         var px = b.left + pos.x, py = b.top + pos.y;
         if (!(px >= v.l && px < v.r && py >= v.t && py < v.b && inClips(cl, px, py))) return null;
         var at = document.elementFromPoint(px, py);
-        return at && owns(el, at) ? { x: px, y: py, top: at } : null;
+        return at && reaches(el, at) ? { x: px, y: py, top: at } : null;
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
@@ -568,7 +573,7 @@ export const PAGE_HELPERS: string = `(() => {
         var x = pts[i][0], y = pts[i][1];
         if (!inClips(cl, x, y)) continue;
         var top = document.elementFromPoint(x, y);
-        if (top && owns(el, top)) return { x: x, y: y, top: top };
+        if (top && reaches(el, top)) return { x: x, y: y, top: top };
       }
     } catch (e) {}
     return null;

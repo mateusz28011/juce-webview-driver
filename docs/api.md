@@ -375,9 +375,12 @@ enabled (not for `hover`), hit-testable, and its box held still across two polls
   some of them) across the part of the element its scroll containers show: the viewport and the scrollport (padding box) of every
   overflow container on its containing-block chain, so `position: fixed` and
   `absolute` boxes skip the containers they escape, slotted content follows the
-  flat tree, and a `body` that is its own scroll container clips too. Only the
-  element itself or one of its composed descendants counts as hit; an ancestor
-  under the point (often the clipping container) does not. A container's
+  flat tree, and a `body` that is its own scroll container clips too. The
+  element, one of its composed descendants or one of its composed ancestors
+  counts as hit (so a `pointer-events: none` target, or one under its parent's
+  `::after`, is hit through that ancestor, as in 0.8.x); anything else under
+  the point does not. A point outside the part its containers show is never
+  probed, so the container of a clipped row is not a hit. A container's
   scrollport is mapped through its composed transform (`getBoxQuads` where the
   browser has it, else the computed transforms of it and its ancestors), so a
   mirrored (`scaleX(-1)`), rotated or skewed container clips on the side it is
@@ -415,7 +418,8 @@ under a decorative overlay). A target that never becomes actionable rejects with
   needs trusted input are out of scope: nothing reaches the OS.
 - `position` ([`Position`](#position)): click at that point instead of a
   hit-tested one. Actionability hit-tests **exactly** that point (it must be in
-  the visible part of the box, with the element or a composed descendant on top),
+  the visible part of the box, with the element, a composed descendant or a
+  composed ancestor on top),
   the dispatch re-verifies it and retries like any pointer action, and the events
   are dispatched there. With `force`, the events go to the element itself at that
   point.

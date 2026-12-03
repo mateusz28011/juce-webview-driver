@@ -63,9 +63,6 @@ commit comparisons are available from the linked GitHub Releases.
 
 ### Changed
 
-- A target with `pointer-events: none` (or inside a `pointer-events: none`
-  wrapper) now fails actionability, since a real pointer would not reach it:
-  locate its interactive ancestor, or pass `force: true`.
 - `readBig({ timeoutMs })` now bounds the whole read, every slice and helper
   re-injection included, and the chunked fallback buffer has a lease, so a
   client that disconnects mid-read does not leave it in the page. The lease is
@@ -117,10 +114,12 @@ commit comparisons are available from the linked GitHub Releases.
   dispatch the events at a point the hit-test reached instead of the element's
   centre. The hit-test only probes the part of the element that its scroll
   containers show (their scrollports, following the containing-block chain of
-  fixed and absolute elements and slotted content), and only the element or its
-  descendants count as hit, so a clipped row no longer counts as clickable
-  because its container sits under the point. If the target stops being
-  hittable between the check and the dispatch, the action waits and retries;
+  fixed and absolute elements and slotted content), so a clipped row no longer
+  counts as clickable because its container sits under the point. As before,
+  the element, a descendant or an ancestor under a probed point counts as hit
+  (a `pointer-events: none` target is hit through its parent). If the target
+  stops being hittable between the check and the dispatch, the action waits
+  and retries;
   `force` still dispatches on the element directly. Read-only calls never
   scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the

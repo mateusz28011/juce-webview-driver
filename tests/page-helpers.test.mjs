@@ -340,10 +340,14 @@ test('the body clips like a scroll container when the root element does not prop
   assert.equal(W2.state(row).hit, true, 'the viewport, not the body, clips');
 });
 
-test('hitPoint: only the target or its composed descendants count, never an ancestor', () => {
+test('hitPoint: the target, its composed descendants and its ancestors count, an unrelated element does not', () => {
   const s = nestedScroller({ rowY: 40 });
+  // An ancestor under a visible point (0.8.1's rule): the pointer reaches the
+  // row through it. A clipped row is never probed (see the clipped-row test).
   const W = installHelpers({ elementFromPoint: () => s.scroller, viewport: { w: 800, h: 600 } });
-  assert.equal(W.hitPoint(s.row), null, 'the container under the point is not the row');
+  assert.equal(W.hitPoint(s.row).top, s.scroller, 'the container under a visible point of the row');
+  assert.equal(installHelpers({ elementFromPoint: () => el(), viewport: { w: 800, h: 600 } }).hitPoint(s.row), null,
+    'an unrelated element over the row');
   // A node inside the row's own shadow root (retargeting aside) is the row's.
   const inner = { parentNode: { nodeType: 11, host: s.row } };
   assert.ok(installHelpers({ elementFromPoint: () => inner, viewport: { w: 800, h: 600 } }).hitPoint(s.row));
@@ -473,7 +477,9 @@ test('hitPoint with a position tests exactly that point of the bounding box', ()
   top = child;
   assert.ok(W.hitPoint(target, { x: 5, y: 15 }), 'a descendant under the point counts');
   top = parent;
-  assert.equal(W.hitPoint(target, { x: 5, y: 15 }), null, 'an ancestor under an explicit point does not');
+  assert.ok(W.hitPoint(target, { x: 5, y: 15 }), 'an ancestor under an explicit point counts, as at an unpositioned one');
+  top = el();
+  assert.equal(W.hitPoint(target, { x: 5, y: 15 }), null, 'an unrelated element under the point does not');
   top = target;
   assert.equal(W.hitPoint(target, { x: 40, y: 5 }), null, 'x == width is outside the box');
   assert.equal(W.hitPoint(target, { x: 5, y: -1 }), null);
@@ -874,4 +880,28 @@ test('an unpositioned hit in a 45deg scrollport still probes the centre and quar
   assert.deepEqual([hit.x, hit.y], [75, 15]);
   const quarter = [[50, 30], [25, 15], [75, 15], [25, 45], [75, 45]].filter(([x, y]) => inDiamond(x, y));
   assert.deepEqual(probes.slice(0, probes.length), quarter.slice(0, probes.length), 'the centre and quarter points come first, in order');
+});
+
+test('an ancestor under the point counts as a hit, as in 0.8.1: a pointer-events:none target, a target under its parent', () => {
+  // A pointer-events:none target is never what elementFromPoint returns: its
+  // parent is, there. Likewise a target under its parent's ::after overlay.
+  // Both were clickable in 0.8.1 and the events go to that parent, as with a
+  // real pointer.
+  for (const style of [{ pointerEvents: 'none' }, {}]) {
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+    const parent = el({ tag: 'LABEL', rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: body });
+    const target = el({ tag: 'SPAN', rect: { x: 10, y: 10, w: 50, h: 20 }, parentNode: parent, style });
+    parent.contains = (o) => o === parent || o === target;
+    body.contains = (o) => o === body || o === parent || o === target;
+    const W = installHelpers({ body, viewport: { w: 800, h: 600 }, elementFromPoint: () => parent });
+    const hit = W.hitAt(target);
+    assert.ok(hit, JSON.stringify(style));
+    assert.equal(hit.top, parent, 'the events go to the element under the point');
+    assert.deepEqual([hit.x, hit.y], [35, 20], 'at the centre, as before');
+    assert.equal(W.stateAt(target).hit, true);
+    assert.ok(W.hitAt(target, { x: 5, y: 5 }), 'a positioned hit too');
+    assert.equal(W.revealAt(target), false, 'nothing to reveal');
+    // An unrelated element over it still blocks it.
+    assert.equal(installHelpers({ body, viewport: { w: 800, h: 600 }, elementFromPoint: () => el() }).hitAt(target), null);
+  }
 });
