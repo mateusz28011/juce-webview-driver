@@ -870,6 +870,176 @@ TEST_CASE ("WebViewDriver destroys an evaluator retired off the message thread o
     bridge.stop();
 }
 
+// JUCE may refuse to post the cancellation of an evaluator retired on a worker
+// while the MessageManager still exists (a quit is under way). The evaluator is
+// then neither settled nor destroyed on the worker: it is held for the message
+// thread, which lets go of it when it next retires an evaluator (the bridge's
+// stop() there, as a rule) or runs a posted cancellation.
+TEST_CASE ("An evaluator retired on a worker whose cancellation JUCE refuses to post is let go of on the message thread only",
+           "[webview_driver][eval_completion]")
+{
+    struct Probe
+    {
+        std::thread::id* where = nullptr;
+        ~Probe() { if (where != nullptr) *where = std::this_thread::get_id(); }
+    };
+    std::thread::id destroyedOn, settledOn;
+    juce::String error;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    WebViewDriver::EvalFn fn;
+    {
+        auto probe = std::make_shared<Probe>();
+        probe->where = &destroyedOn;
+        fn = webview_driver::detail::keepUndefined (
+            [probe, &waiting] (const juce::String&, WebViewDriver::EvalCallback cb) { waiting.push_back (std::move (cb)); },
+            [] { return juce::String ("N"); },
+            [] (int, std::function<void()>) {});
+    }
+    fn.target<webview_driver::detail::KeepUndefined>()->asWritten ("stuck()", [&] (bool, juce::var, juce::String e)
+    {
+        settledOn = std::this_thread::get_id();
+        error = e;
+    });
+    REQUIRE (waiting.size() == 1);
+    waiting.clear(); // the WebView lets go of the request: only `fn` holds the evaluator
+
+    bool refused = false;
+    std::thread worker ([&]
+    {
+        webview_driver::detail::retireEvaluator (std::move (fn), "not completed: evaluator replaced",
+                                                 [&refused] (std::function<void()> f)
+                                                 {
+                                                     f = nullptr; // as JUCE does: the message is deleted at once
+                                                     refused = true;
+                                                     return false;
+                                                 });
+    });
+    worker.join();
+    REQUIRE (refused);
+    CHECK (settledOn == std::thread::id());   // nothing settled on the worker
+    CHECK (destroyedOn == std::thread::id()); // nor destroyed there
+
+    webview_driver::detail::releaseRetiredEvaluators(); // the message thread
+    CHECK (settledOn == std::this_thread::get_id());
+    CHECK (error == "not completed: evaluator replaced");
+    CHECK (destroyedOn == std::this_thread::get_id());
+}
+
+// The eval_big cleanup that goes to the bridge's current evaluator is sent
+// again when that evaluator is retired before it completes it (connect() once
+// more): the evaluator set then gets it.
+TEST_CASE ("WebViewDriver resends an eval_big cleanup to the next evaluator when the one taking it is retired first",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_cleanup_resent.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19351, disc);
+    REQUIRE (port != 0);
+
+    auto holding = [] (std::vector<juce::String>& sent, std::vector<WebViewDriver::EvalCallback>& waiting)
+    {
+        return webview_driver::detail::keepUndefined (
+            [&sent, &waiting] (const juce::String& script, WebViewDriver::EvalCallback cb)
+            {
+                sent.push_back (script);
+                waiting.push_back (std::move (cb)); // never answered
+            },
+            [] { return juce::String ("N"); },
+            [] (int, std::function<void()>) {});
+    };
+    std::vector<juce::String> aSent, bSent, cSent;
+    std::vector<WebViewDriver::EvalCallback> aWaiting, bWaiting;
+    bridge.setEvalFunction (holding (aSent, aWaiting));
+
+    auto c = authedClient (port, tokenOf (disc));
+    REQUIRE (sendLine (*c, R"j({"id":90,"op":"eval_big","code":"'x'.repeat(10)"})j"));
+    const auto start = juce::Time::getMillisecondCounter();
+    while (aSent.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+        pumpMessages (5);
+    REQUIRE (aSent.size() == 1); // the init request, unanswered
+
+    // connect() again: the read fails, and its cleanup goes to B, which holds it.
+    bridge.setEvalFunction (holding (bSent, bWaiting));
+    REQUIRE (bSent.size() == 1);
+    CHECK (bSent[0].startsWith ("/*eval_big:free k"));
+
+    // And again before B completes it: C gets the cleanup.
+    bridge.setEvalFunction ([&cSent] (const juce::String& script, WebViewDriver::EvalCallback cb)
+    {
+        cSent.push_back (script);
+        cb (true, juce::var (0), {});
+    });
+    pumpMessages (20);
+    REQUIRE (cSent.size() == 1);
+    CHECK (cSent[0] == bSent[0]);
+
+    const auto reply = recvReply (*c, 3000);
+    CHECK ((int) reply.getProperty ("id", -1) == 90);
+    CHECK (reply.getProperty ("error", {}).getProperty ("message", {}).toString().contains ("evaluator replaced"));
+    bridge.stop();
+}
+
+// Two bridges in one process may end up evaluating in the same page (connect()
+// to another bridge's WebView). Their eval_big slots never share a key, so the
+// cleanup of one never deletes a value the other is still reading.
+TEST_CASE ("WebViewDriver gives each bridge eval_big slot keys of its own",
+           "[webview_driver][bridge][eval_completion]")
+{
+    FakeBigPage page;
+    page.valueOf = [] (const juce::String& expr) { return expr == "big" ? std::u16string (u"0123456789") : std::u16string(); };
+
+    auto disc1 = tempDisc ("wvd_disc_eval_keys_1.json"), disc2 = tempDisc ("wvd_disc_eval_keys_2.json");
+    WebViewDriver one, two;
+    const int port1 = one.start (19361, disc1);
+    const int port2 = two.start (19371, disc2);
+    REQUIRE (port1 != 0);
+    REQUIRE (port2 != 0);
+
+    // Bridge two's chunk read waits; bridge one's runs at once.
+    std::vector<std::pair<juce::String, WebViewDriver::EvalCallback>> held;
+    two.setEvalFunction ([&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+    {
+        if (script.startsWith ("/*eval_big:chunk "))
+            held.emplace_back (script, std::move (cb));
+        else
+            page.eval (script, cb);
+    });
+    one.setEvalFunction ([&page] (const juce::String& script, WebViewDriver::EvalCallback cb) { page.eval (script, cb); });
+
+    auto c2 = authedClient (port2, tokenOf (disc2));
+    REQUIRE (sendLine (*c2, R"j({"id":91,"op":"eval_big","code":"big"})j"));
+    const auto start = juce::Time::getMillisecondCounter();
+    while (held.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+        pumpMessages (5);
+    REQUIRE (held.size() == 1); // two's value is stored, its read waits
+
+    // One's empty value: stored, then its slot is cleaned up.
+    auto c1 = authedClient (port1, tokenOf (disc1));
+    REQUIRE (sendLine (*c1, R"j({"id":92,"op":"eval_big","code":"''"})j"));
+    const auto r1 = recvReply (*c1, 3000);
+    CHECK ((bool) r1.getProperty ("ok", false));
+    CHECK (page.cleanups == 1);
+
+    REQUIRE (page.initScripts.size() == 2);
+    const auto keyOf = [] (const juce::String& init) { return init.fromFirstOccurrenceOf ("init ", false, false).upToFirstOccurrenceOf ("*/", false, false); };
+    INFO ("keys " << keyOf (page.initScripts[0]) << " " << keyOf (page.initScripts[1]));
+    CHECK (keyOf (page.initScripts[0]) != keyOf (page.initScripts[1]));
+    for (const auto& init : page.initScripts)
+        CHECK (keyOf (init).containsOnly ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"));
+
+    // Two's read goes on: its value is still there.
+    auto [script, cb] = std::move (held[0]);
+    held.clear();
+    page.eval (script, cb);
+    const auto r2 = recvReply (*c2, 3000);
+    INFO (juce::JSON::toString (r2, true));
+    CHECK ((bool) r2.getProperty ("ok", false));
+    CHECK (r2.getProperty ("result", {}).toString() == "0123456789");
+
+    one.stop();
+    two.stop();
+}
+
 // retire() waits for a submission already under way on the message thread, and
 // once it returns nothing more is submitted: a completion that passed its own
 // check just before cannot send another request after the retirement.
@@ -879,7 +1049,7 @@ TEST_CASE ("keepUndefined's retire waits for a submission in progress, and nothi
     std::vector<juce::String> sent;
     std::vector<WebViewDriver::EvalCallback> waiting;
     std::thread worker;
-    std::atomic<bool> retireReturned { false };
+    std::atomic<bool> retiring { false }, retireReturned { false };
     bool returnedDuringSubmit = true;
     WebViewDriver::EvalFn evaluate;
     evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& script, WebViewDriver::EvalCallback cb)
@@ -889,9 +1059,20 @@ TEST_CASE ("keepUndefined's retire waits for a submission in progress, and nothi
         if (script == "b()")
         {
             // Retired from another thread while this request is being submitted.
+            // Wait until the worker is calling retire(), then give that call time
+            // to return: it must not, while this submission runs.
             auto* k = evaluate.target<webview_driver::detail::KeepUndefined>();
-            worker = std::thread ([k, &retireReturned] { k->retire ("not completed: evaluator replaced"); retireReturned = true; });
-            std::this_thread::sleep_for (std::chrono::milliseconds (200));
+            worker = std::thread ([k, &retiring, &retireReturned]
+            {
+                retiring = true;
+                k->retire ("not completed: evaluator replaced");
+                retireReturned = true;
+            });
+            while (! retiring.load())
+                std::this_thread::yield();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds (200);
+            while (! retireReturned.load() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for (std::chrono::milliseconds (1));
             returnedDuringSubmit = retireReturned.load();
         }
     },

@@ -169,29 +169,7 @@ struct WeakEvaluator
     }
 };
 
-// An evaluator that was replaced or stopped: keepUndefined()'s is retired before
-// this returns, on any thread, so a late answer dispatches nothing (no eval_big
-// chunk read or cleanup through it) and no request reaches its WebView. What it
-// still owes fails with `why` on the message thread, where the posted
-// cancellation also lets go of it: its callbacks are settled and it is destroyed
-// there, never on the calling thread (unless JUCE refuses the post: no message
-// thread is left then).
-void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why)
-{
-    auto* k = old != nullptr ? old.target<detail::KeepUndefined>() : nullptr;
-    if (k == nullptr)
-        return;
-    k->retire (why);
-    auto cancel = [retired = std::move (old)]
-    {
-        if (auto* r = retired.target<detail::KeepUndefined>())
-            r->queue->live();
-    };
-    if (juce::MessageManager::existsAndIsCurrentThread())
-        cancel();
-    else
-        juce::MessageManager::callAsync (std::move (cancel));
-}
+using detail::retireEvaluator;
 
 juce::var makeBoundsReply (const juce::var& id, juce::Rectangle<int> b)
 {
@@ -850,6 +828,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
 
     std::mutex   fnMutex;
     EvalFn       evalFn;
+    std::uint64_t evalGeneration = 0; // under fnMutex: advanced whenever evalFn is replaced or cleared
     BoundsFn     boundsFn;
     ScreenshotFn screenshotFn;
     StreamFn     streamFn;
@@ -857,6 +836,9 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
 
     std::shared_ptr<CaptureTracker> captures = std::make_shared<CaptureTracker>();
     std::atomic<std::uint64_t>      evalBigCounter { 0 };
+    // eval_big slot keys start with this: unique to the bridge, so that two
+    // bridges evaluating in one page never delete each other's slots.
+    const juce::String              evalBigKeyPrefix { "k" + juce::Uuid().toString() + "_" };
 
     juce::String token;          // session auth token ("" = auth disabled)
     juce::File   discoveryFile;  // {port,token} written here for client auto-discovery (legacy single file)
@@ -1193,12 +1175,14 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //     global the expression uses. Its value is passed to the helper.
     //   * value -> string: undefined/null -> ''; a string as-is; anything else
     //     JSON.stringify(v), and '' if that yields undefined.
-    //   * stored at window.__webviewDriverBig[key] (key unique per request, so
-    //     concurrent eval_big calls never interfere); deleted after the last chunk
+    //   * stored at window.__webviewDriverBig[key] (key unique per request and
+    //     per bridge, so concurrent eval_big calls, and bridges that evaluate in
+    //     one page, never interfere); deleted after the last chunk
     //     and on any error. A read cut short by connect() again (the evaluator
     //     is replaced) cannot clean up through the retired evaluator, so the
-    //     cleanup goes through the new one, which in the usual reconnect talks to
-    //     the same page. Without one (the bridge stopped), or when the new
+    //     cleanup goes through the new one (and the next, if that one is replaced
+    //     before it completes it), which in the usual reconnect talks to the
+    //     same page. Without one (the bridge stopped), or when the new
     //     evaluator belongs to another page, the value stays until the page
     //     navigates. There is no time limit: a slow read is never cut off.
     //   * chunks are at most kEvalBigChunk UTF-16 units, one shorter when a chunk
@@ -1358,24 +1342,42 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     };
 
     // Message thread: runs `script` as written through the evaluator set now, if
-    // the bridge runs and has one; its answer is ignored.
+    // the bridge runs and has one. If that evaluator fails it because it was
+    // replaced meanwhile (retired between this read and the submission, or
+    // before it answered), the one set since gets it; any other answer is ignored.
     void evalOnCurrent (const juce::String& script)
     {
         if (! running.load())
             return;
         EvalFn fn;
+        std::uint64_t generation = 0;
         {
             std::lock_guard<std::mutex> lk (fnMutex);
             fn = evalFn;
+            generation = evalGeneration;
         }
-        if (fn)
-            runEval (fn, script, false, [] (bool, juce::var, juce::String) {});
+        if (! fn)
+            return;
+        std::weak_ptr<Impl> weakSelf = shared_from_this();
+        runEval (fn, script, false, [weakSelf, script, generation] (bool ok, juce::var, juce::String)
+        {
+            auto self = weakSelf.lock();
+            if (ok || self == nullptr)
+                return;
+            bool replaced = false;
+            {
+                std::lock_guard<std::mutex> lk (self->fnMutex);
+                replaced = self->evalGeneration != generation;
+            }
+            if (replaced)
+                self->evalOnCurrent (script);
+        });
     }
 
     void handleEvalBig (const std::shared_ptr<Connection>& conn, const juce::var& id, const juce::var& msg)
     {
         const auto code = msg.getProperty ("code", juce::var()).toString();
-        const auto key  = "k" + juce::String ((juce::int64) ++evalBigCounter);
+        const auto key  = evalBigKeyPrefix + juce::String ((juce::int64) ++evalBigCounter);
         std::weak_ptr<Impl>       weakSelf = shared_from_this();
         std::weak_ptr<Connection> weakConn = conn;
 
@@ -1887,6 +1889,7 @@ void WebViewDriver::stop()
         std::lock_guard<std::mutex> lk (impl->fnMutex);
         oldEval            = std::move (impl->evalFn);
         impl->evalFn       = nullptr;
+        ++impl->evalGeneration;
         impl->boundsFn     = nullptr;
         impl->screenshotFn = nullptr;
         impl->streamFn     = nullptr;
@@ -1906,6 +1909,7 @@ void WebViewDriver::setEvalFunction (EvalFn fn)
     {
         std::lock_guard<std::mutex> lk (impl->fnMutex);
         old = std::exchange (impl->evalFn, std::move (fn));
+        ++impl->evalGeneration;
     }
     // connect() again: the old evaluator's evals in flight and queued (eval_big
     // jobs included) fail now with this error, not 30 s later or never, and its
