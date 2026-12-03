@@ -216,14 +216,16 @@ const rows = await page.evaluateAsync(`(async () => {
 `fetchResource(path, { as = 'text', baseUrl, timeout }?: FetchResourceOptions)` —
 fetch `path` with the page's own `fetch` and return the body: a `string` for
 `as: 'text'`, the parsed value for `'json'` (`fetchResource<T>`), a `Uint8Array` for
-`'bytes'` (`ResourceBodyType` is that union).
+`'bytes'` (`ResourceBodyType` is that union). Options typed as plain
+`FetchResourceOptions`, whose `as` is only known at run time, return `unknown`.
 
 `path` resolves against `baseUrl` when given, else against the JUCE ResourceProvider
 root for the host platform — `juce://juce.backend/` on macOS and Linux,
 `https://juce.backend/` on Windows (WebView2), the value of
-`WebBrowserComponent::getResourceProviderRoot()`. An absolute URL is used as is.
-A non-2xx status rejects (`HTTP 404 fetching …`). On a host whose platform has no
-known root (or that did not answer `hello`) pass `baseUrl`. Built on
+`WebBrowserComponent::getResourceProviderRoot()`. An absolute URL (one with a
+scheme) is used as is and needs no root. A non-2xx status rejects (`HTTP 404
+fetching …`). For a relative path on a host whose platform has no known root (or
+that did not answer `hello`) pass `baseUrl`. Built on
 `evaluateAsync`, so `timeout` and the error cases are the same.
 
 ```js
@@ -237,6 +239,7 @@ const png = await page.fetchResource('snapshot.png', { as: 'bytes' });
 large value as a string without WKWebView's ~100 KB eval stall. `undefined`/`null`
 → `''`, a string as is, anything else `JSON.stringify`. Uses the host's `eval_big`
 op when advertised (one request), else client-side slices of `chunk` UTF-16 units.
+`timeoutMs` bounds the whole read, every slice and a helper re-injection included.
 
 ```js
 const state = JSON.parse(await page.readBig('JSON.stringify(window.store)'));
