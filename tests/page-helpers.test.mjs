@@ -892,11 +892,49 @@ test('revealAt leaves a partly clipped but hittable target alone', () => {
   assert.equal(s.calls.length, 0);
 });
 
+test('revealAt with a position outside the element\'s box scrolls nothing', () => {
+  // The point lies beyond the row's 400 px: no scroll can show it, and a poll
+  // that keeps asking must not keep scrolling the container or the window.
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const rowRect = { x: 0, y: 40, w: 400, h: 20 };
+  const scroller = el({ rect: box, style: { overflowX: 'auto', overflowY: 'hidden' },
+    clientWidth: 200, clientHeight: 100, offsetWidth: 200, offsetHeight: 100, clientLeft: 0, clientTop: 0 });
+  const scrolled = [];
+  Object.defineProperty(scroller, 'scrollLeft', { get: () => 0, set: (v) => { scrolled.push(['left', v]); } });
+  Object.defineProperty(scroller, 'scrollTop', { get: () => 0, set: (v) => { scrolled.push(['top', v]); } });
+  const row = el({ tag: 'DIV', rect: rowRect, parentNode: scroller, scrollIntoView: (o) => scrolled.push(['intoView', o]) });
+  scroller.parentNode = body;
+  scroller.contains = (o) => o === scroller || o === row;
+  const windowProps = { scrollX: 0, scrollY: 0, scrollBy: (o) => scrolled.push(['window', o]), scrollTo: (...a) => scrolled.push(['windowTo', a]) };
+  const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps, elementFromPoint: () => row });
+  for (const pos of [{ x: 500, y: 5 }, { x: 5, y: 40 }, { x: -1, y: 5 }]) {
+    assert.equal(W.revealAt(row, pos), false, JSON.stringify(pos));
+    assert.equal(W.hitAt(row, pos), null, JSON.stringify(pos));
+  }
+  assert.deepEqual(scrolled, []);
+});
+
+test('the undo of a window scroll that did not move a sticky point is instant', () => {
+  // Under html { scroll-behavior: smooth } a plain scrollTo(x, y) animates.
+  const calls = [];
+  const windowProps = { scrollX: 0, scrollY: 0,
+    scrollBy: (o) => { calls.push(['by', o]); windowProps.scrollY += o.top; },
+    scrollTo: (...a) => { calls.push(['to', ...a]); windowProps.scrollY = typeof a[0] === 'object' ? a[0].top : a[1]; } };
+  const sticky = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, style: { position: 'sticky' } });
+  const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps });
+  W.revealAt(sticky, { x: 5, y: 5 });
+  const undo = calls.find((c) => c[0] === 'to');
+  assert.ok(undo, JSON.stringify(calls));
+  assert.deepEqual(JSON.parse(JSON.stringify(undo[1])), { left: 0, top: 0, behavior: 'instant' });
+  assert.equal(windowProps.scrollY, 0);
+});
+
 test('revealAt does not scroll the window for a fixed target, nor when the point does not move', () => {
   const scrolls = [];
   const windowProps = { scrollX: 0, scrollY: 0,
     scrollBy: (o) => { scrolls.push(['by', o.left, o.top]); windowProps.scrollY += o.top; },
-    scrollTo: (x, y) => { scrolls.push(['to', x, y]); windowProps.scrollY = y; } };
+    scrollTo: (o) => { scrolls.push(['to', o.left, o.top]); windowProps.scrollY = o.top; } };
   // position:fixed below the viewport: scrolling the window never brings it in.
   const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, style: { position: 'fixed' } });
   const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps });

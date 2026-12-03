@@ -255,6 +255,24 @@ test('connect({ instance }) requires a confirmed pid and an accepted token', asy
     /record has no pid/);
 });
 
+// The selected instance ran without a token (allowUnauthenticatedLoopback); it
+// exited and an authenticated bridge took its port. connect() still opens with
+// a (tokenless) auth, so that bridge's refusal is reported as port reuse, not
+// as a module older than the client.
+test('connect({ instance }) with a tokenless record reports a port taken by an authenticated bridge as port reuse', async () => {
+  const taken = await startBridge({ pid: process.pid, token: 'OTHER' });
+  await assert.rejects(() => connect({ instance: { port: taken.port, token: '', pid: process.pid }, log: () => {} }),
+    /rejected the instance's token; the instance exited or its port was reused/);
+  assert.deepEqual(taken.state.tokens, [undefined], 'one auth, without a token');
+  await settled(taken.state);
+  assert.equal(taken.state.closed, taken.state.sockets, 'the socket is closed');
+  // Its own bridge (no token) still accepts the tokenless auth.
+  const own = await startBridge({ pid: process.pid, token: null });
+  const page = await connect({ instance: { port: own.port, token: '', pid: process.pid }, log: () => {} });
+  page.close();
+  assert.deepEqual(own.state.tokens, [undefined]);
+});
+
 // An editor closed and another one in the same process took its port. The new
 // bridge runs without a token, so it accepts the stale one, and it reports the
 // same pid: only the per-start instanceId tells it from the selected instance.

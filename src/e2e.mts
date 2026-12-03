@@ -581,7 +581,7 @@ export const PAGE_HELPERS: string = `(() => {
     var sx0 = window.scrollX || window.pageXOffset || 0, sy0 = window.scrollY || window.pageYOffset || 0;
     scrollBy(window, dwx, dwy);
     var q2 = at();
-    if (q2.x === q.x && q2.y === q.y && typeof window.scrollTo === 'function') window.scrollTo(sx0, sy0);
+    if (q2.x === q.x && q2.y === q.y && typeof window.scrollTo === 'function') window.scrollTo({ left: sx0, top: sy0, behavior: 'instant' });
   };
   // The points hitAt probes without a position, in order, for el's box bb,
   // the visible bounds v and the clippers cl (see hitAt).
@@ -689,7 +689,8 @@ export const PAGE_HELPERS: string = `(() => {
       // clipped (a row wider than its scrollport) or move it away.
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
-        if (pos) return !shows(el, v, r.left + pos.x, r.top + pos.y);
+        // A point outside the box is never hit (see hitAt): no scroll helps.
+        if (pos) return pos.x >= 0 && pos.y >= 0 && pos.x < r.width && pos.y < r.height && !shows(el, v, r.left + pos.x, r.top + pos.y);
         if (v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5) return true;
         // visibleRect bounds a rotated or skewed scrollport by its bounding rect:
         // the box is unclipped only if its corners (as drawn, half a pixel in)
@@ -1342,8 +1343,12 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
   let caps: BridgeCapabilities | null;
   let page: Page;
   try {
-    if (resolvedToken) {
-      const auth = await session.request({ op: 'auth', token: resolvedToken });
+    // A selected instance always opens with an auth line, tokenless when its
+    // record has no token (as the CLI does): a bridge that took the port and
+    // wants a token refuses it, which is then reported as port reuse rather
+    // than as an older module whose hello reported nothing.
+    if (resolvedToken || selected) {
+      const auth = await session.request(resolvedToken ? { op: 'auth', token: resolvedToken } : { op: 'auth' });
       // A selected instance must be the bridge that issued the record: a refused
       // token means the port now belongs to someone else. (Legacy connect() keeps
       // going, as it always has, and fails later on the first op.)
