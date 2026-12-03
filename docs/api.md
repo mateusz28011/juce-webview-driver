@@ -53,7 +53,7 @@ const page2 = await connect({ instance: { label: 'Synth B' } }); // a specific r
 | `interval` | `50` | Poll interval of those waits. |
 | `backendTimeoutMs` | `10000` | Completion deadline of [`page.backend`](#pagebackendname-params). |
 | `activate` | — | Foreground the app with this name before connecting ([`activateApp`](#activateappname)). |
-| `activateHost` | `false` | After the handshake, foreground the host by its pid ([`page.activate`](#pageactivate)). macOS only. |
+| `activateHost` | `false` | After the handshake, foreground the host by its pid ([`page.activate`](#pageactivate)). macOS only; a no-op elsewhere. |
 | `log` | file logger | `(line) => void` called for every action. |
 | `logFile` | `$WEBVIEW_DRIVER_LOG_FILE` or `<tmp>/webview_driver_e2e.log` | Where the default logger writes. |
 | `logEcho` | `true` | Whether the default logger echoes to stderr. |
@@ -66,7 +66,11 @@ record's token (`port N rejected the instance's token`); the record has no pid o
 the host does not report one in `hello` (`does not report its pid`), so it cannot
 be confirmed; or the `hello` pid differs from the record's (`port N is served by
 pid A, not the selected instance's pid B`) — the record's host exited and its port
-was reused. Without `instance`, `connect()` checks none of these, as before. Any
+was reused; or the record has an `instanceId` and the `hello` reports another or
+none (`port N is served by another bridge instance`) — in the same process, the
+selected bridge stopped and another took its port (another editor, perhaps without
+a token, so it accepted the stale one). A record from a host older than
+`instanceId` has none, and then the pid check is all there is. Without `instance`, `connect()` checks none of these, as before. Any
 failure, `activateHost` included, closes the socket before rejecting.
 
 ### `activateApp(name)`
@@ -194,16 +198,20 @@ evaluate a promise-valued expression and wait for it to settle.
 - Rejects with `evaluateAsync: the promise rejected: <name>: <message>` when the
   page-side promise rejects; `evaluateAsync timed out after <ms>ms` when it has not
   settled within `timeout` (default: the page timeout; it bounds the whole call,
-  helper re-injection and the value transfer included); `evaluateAsync lost: the
-  page reloaded before the promise settled` on a reload; `bridge connection
+  helper re-injection and the value transfer included); `evaluateAsync slot lost:
+  page reloaded, or not polled within the lease` when the page-side slot is gone
+  (a reload); `bridge connection
   closed` on disconnect. A syntax error in `expr` rejects with `BridgeOpError`
   (`EVAL_ERROR`), or, on a host that reports script errors as a `null` result
   (WebView2), with `evaluateAsync could not start the expression`.
 - The page cannot cancel a promise: on timeout its slot is freed and a late result
   is dropped. The free is sent without waiting for its reply, so it does not
-  extend the call. A slot nobody polls for 10 s (or four poll intervals, if longer)
-  is dropped page-side as well, by a page timer, so a client that disconnects
-  mid-call does not leave its result in the page.
+  extend the call. A slot nobody polls for its lease is dropped page-side as well,
+  by a page timer, so a client that disconnects mid-call does not leave its result
+  in the page. The lease is the call's `timeout` plus 5 s (at least 10 s, and at
+  least four poll intervals); it runs from when the expression returned, and a
+  settlement renews it, so a busy page or a slow synchronous expression does not
+  lose a live call.
 
 ```js
 const rows = await page.evaluateAsync(`(async () => {
@@ -243,7 +251,8 @@ op when advertised (one request), else client-side slices of `chunk` UTF-16 unit
 `timeoutMs` bounds the whole read, every slice and a helper re-injection included:
 no request is sent once it is spent, and the read rejects with `bridge request
 timeout`. The fallback buffer is freed without waiting for the reply, and the page
-drops one nobody reads for 10 s (a client that disconnected mid-read).
+drops one nobody reads for its lease (a client that disconnected mid-read):
+`timeoutMs` plus 5 s, at least 10 s.
 
 ```js
 const state = JSON.parse(await page.readBig('JSON.stringify(window.store)'));
@@ -306,8 +315,9 @@ const [res] = await Promise.all([page.waitForResponse('/api/save'), page.getByTe
 
 `activate(): Promise<boolean>` — bring **this** host to the front by the process
 id it reported in its authenticated `hello` (macOS, an Apple event to that process).
-Resolves `false` on other platforms or when activation failed. Throws when the
-host does not report its pid (a module older than the feature). Use it, or
+Resolves `false` on other platforms (a no-op, before any pid check) or when
+activation failed. On macOS, throws when the host does not report its pid (a
+module older than the feature). Use it, or
 `connect({ activateHost: true })`, instead of `activateApp(name)` when several
 copies of an app run. It runs `osascript -l JavaScript -e "Application(<pid>).activate(); 'ok'"`;
 `$WEBVIEW_DRIVER_OSASCRIPT` names another binary to run in its place, so a test
@@ -358,23 +368,29 @@ last match).
 Pointer actions (`click`, `dblclick`, `hover`) wait until the element is visible,
 enabled (not for `hover`), hit-testable, and its box held still across two polls.
 
-- **Hit-testing** probes up to five points across the part of the element its
-  scroll containers show: the viewport and the scrollport (padding box) of every
+- **Hit-testing** probes up to five points (more when a rotated container hides
+  some of them) across the part of the element its scroll containers show: the viewport and the scrollport (padding box) of every
   overflow container on its containing-block chain, so `position: fixed` and
   `absolute` boxes skip the containers they escape, slotted content follows the
   flat tree, and a `body` that is its own scroll container clips too. Only the
   element itself or one of its composed descendants counts as hit; an ancestor
-  under the point (often the clipping container) does not.
+  under the point (often the clipping container) does not. A container's
+  scrollport is mapped through its composed transform (`getBoxQuads` where the
+  browser has it, else the computed transforms of it and its ancestors), so a
+  mirrored (`scaleX(-1)`), rotated or skewed container clips on the side it is
+  drawn on, and a point must lie inside its quad. Perspective and 3D transforms
+  are projected flat.
 - **Scrolling.** A clipped target is scrolled into view first (`nearest`, then
   `center`, with `behavior: 'instant'` so a smooth-scrolling container has
-  arrived before the re-check). With a `position`, only that point counts: it is
-  scrolled into view in each clipping container and then the viewport, and an
-  element whose point is already visible is not scrolled. Read-only calls never scroll.
+  arrived before the re-check). A target that is already hittable, even partly
+  clipped, is not scrolled. With a `position`, only that point counts: it is
+  scrolled into view in each clipping container (in the container's own,
+  transformed, coordinates) and then the viewport, except for a fixed target,
+  and a window scroll that did not move the point (a stuck sticky target) is
+  undone. Read-only calls never scroll.
 - **Dispatch** happens at the point the hit-test reached, re-verified in the same
   evaluation. If the target stopped being hittable in between (a re-render, an
   overlay), the action waits and tries again until its timeout.
-- Scrollports under mirrored or rotated transforms are not mapped yet
-  ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)).
 
 Options common to them (`ActionOptions`): `timeout`, and `force: true` to skip
 hit-testing and dispatch on the element itself, at its centre (for a control
@@ -469,8 +485,9 @@ What one actionability probe returns (and what locator assertions resolve with):
 
 - A record counts only once confirmed: it has a valid port and a live pid, and
   the bridge on that port accepts the record's token and reports the same pid in
-  `hello`. A stale file, a reused port or pid, a malformed record and a host whose
-  module predates the `hello` pid are never selected. The legacy single file is
+  `hello`, and the record's `instanceId` when it has one. A stale file, a reused port or pid, a malformed record and a host whose
+  module predates the `hello` pid are never selected, nor a later bridge of the
+  same process on the same port (it reports another `instanceId`). The legacy single file is
   not consulted.
 - An explicit selector that matches more than one confirmed instance rejects at
   once with [`InstanceSelectionError`](#instanceselectionerror) code
@@ -482,7 +499,7 @@ What one actionability probe returns (and what locator assertions resolve with):
   that is not a finite number `> 0`; and with the signal's reason when `signal` aborts.
 - A confirmation round-trip gets what is left of `timeout` (at least 100 ms, at
   most 1 s); an abort stops it at once and closes its socket.
-- `connect({ instance })` checks the pid in the authenticated `hello` again, since
+- `connect({ instance })` checks the pid (and `instanceId`) in the authenticated `hello` again, since
   the instance can exit between selection and connection.
 
 ```js
@@ -531,7 +548,7 @@ and `token` belong together.
 `preferredPort` (its own record only, never another instance's), else the lowest
 live instance, else the legacy `~/.juce_webview_driver.json`, else `{}`.
 `Discovery` fields: `port?`, `token?`, `pid?`, `processName?`, `startedAt?`,
-`label?`.
+`label?`, `instanceId?` (random per bridge start; absent on older hosts).
 
 ### `DEFAULT_PORT`
 
@@ -540,8 +557,9 @@ live instance, else the legacy `~/.juce_webview_driver.json`, else `{}`.
 ### Handshake
 
 - `BridgeCapabilities` — `{ protocolVersion, platform ('mac' | 'windows' | 'linux' |
-  'other'), ops, screenshotAvailable, authRequired, moduleVersion?, pid? }`.
-  `pid` is the host process id (absent on modules that predate it).
+  'other'), ops, screenshotAvailable, authRequired, moduleVersion?, pid?, instanceId? }`.
+  `pid` is the host process id, `instanceId` the bridge's random per-start id, as in
+  its discovery record (each absent on modules that predate it).
 - `parseHello(reply): BridgeCapabilities | null` — normalise a `hello` reply; `null`
   when it is not a usable handshake. Never throws.
 - `CLIENT_PROTOCOL_VERSION` — the protocol major this client speaks (`2`).

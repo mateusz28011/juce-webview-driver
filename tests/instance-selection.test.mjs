@@ -48,7 +48,7 @@ const otherLivePid = process.ppid;
 /** A scripted bridge: `token` is required by auth, `pid` goes into hello (omit it
  *  to play a module older than the pid field). Records every auth token and how
  *  many sockets were opened and closed. */
-function startBridge({ pid, token = null } = {}) {
+function startBridge({ pid, token = null, instanceId } = {}) {
   const state = { tokens: [], sockets: 0, closed: 0 };
   const server = net.createServer((sock) => {
     state.sockets++;
@@ -70,7 +70,7 @@ function startBridge({ pid, token = null } = {}) {
           authed = true; reply({}); continue;
         }
         if (!authed) { refuse(); continue; }
-        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: token !== null, ...(pid ? { pid } : {}) });
+        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: token !== null, ...(pid ? { pid } : {}), ...(instanceId ? { instanceId } : {}) });
         else if (m.op === 'eval') reply({ result: 'ok' });
         else reply({});
       }
@@ -83,7 +83,7 @@ function startBridge({ pid, token = null } = {}) {
 
 /** Start a bridge and publish a matching discovery record for it. */
 async function live({ token = 'T', pid = process.pid, ...fields } = {}) {
-  const b = await startBridge({ pid, token });
+  const b = await startBridge({ pid, token, instanceId: fields.instanceId });
   register({ port: b.port, token, pid, ...fields });
   return b;
 }
@@ -204,6 +204,8 @@ test('parseHello keeps the host pid when the reply carries one', () => {
   const base = { ok: true, ops: ['hello'], protocolVersion: 2, platform: 'mac' };
   assert.equal(parseHello({ ...base, pid: 4242 }).pid, 4242);
   assert.equal('pid' in parseHello(base), false, 'absent on older hosts');
+  assert.equal(parseHello({ ...base, instanceId: 'abc' }).instanceId, 'abc');
+  assert.equal('instanceId' in parseHello({ ...base, instanceId: '' }), false, 'an empty id is no id');
 });
 
 // ---- connect({ instance }) --------------------------------------------------
@@ -253,6 +255,39 @@ test('connect({ instance }) requires a confirmed pid and an accepted token', asy
     /record has no pid/);
 });
 
+// An editor closed and another one in the same process took its port. The new
+// bridge runs without a token, so it accepts the stale one, and it reports the
+// same pid: only the per-start instanceId tells it from the selected instance.
+test('port reuse by another editor in the same process: an unauthenticated bridge with another instanceId is refused', async () => {
+  const replacement = await startBridge({ pid: process.pid, token: null, instanceId: 'NEW' });
+  const rec = { port: replacement.port, token: 'STALE', pid: process.pid, instanceId: 'OLD', label: 'ed' };
+  register(rec);
+  await assert.rejects(() => waitForInstance({ label: 'ed' }, { timeout: 0 }), { code: 'INSTANCE_NOT_FOUND' });
+  await assert.rejects(() => connect({ instance: rec, log: () => {} }), /another bridge instance/);
+  await settled(replacement.state);
+  assert.equal(replacement.state.closed, replacement.state.sockets, 'the sockets are closed');
+  // A bridge that reports no instanceId cannot be the one that published it.
+  const older = await startBridge({ pid: process.pid, token: null });
+  await assert.rejects(() => connect({ instance: { ...rec, port: older.port }, log: () => {} }), /another bridge instance/);
+});
+
+test('a matching instanceId connects; a record from an older host without one keeps the pid check only', async () => {
+  const b = await live({ token: 'T', pid: process.pid, instanceId: 'ID1', label: 'same' });
+  const rec = await waitForInstance({ label: 'same' }, { timeout: 0 });
+  assert.equal(rec.instanceId, 'ID1');
+  const page = await connect({ instance: rec, log: () => {} });
+  assert.equal(page.caps.instanceId, 'ID1');
+  page.close();
+  // Older host: the record has no instanceId, so any id in hello is accepted.
+  const page2 = await connect({ instance: { port: b.port, token: 'T', pid: process.pid }, log: () => {} });
+  page2.close();
+});
+
+test('startedAfter accepts a startedAt written with a decimal comma', async () => {
+  await live({ token: 'T', label: 'comma', startedAt: '2030-01-02T03:04:05,678+01:00' });
+  assert.equal((await waitForInstance({ label: 'comma', startedAfter: Date.parse('2030-01-02T02:04:05.000Z') }, { timeout: 0 })).label, 'comma');
+});
+
 test('legacy connect() without instance is unchanged: no pid needed', async () => {
   const old = await startBridge({ token: 'T' });
   const page = await connect({ port: old.port, token: 'T', log: () => {} });
@@ -294,7 +329,21 @@ test('page.activate() sends the hello pid to osascript (macOS) and needs a pid',
   } finally { page.close(); }
   const old = await startBridge({ token: 'T' });
   const legacy = await connect({ port: old.port, token: 'T', log: () => {} });
-  try { await assert.rejects(() => legacy.activate(), /needs the host pid/); } finally { legacy.close(); }
+  try {
+    if (process.platform === 'darwin') await assert.rejects(() => legacy.activate(), /needs the host pid/);
+    else assert.equal(await legacy.activate(), false, 'a documented no-op off macOS, pid or not');
+  } finally { legacy.close(); }
+});
+
+test('page.activate() off macOS resolves false even without a host pid', async () => {
+  const old = await startBridge({ token: 'T' });
+  const legacy = await connect({ port: old.port, token: 'T', log: () => {} });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: process.platform === 'linux' ? 'win32' : 'linux' });
+  try { assert.equal(await legacy.activate(), false); } finally {
+    Object.defineProperty(process, 'platform', platform);
+    legacy.close();
+  }
 });
 
 test('connect({ activateHost }) activates the confirmed host, and closes the socket when it cannot', async () => {

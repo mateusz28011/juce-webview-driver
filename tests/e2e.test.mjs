@@ -1733,7 +1733,7 @@ test('evaluateAsync fails fast when a reload drops the pending promise', async (
   const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
   try {
     const page = await openPage(port);
-    await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 5000 }), /page reloaded before the promise settled/);
+    await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 5000 }), /slot lost: page reloaded, or not polled within the lease/);
   } finally { server.close(); }
 });
 
@@ -2069,5 +2069,46 @@ test('evaluateAsync reports a start that did not run (WebView2 returns null for 
     const page = await openPage(port);
     await assert.rejects(() => page.evaluateAsync('const x = 1; return x;'), /evaluateAsync could not start the expression/);
     assert.equal(m.seen.polls, 0, 'no poll for a slot that was never created');
+  } finally { server.close(); }
+});
+
+test('the page-side lease covers the call: at least its own timeout plus a margin', async () => {
+  const m = asyncMock({ value: '1' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    await page.evaluateAsync('Promise.resolve(1)', { timeout: 30000 });
+    assert.match(m.seen.starts[0], /\n\), 35000\)\n/, 'a 30 s call is never dropped for want of a poll before its timeout');
+    await page.fetchResource('data.json', { timeout: 60000 }).catch(() => {});
+    assert.match(m.seen.starts[1], /\n\), 65000\)\n/, 'fetchResource rides on the same lease');
+  } finally { server.close(); }
+  const seen = {};
+  const onEval = (code) => {
+    if (code.includes('window.__wvd =')) return 'ok';
+    if (code.includes('__wvd.bigInit(')) { seen.init = code; return 2; }
+    if (code.includes('__wvd.bigAt(')) return 'ab';
+    return 1;
+  };
+  const mock = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
+  try {
+    const page = await openPage(mock.port);
+    assert.equal(await page.readBig('window.big', { timeoutMs: 40000 }), 'ab');
+    assert.match(seen.init, /\n\), 45000\)/, 'the fallback buffer lease covers the read');
+  } finally { mock.server.close(); }
+});
+
+test('a click that times out after a retried dispatch reports the timeout it was given', async () => {
+  let dispatches = 0;
+  const onEval = (code) => {
+    if (code.includes('window.__wvd =')) return 'ok';
+    if (code.includes('resolveAll(')) return found({ hit: dispatches === 0 });
+    dispatches++;
+    return 'not-hittable';
+  };
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.locator('.pad').click({ timeout: 400 }), /not ready for "click" within 400ms/);
+    assert.equal(dispatches, 1);
   } finally { server.close(); }
 });
