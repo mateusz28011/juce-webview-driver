@@ -8,22 +8,61 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const runner = fileURLToPath(new URL('../examples/node-test/run-live.mjs', import.meta.url));
 
+/** The runner's environment: a temporary HOME, and none of this test's
+ *  node:test context (or run() refuses to recurse and reports nothing). */
+function liveEnv(home, env) {
+  const { NODE_TEST_CONTEXT: _ctx, REQUIRE_LIVE: _req, LIVE_LABEL: _l, LIVE_WAIT_MS: _w, ...base } = process.env;
+  return { ...base, HOME: home, USERPROFILE: home, ...env };
+}
+
 function runLive(args, env = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
   try {
-    // The runner must not inherit this test's node:test context, or run() refuses
-    // to recurse and reports nothing.
-    const { NODE_TEST_CONTEXT: _ctx, REQUIRE_LIVE: _req, ...base } = process.env;
-    const r = spawnSync(process.execPath, [runner, ...args], {
-      encoding: 'utf8', timeout: 60000, env: { ...base, HOME: home, USERPROFILE: home, ...env },
-    });
+    const r = spawnSync(process.execPath, [runner, ...args], { encoding: 'utf8', timeout: 60000, env: liveEnv(home, env) });
     return { code: r.status, out: r.stdout + r.stderr, home };
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+/** runLive without blocking this process, so bridges served from here can answer. */
+function runLiveAsync(args, { env = {}, home }) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [runner, ...args], { env: liveEnv(home, env) });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    const kill = setTimeout(() => child.kill('SIGKILL'), 60000);
+    child.on('close', (code) => { clearTimeout(kill); resolve({ code, out }); });
+  });
+}
+
+/** A minimal bridge that confirms as this process, and its discovery record. */
+async function bridge(home, label) {
+  const server = net.createServer((sock) => {
+    sock.on('error', () => {});
+    let acc = '';
+    sock.on('data', (d) => {
+      acc += d;
+      let nl;
+      while ((nl = acc.indexOf('\n')) >= 0) {
+        const m = JSON.parse(acc.slice(0, nl)); acc = acc.slice(nl + 1);
+        const reply = { id: m.id, op: m.op, ok: true };
+        if (m.op === 'hello') Object.assign(reply, { protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], pid: process.pid });
+        if (m.op === 'eval') reply.result = 'ok';
+        sock.write(JSON.stringify(reply) + '\n');
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  fs.mkdirSync(path.join(home, '.juce_webview_driver.d'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.juce_webview_driver.d', `${port}.json`), JSON.stringify({ port, token: 'T', pid: process.pid, label }));
+  return server;
 }
 
 test('an optional live run with no host skips and exits 0', () => {
@@ -50,5 +89,68 @@ test('a required run that executed tests passes, and a failing test still fails 
     assert.equal(pass.code, 0, pass.out);
     assert.match(pass.out, /1 live test\(s\) executed \(required\)/);
     assert.equal(runLive([bad]).code, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a required run of a file with no tests fails: the file itself is not a test', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  try {
+    const empty = path.join(dir, 'empty.test.mjs');
+    fs.writeFileSync(empty, '// no tests here\n');
+    const r = runLive([empty, '--require-live']);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /no test executed/);
+    const crash = path.join(dir, 'crash.test.mjs');
+    fs.writeFileSync(crash, "throw new Error('broken import');\n");
+    const c = runLive([crash]);
+    assert.equal(c.code, 1, 'a file that fails to load fails the run');
+    assert.match(c.out, /0 live test\(s\) executed, 1 failed/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the example fails, not skips, when several hosts match its label', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
+  const servers = [await bridge(home, 'dup'), await bridge(home, 'dup')];
+  try {
+    const r = await runLiveAsync([], { home, env: { LIVE_LABEL: 'dup' } });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /2 running instances match/);
+    const one = await runLiveAsync(['--require-live'], { home, env: { LIVE_LABEL: 'nobody' } });
+    assert.equal(one.code, 1, 'no match is a skip, which a required run rejects');
+    assert.match(one.out, /no test executed/);
+  } finally {
+    for (const s of servers) s.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the example rejects a malformed LIVE_WAIT_MS instead of waiting forever', () => {
+  const r = runLive([], { LIVE_WAIT_MS: 'abc' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /LIVE_WAIT_MS/);
+});
+
+test('--timeout stops a hanging live file and leaves no worker behind', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  try {
+    const hang = path.join(dir, 'hang.test.mjs'), pidFile = path.join(dir, 'worker.pid');
+    fs.writeFileSync(hang, `import { test } from 'node:test';
+import fs from 'node:fs';
+test('hangs', async () => {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});
+`);
+    const t0 = Date.now();
+    const r = runLive([hang, '--timeout', '1500']);
+    assert.equal(r.code, 1, r.out);
+    assert.ok(Date.now() - t0 < 30000, 'the runner itself stopped the run');
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(pid > 0);
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the node:test worker exited with the runner');
+    const bad = runLive([hang, '--timeout', 'soon']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.out, /--timeout/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

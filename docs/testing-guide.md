@@ -159,8 +159,12 @@ const page = await connect({ instance: rec, activateHost: true });
 - Give each editor a label (`setInstanceLabel`) when one process hosts several,
   and select by `label`; a pid alone is then ambiguous and is rejected.
 - `startedAfter` skips a copy left running from an earlier run.
-- `connect({ instance })` checks that the host answering on the port has the
-  record's pid, so a reused port fails loudly instead of driving the wrong app.
+- `waitForInstance` only returns a record it has confirmed on its port (token
+  accepted, same pid in `hello`), and `connect({ instance })` checks the pid again,
+  so a reused port fails loudly instead of driving the wrong app. A host whose
+  module predates the `hello` pid cannot be selected this way: connect by port.
+- Skip a live test only on `INSTANCE_NOT_FOUND`; `INSTANCE_AMBIGUOUS` means the
+  setup is wrong and should fail the run.
 - `npx juce-webview-driver instances` lists what is running.
 
 ## Retrying gestures safely
@@ -180,7 +184,7 @@ open and close a menu), so:
 Live tests usually skip when no host is running, and `node:test` exits 0 when
 everything was skipped. For a CI job meant to test the live app, fail when no
 test executed: [`examples/node-test`](../examples/node-test) shows a runner that
-does this.
+does this, and bounds the whole run with a timeout that also stops its workers.
 
 ## Out of reach by design
 
