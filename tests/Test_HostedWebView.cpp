@@ -245,6 +245,9 @@ public:
         return {};
     }
 
+    /** The bridge's discovery record (port and token), for a client of its own. */
+    const juce::File& discoveryFile() const { return discovery; }
+
     /** True if any fixture component held the keyboard focus at any point. */
     bool tookFocus() const
     {
@@ -385,6 +388,35 @@ Files cspPage()
                               "<title>wvd csp fixture</title><script>window.inlineRan = true;</script></head>"
                               "<body><script src=\"page.js\"></script></body></html>" },
              { "/page.js", "try { eval('1'); window.pageEval = 'allowed'; } catch (e) { window.pageEval = 'blocked'; }\n" + pageGlobals } };
+}
+
+// A scroll container rotated by 45deg (a 200 px square: a diamond 283 px across),
+// with overflow:hidden so no scrollbar narrows its scrollport on any engine,
+// centred at (240, 160) and scrolled to (100, 0). Its 600 px content holds:
+// - #corner, a 38 px button turned back by -45deg, so its box is axis-aligned
+//   on the page: x and y 93.94..131.94. The container's upper-left edge is
+//   x + y = 258.58, so only a right triangle with 5.3 px legs at the button's
+//   bottom-right corner shows, between every point of a probe grid over its box;
+// - #far, a 40 px button at (500, 500), wholly outside the scrollport until it
+//   is scrolled in.
+// Each click records the button and the client point it arrived at.
+Files rotatedScrollerPage()
+{
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd rotated fixture</title><style>"
+                              "html, body { margin: 0; padding: 0; overflow: hidden; }"
+                              "#scroller { position: absolute; left: 140px; top: 60px; width: 200px; height: 200px;"
+                              " overflow: hidden; transform: rotate(45deg); background: #ddd; }"
+                              "#content { position: relative; width: 600px; height: 600px; }"
+                              "button { position: absolute; margin: 0; padding: 0; border: 0; }"
+                              "#corner { left: 57.8776px; top: 137.5685px; width: 38px; height: 38px; transform: rotate(-45deg); background: #c33; }"
+                              "#far { left: 500px; top: 500px; width: 40px; height: 40px; background: #33c; }"
+                              "</style></head><body>"
+                              "<div id=\"scroller\"><div id=\"content\"><button id=\"corner\"></button><button id=\"far\"></button></div></div>"
+                              "<script>window.clicks = [];"
+                              "for (const b of document.querySelectorAll('button'))"
+                              " b.addEventListener('click', (e) => clicks.push({ id: b.id, x: e.clientX, y: e.clientY }));"
+                              "const s = document.getElementById('scroller'); s.scrollLeft = 100; s.scrollTop = 0;\n"
+                              + pageGlobals + "</script></body></html>" } };
 }
 
 #if WVD_HOSTED_REQUIRED
@@ -560,6 +592,69 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
 
         CHECK_FALSE (page.tookFocus());
     }
+}
+
+TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, and reveals a clipped target by native scrolling",
+           "[hosted][reveal]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_REVEAL_CLICK_SCRIPT)
+    WVD_UNAVAILABLE ("node was not found at configure time: the client half of this case runs on Node");
+   #else
+    const juce::File node (WVD_NODE_EXECUTABLE), script (WVD_REVEAL_CLICK_SCRIPT);
+    if (! node.existsAsFile())
+        WVD_UNAVAILABLE (("node not found at " + node.getFullPathName()).toStdString());
+
+    HostedPage page (rotatedScrollerPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+
+    // The real client (tools/e2e.mjs) drives the page in a child process while
+    // this thread pumps the message loop the bridge's evals run on.
+    juce::ChildProcess client;
+    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
+                                               page.discoveryFile().getFullPathName() },
+                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
+    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
+    if (! finished)
+        client.kill();
+    const auto output = client.readAllProcessOutput();
+    INFO ("client output: " << output);
+    REQUIRE (finished);
+    CHECK (client.getExitCode() == 0);
+
+    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
+    const auto result = juce::JSON::parse (line);
+    REQUIRE (result.isObject());
+    CHECK (result.getProperty ("error", {}).toString().isEmpty());
+
+    // #corner: hit where its corner shows, without scrolling (a probe grid over
+    // its box misses the triangle, and a reveal would scroll).
+    const auto corner = result.getProperty ("corner", {});
+    const auto* cornerClicks = corner.getProperty ("clicks", {}).getArray();
+    REQUIRE (cornerClicks != nullptr);
+    REQUIRE (cornerClicks->size() == 1);
+    const auto& c = cornerClicks->getReference (0);
+    CHECK (c.getProperty ("id", {}).toString() == "corner");
+    const double cx = c.getProperty ("x", 0), cy = c.getProperty ("y", 0);
+    INFO ("corner click at " << cx << ", " << cy);
+    const double edge = 240.0 + 160.0 - 100.0 * std::sqrt (2.0), boxEnd = 93.94 + 38.0;
+    CHECK (cx <= boxEnd + 0.5);
+    CHECK (cy <= boxEnd + 0.5);
+    CHECK (cx + cy >= edge - 0.5);
+    CHECK (juce::JSON::toString (corner.getProperty ("scroll", {}), true) == "[100, 0]");
+
+    // #far: scrolled in by the browser's own scrollIntoView, then clicked.
+    const auto far = result.getProperty ("far", {});
+    const auto* farClicks = far.getProperty ("clicks", {}).getArray();
+    REQUIRE (farClicks != nullptr);
+    REQUIRE (farClicks->size() == 2);
+    CHECK (farClicks->getReference (1).getProperty ("id", {}).toString() == "far");
+    const auto* scroll = far.getProperty ("scroll", {}).getArray();
+    REQUIRE (scroll != nullptr);
+    INFO ("scroll after the reveal: " << juce::JSON::toString (far.getProperty ("scroll", {}), true));
+    CHECK ((double) scroll->getReference (1) > 0.0);
+
+    CHECK_FALSE (page.tookFocus());
+   #endif
 }
 
 #if JUCE_LINUX || JUCE_BSD
