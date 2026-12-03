@@ -596,6 +596,7 @@ struct ScriptedEvaluator
 {
     std::vector<juce::String> scripts;
     std::vector<std::function<void (const WebViewDriver::EvalCallback&)>> answers;
+    int ran = 0; // requests the page parsed and ran the code in (see ranWith)
 
     WebViewDriver::EvalFn fn()
     {
@@ -619,6 +620,20 @@ EvalOutcome evaluateKeepingUndefined (ScriptedEvaluator& page, const juce::Strin
 }
 
 auto answer (juce::var v)       { return [v] (const WebViewDriver::EvalCallback& cb) { cb (true, v, {}); }; }
+
+// The page parsed the request and ran the code once: the side-effect counter of a
+// scripted page. A parse-only request runs nothing, so it may never answer so.
+auto ranWith (ScriptedEvaluator& page, juce::var v)
+{
+    return [&page, v] (const WebViewDriver::EvalCallback& cb)
+    {
+        REQUIRE_FALSE (page.scripts.back().startsWith ("if (0) {"));
+        ++page.ran;
+        cb (true, v, {});
+    };
+}
+
+juce::String taggedCall (const juce::String& expr) { return "v)((\n" + expr + "\n))"; }
 auto failWith (juce::String e)  { return [e] (const WebViewDriver::EvalCallback& cb) { cb (false, juce::var(), e); }; }
 } // namespace
 
@@ -671,15 +686,17 @@ TEST_CASE ("keepUndefined tries the expression before a final semicolon only onc
 TEST_CASE ("keepUndefined runs a script that is no expression once, as written, after every request fails to parse",
            "[webview_driver][eval_completion]")
 {
+    // Its only semicolon is followed by a token, so no cut is tried either.
     ScriptedEvaluator page;
-    page.answers = { answer ({}), answer ({}), answer ({}), answer ({}) };
+    page.answers = { answer ({}), answer ({}), ranWith (page, {}) };
     const juce::String code = "var x = 1; void 0";
     auto out = evaluateKeepingUndefined (page, code);
     REQUIRE (out.ok);
     REQUIRE (out.value.isVoid()); // WebView2's null for a statement script's undefined
-    REQUIRE (page.scripts.size() == 4);
+    REQUIRE (page.scripts.size() == 3);
     REQUIRE (page.scripts[1] == "if (0) {\n" + page.scripts[0] + "\n} else \"N:p\"");
-    REQUIRE (page.scripts[3] == code);
+    REQUIRE (page.scripts[2] == code);
+    REQUIRE (page.ran == 1);
 
     // A script that starts with a block (or anything the leading-trivia scan does
     // not know) is run as written straight away.
@@ -735,19 +752,19 @@ TEST_CASE ("keepUndefined runs one evaluation at a time, in the order they arriv
     evaluate ("v = 1; void 0", [&] (bool, juce::var, juce::String) { finished.push_back ("first"); });
     evaluate ("v = 2",         [&] (bool, juce::var, juce::String) { finished.push_back ("second"); });
 
-    // The statement script's fallback takes four requests; the second evaluation
+    // The statement script's fallback takes three requests; the second evaluation
     // sends nothing until the first has finished.
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
     {
         REQUIRE (sent.size() == (size_t) i + 1);
         auto cb = waiting.back();
         cb (true, juce::var(), {});
     }
-    REQUIRE (sent[3] == "v = 1; void 0");
+    REQUIRE (sent[2] == "v = 1; void 0");
     REQUIRE (finished == std::vector<juce::String> { "first" });
 
-    REQUIRE (sent.size() == 5);
-    REQUIRE (sent[4].endsWith ("v)((\nv = 2\n))"));
+    REQUIRE (sent.size() == 4);
+    REQUIRE (sent[3].endsWith ("v)((\nv = 2\n))"));
     waiting.back() (true, juce::var (2), {});
     REQUIRE (finished == std::vector<juce::String> { "first", "second" });
 }
@@ -799,25 +816,203 @@ TEST_CASE ("keepUndefined fails a stuck evaluation and the queue behind it at it
     REQUIRE (first.size() == 1);
 }
 
-TEST_CASE ("keepUndefined finds the semicolons of a large statement script in linear time",
+TEST_CASE ("keepUndefined finds the terminator of a large statement script in linear time",
            "[webview_driver][eval_completion]")
 {
-    // About 1 MB with one semicolon near the start: the scan for cut points walks
-    // the whole script. Indexing a UTF-8 String per position made it quadratic.
-    const juce::String code = "var big = 1;" + juce::String::repeatedString (" ", 1 << 20) + "big";
+    // About 1 MB with one semicolon near the start, followed by code: the scan for
+    // the trailing trivia walks the whole script and finds no terminator. Indexing
+    // a UTF-8 String per position made it quadratic.
+    {
+        const juce::String code = "var big = 1;" + juce::String::repeatedString (" ", 1 << 20) + "big";
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), ranWith (page, 1) };
+
+        const auto start = juce::Time::getMillisecondCounterHiRes();
+        auto out = evaluateKeepingUndefined (page, code);
+        const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - start;
+
+        REQUIRE (out.ok);
+        REQUIRE ((int) out.value == 1);
+        REQUIRE (page.scripts.size() == 3);                        // tagged, parse-only, as written
+        REQUIRE (page.scripts[2] == code);
+        REQUIRE (page.ran == 1);
+        CHECK (elapsedMs < 5000.0);
+    }
+
+    // About 1 MB of trailing comments full of semicolons after the terminator.
+    {
+        const auto trivia = juce::String::repeatedString (" /* ; */ // ;\n", 1 << 16);
+        const juce::String code = "++calls;" + trivia;
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, 1) };
+
+        const auto start = juce::Time::getMillisecondCounterHiRes();
+        auto out = evaluateKeepingUndefined (page, code);
+        const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - start;
+
+        REQUIRE (out.ok);
+        REQUIRE ((int) out.value == 1);
+        REQUIRE (page.scripts.size() == 4);                        // tagged, parse-only, the cut, tagged cut
+        REQUIRE (page.scripts[2].contains ("(a.\n" + trivia + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall ("++calls")));
+        REQUIRE (page.ran == 1);
+        CHECK (elapsedMs < 5000.0);
+    }
+}
+
+TEST_CASE ("keepUndefined tags an expression after any ECMAScript whitespace, and one that starts with a decrement",
+           "[webview_driver][eval_completion]")
+{
+    // Tab, VT, FF, NBSP, ZWNBSP (BOM), the other Zs spaces, LS and PS.
+    for (const juce::juce_wchar ws : { 0x09, 0x0b, 0x0c, 0xa0, 0xfeff, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000, 0x2028, 0x2029 })
+    {
+        const auto code = juce::String::charToString (ws) + "++calls, void 0";
+        INFO ("whitespace U+" << juce::String::toHexString ((int) ws));
+        ScriptedEvaluator page;
+        page.answers = { ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.ok);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 1);
+        REQUIRE (page.scripts[0].endsWith (taggedCall (code)));
+        REQUIRE (page.ran == 1);
+    }
+
     ScriptedEvaluator page;
-    page.answers = { answer ({}), answer ({}), answer ({}), answer (1) };
+    page.answers = { ranWith (page, "N:u") };
+    auto out = evaluateKeepingUndefined (page, "--calls, void 0");
+    REQUIRE (out.value.isUndefined());
+    REQUIRE (page.scripts.size() == 1);
+    REQUIRE (page.scripts[0].endsWith (taggedCall ("--calls, void 0")));
+    REQUIRE (page.ran == 1);
 
-    const auto start = juce::Time::getMillisecondCounterHiRes();
-    auto out = evaluateKeepingUndefined (page, code);
-    const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - start;
+    // An HTML-like comment may hide a leading block from the scan, so a script
+    // that starts with one runs as written; so does other non-ASCII.
+    const juce::StringArray rawScripts { "--> c\n{ a: 1 }", "\n--> c\n{ a: 1 }", "<!-- c\n{ a: 1 }",
+                                         juce::String::charToString (0xe9) + " = 1" };
+    for (const auto& code : rawScripts)
+    {
+        ScriptedEvaluator raw;
+        raw.answers = { ranWith (raw, 1) };
+        evaluateKeepingUndefined (raw, code);
+        REQUIRE (raw.scripts.size() == 1);
+        REQUIRE (raw.scripts[0] == code);
+    }
+}
 
-    REQUIRE (out.ok);
-    REQUIRE ((int) out.value == 1);
-    REQUIRE (page.scripts.size() == 4);                        // tagged, parse-only, one cut, as written
-    REQUIRE (page.scripts[2].contains ("(a.\n" + code.substring (12, 40)));
-    REQUIRE (page.scripts[3] == code);
-    CHECK (elapsedMs < 5000.0);
+TEST_CASE ("keepUndefined finds the terminator before trailing comments, however many semicolons they hold",
+           "[webview_driver][eval_completion]")
+{
+    for (const juce::String trivia : { " // ;;;;", " /* ;;;; */ // ;;;;\n", " // ;\n// ;\n// ;\n// ;\n// ;" })
+    {
+        const auto code = "++calls;" + trivia;
+        INFO (code);
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.ok);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[2].contains ("(a.\n" + trivia + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall ("++calls")));
+        REQUIRE (page.ran == 1);
+    }
+
+    // Semicolons inside strings, templates and regular expressions are no
+    // candidates: the lexer sees the literal, so the real terminator comes first
+    // however many of them look like one followed by a comment.
+    for (const juce::String code : { "f(\";//\"); // c;",
+                                     "++calls, void \";//;//;//;//\";",
+                                     "++calls, `;//${ { a: ';//' }.a };//`; // c",
+                                     "++calls, /;\\/\\/[;/]/.source; // c",
+                                     "++calls, 1 / 2 / 3; // c;" })
+    {
+        INFO (code);
+        const auto at = code.lastIndexOfChar (';') == code.length() - 1 && ! code.contains ("// c")
+                          ? code.length() - 1
+                          : code.lastIndexOf ("; // c");
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[2].contains ("(a.\n" + code.substring (at + 1) + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall (code.substring (0, at))));
+        REQUIRE (page.ran == 1);
+    }
+}
+
+TEST_CASE ("keepUndefined accepts HTML-like comments in the trailing trivia",
+           "[webview_driver][eval_completion]")
+{
+    for (const juce::String rest : { " <!-- comment", "\n--> comment", "\n  --> comment\n", " // a\n--> b <!-- c" })
+    {
+        const auto code = "++calls;" + rest;
+        INFO (code);
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[2].contains ("(a.\n" + rest + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall ("++calls")));
+        REQUIRE (page.ran == 1);
+    }
+}
+
+TEST_CASE ("keepUndefined only accepts a cut whose expression ends outside any comment or literal",
+           "[webview_driver][eval_completion]")
+{
+    // `--calls // ; /*` + newline + `calls += 2; // */`: the semicolon in the line
+    // comment, with the rest read on its own, looks like a terminator followed by
+    // a block comment. Each cut probe therefore also parses the expression with a
+    // token right after it on the same line, as the last thing in the request, so
+    // an expression that ends inside a comment or literal cannot parse.
+    const juce::String code = "--calls // ; /*\ncalls += 2; // */";
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ({}), answer ({}), ranWith (page, {}) };
+    evaluateKeepingUndefined (page, code);
+    REQUIRE (page.scripts.size() == 5);
+    for (int i : { 2, 3 })
+    {
+        const auto& probe = page.scripts[(size_t) i];
+        REQUIRE (probe.startsWith ("if (0) {"));
+        const auto expr = probe.fromLastOccurrenceOf ("(() => { ((\n", false, false).upToLastOccurrenceOf (")) });", false, false);
+        REQUIRE (code.startsWith (expr + ";"));
+        REQUIRE (probe.endsWith ("(() => { ((\n" + expr + ")) });\n} else \"N:p\""));
+    }
+    REQUIRE (page.scripts[4] == code); // no cut passed: the code runs as written
+    REQUIRE (page.ran == 1);
+}
+
+TEST_CASE ("keepUndefined runs exactly the code before the real terminator, for a corpus of statement scripts",
+           "[webview_driver][eval_completion]")
+{
+    // Even a page that accepts every cut probe runs the expression before the real
+    // terminator: what runs is the original minus only trailing trivia.
+    const std::vector<std::pair<juce::String, juce::String>> corpus {
+        { "void 0; // ;;;;",                          "void 0" },
+        { "f(';', \";\", `;${';'}`); /* ; */ // ;",  "f(';', \";\", `;${';'}`)" },
+        { "a = /;\\//g; // ;",                      "a = /;\\//g" },
+        { "x = y / 2; // ;",                          "x = y / 2" },
+        { "x = typeof /;/; // ;",                     "x = typeof /;/" },
+        { "x = `${ `;//${';'}` }`;\n// ;\n",          "x = `${ `;//${';'}` }`" },
+        { "void 0;\n--> ;\n<!-- ;",                    "void 0" },
+        { "void 0 /*;*/ ; //;",                       "void 0 /*;*/ " },
+        { "x = 'it\\'s;//'; // ;",                    "x = 'it\\'s;//'" },
+        { "x = a\n/ b; // ;",                         "x = a\n/ b" },
+    };
+    for (const auto& [code, expected] : corpus)
+    {
+        INFO (code);
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        evaluateKeepingUndefined (page, code);
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[3].endsWith (taggedCall (expected)));
+        REQUIRE (code.startsWith (expected + ";"));
+        REQUIRE (page.ran == 1);
+    }
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",

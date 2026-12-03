@@ -268,6 +268,9 @@ ctest --test-dir build/test --output-on-failure
 
 # reuse a local JUCE checkout instead of downloading it:
 cmake -S tests -B build/test -DWVD_JUCE_DIR=/path/to/JUCE
+
+# no display (or no WebView2 SDK): build and run the unit tests only
+cmake -S tests -B build/test -DWVD_HOSTED_TESTS=OFF
 ```
 
 The JS tests drive the real clients against a mock bridge; the C++ suite drives
@@ -275,11 +278,15 @@ the real loopback server. Neither requires a host app. `ctest` also runs
 `webview_driver_hosted_tests`: a real WebView (WKWebView, WebView2, WebKitGTK)
 with the driver attached, in a click-through window placed beyond every display
 and never activated. On Linux run it under `xvfb-run` (it needs JUCE 9, the default
-fetch); on Windows it is built when the WebView2 SDK is found
+fetch); on Windows it needs the WebView2 SDK from NuGet
 (`-DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir>` for a NuGet folder of your own).
-Without a display, WebView or SDK it is skipped with the reason printed;
-`-DWVD_HOSTED_TESTS_REQUIRED=ON` (what CI uses) turns each of those into a
-failure. `-DWVD_JUCE_TAG=8.0.12` fetches another JUCE release.
+It is never skipped: a missing SDK or `node` (one case runs the Node client)
+fails the configure step, and a missing display or WebView fails the test with
+the reason printed.
+`-DWVD_HOSTED_TESTS=OFF` leaves it out, so a machine without a display still
+runs the unit tests; in a build that has it, `ctest -E hosted` runs the unit
+tests alone. `-DWVD_JUCE_TAG=8.0.12` fetches another JUCE release (on Linux
+with `-DWVD_HOSTED_TESTS=OFF`, as CI's JUCE 8 cell does).
 
 ## Contributing
 

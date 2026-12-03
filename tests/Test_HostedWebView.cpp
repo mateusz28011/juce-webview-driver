@@ -17,12 +17,13 @@
 
     The `[webview2_serialisation]` cases run keepUndefined over an evaluator that
     reports undefined, a throw and a SyntaxError as null, the way WebView2's
-    ExecuteScript does. On Windows that is the driver's own evaluator; elsewhere
-    the test builds one from the WebView's, so each engine's parser checks the
-    same scripts.
+    ExecuteScript does, built from the WebView's own evaluator (on Windows that
+    is WebView2's, as connect() uses it), so each engine's parser checks the same
+    scripts. Every request is recorded, and each corpus case checks that the code
+    that ran is the original minus only whitespace and comments after a real `;`.
 
-    With WVD_HOSTED_REQUIRED (the CI configuration) a missing display or WebView2
-    runtime fails a case; otherwise it is skipped with the reason.
+    A missing display or WebView2 runtime fails a case with the reason; a build
+    configured with -DWVD_HOSTED_TESTS=OFF leaves this fixture out instead.
   ==============================================================================
 */
 
@@ -47,10 +48,6 @@
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
-#endif
-
-#ifndef WVD_HOSTED_REQUIRED
- #define WVD_HOSTED_REQUIRED 0
 #endif
 
 using webview_driver::WebViewDriver;
@@ -131,6 +128,15 @@ std::set<pid_t> descendantsOf (pid_t root)
     return out;
 }
 
+// The start time in /proc/<pid>/stat (field 22): with the pid, it names one
+// process, so a pid reused since it was read is never taken for it.
+juce::String processStartTime (pid_t pid)
+{
+    const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
+    const auto fields = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
+    return fields.size() > 19 ? fields[19] : juce::String();
+}
+
 bool processExists (pid_t pid)
 {
     const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
@@ -197,11 +203,14 @@ public:
         webview_driver::connect (*bridge, *browser, holder);
         if (evaluator == Evaluator::webView2Style)
         {
-           #if JUCE_WINDOWS
-            // connect() already wraps WebView2's own evaluator.
-           #else
-            bridge->setEvalFunction (webview_driver::detail::keepUndefined (webView2StyleEvaluator (*browser)));
-           #endif
+            // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
+            // as connect() wires it), with every request it sends recorded.
+            bridge->setEvalFunction (webview_driver::detail::keepUndefined (
+                [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
+                {
+                    sentScripts.push_back (script);
+                    inner (script, std::move (cb));
+                }));
         }
 
         discovery = juce::File::getSpecialLocation (juce::File::tempDirectory)
@@ -324,6 +333,9 @@ public:
 
     juce::String describe (const juce::String& code) { return describeReply (request ("eval", { { "code", code } })); }
 
+    /** The requests keepUndefined sent, with Evaluator::webView2Style. */
+    std::vector<juce::String> sentScripts;
+
 private:
     void globalFocusChanged (juce::Component* focused) override
     {
@@ -419,21 +431,53 @@ Files rotatedScrollerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
-#if WVD_HOSTED_REQUIRED
- #define WVD_UNAVAILABLE(reason) FAIL (reason)
-#else
- #define WVD_UNAVAILABLE(reason) SKIP (reason)
-#endif
-
+// A page that cannot open (no display, no WebView2 runtime, a setup failure)
+// fails the case with the reason.
 #define OPEN_PAGE(page)                                                                         \
     {                                                                                           \
         const auto problem = (page).open();                                                     \
-        if (problem.startsWith ("no display") || problem.startsWith ("WebView2 runtime"))       \
-            WVD_UNAVAILABLE (problem.toStdString());                                            \
         INFO (problem);                                                                         \
         REQUIRE (problem.isEmpty());                                                            \
     }
 } // namespace
+
+// Checks what the last evaluation ran of `code`: the whole script (as written, or
+// as one tagged expression), or the part before a `;` that the engine confirms is
+// the script's own terminator with only whitespace and comments after it.
+// `firstRequest` is the first request of that evaluation in page.sentScripts.
+void checkRanOnlyTheCode (HostedPage& page, size_t firstRequest, const juce::String& code)
+{
+    juce::String ran; // the last request that could run code: not a parse-only one
+    for (auto i = page.sentScripts.size(); i-- > firstRequest;)
+        if (! page.sentScripts[i].startsWith ("if (0) {"))
+        {
+            ran = page.sentScripts[i];
+            break;
+        }
+    INFO ("code: " << code << "\nran: " << ran);
+    REQUIRE (ran.isNotEmpty());
+    if (ran == code)
+        return;
+
+    const juce::String call = " : v)((\n";
+    int kept = -1;
+    for (int k = code.length(); k >= 0 && kept < 0; --k)
+        if (ran.endsWith (call + code.substring (0, k) + "\n))"))
+            kept = k;
+    REQUIRE (kept >= 0);
+    if (kept == code.length())
+        return;
+
+    // `{` + kept + `;}` + rest parses only if that `;` is a token of the original
+    // (otherwise the `}` sits in a comment or literal and the block never closes),
+    // and `(a.` + rest + `b)` only if the rest holds no token.
+    REQUIRE (code[kept] == ';');
+    const auto literal = [] (const juce::String& t) { return juce::JSON::toString (juce::var (t)); };
+    const auto rest = code.substring (kept + 1);
+    CHECK (page.describe ("(() => { try { Function('{' + " + literal (code.substring (0, kept)) + " + ';}' + " + literal (rest) + ");"
+                          " Function('(a.\\n' + " + literal (rest) + " + '\\nb)'); return true } catch (e) { return String(e) } })()")
+           == "true");
+}
 
 //==============================================================================
 TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the driver's real callbacks",
@@ -483,65 +527,113 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     HostedPage page (plainPage(), Evaluator::webView2Style);
     OPEN_PAGE (page)
 
-    CHECK (page.describe ("void 0") == "undefined");
-    CHECK (page.describe ("void 0;") == "undefined");
-    CHECK (page.describe ("void 0; // a comment") == "undefined");
-    CHECK (page.describe ("void 0 /* a */ ; /* b; */ // c;\n") == "undefined");
-    CHECK (page.describe ("true ? void 0 : () => {}") == "undefined");
-    CHECK (page.describe ("(() => {})()") == "undefined");
-    CHECK (page.describe ("null") == "null");
-    CHECK (page.describe ("null;  ") == "null");
-    CHECK (page.describe ("typeof undefined") == "\"undefined\"");
+    const auto describe = [&page] (const juce::String& code)
+    {
+        const auto first = page.sentScripts.size();
+        const auto result = page.describe (code);
+        checkRanOnlyTheCode (page, first, code);
+        return result;
+    };
+
+    CHECK (describe ("void 0") == "undefined");
+    CHECK (describe ("void 0;") == "undefined");
+    CHECK (describe ("void 0; // a comment") == "undefined");
+    CHECK (describe ("void 0 /* a */ ; /* b; */ // c;\n") == "undefined");
+    CHECK (describe ("true ? void 0 : () => {}") == "undefined");
+    CHECK (describe ("(() => {})()") == "undefined");
+    CHECK (describe ("null") == "null");
+    CHECK (describe ("null;  ") == "null");
+    CHECK (describe ("typeof undefined") == "\"undefined\"");
 
     // Globals named like the wrapper's parameter or anything else are the page's.
-    CHECK (page.describe ("v + 1") == "11");
-    CHECK (page.describe ("json") == "\"page json\"");
-    CHECK (page.describe ("nonce + ', ' + probe") == "\"page nonce, page probe\"");
-    CHECK (page.describe ("v = 20") == "20");
-    CHECK (page.describe ("v") == "20");
+    CHECK (describe ("v + 1") == "11");
+    CHECK (describe ("json") == "\"page json\"");
+    CHECK (describe ("nonce + ', ' + probe") == "\"page nonce, page probe\"");
+    CHECK (describe ("v = 20") == "20");
+    CHECK (describe ("v") == "20");
 
     // Side effects happen exactly once, whichever path the script takes.
-    CHECK (page.describe ("++calls") == "1");
-    CHECK (page.describe ("++calls;") == "2");
-    CHECK (page.describe ("calls += 1, void 0") == "undefined");
-    CHECK (page.describe ("calls") == "3");
-    CHECK (page.describe ("calls += 1; void 0") == "null");   // a statement script: WebView2's limit
-    CHECK (page.describe ("calls") == "4");
-    page.describe ("++calls, missingFunction()");               // throws after the increment
-    CHECK (page.describe ("calls") == "5");
-    page.describe ("++calls, NaN");                             // a value that serialises to null
-    CHECK (page.describe ("calls") == "6");
-    CHECK (page.describe ("calls += 1, void 0; // a comment") == "undefined");
-    CHECK (page.describe ("calls") == "7");
-    CHECK (page.describe ("(calls += 1) ? void 0 : () => {}") == "undefined");
-    CHECK (page.describe ("calls") == "8");
+    CHECK (describe ("++calls") == "1");
+    CHECK (describe ("++calls;") == "2");
+    CHECK (describe ("calls += 1, void 0") == "undefined");
+    CHECK (describe ("calls") == "3");
+    CHECK (describe ("calls += 1; void 0") == "null");   // a statement script: WebView2's limit
+    CHECK (describe ("calls") == "4");
+    describe ("++calls, missingFunction()");               // throws after the increment
+    CHECK (describe ("calls") == "5");
+    describe ("++calls, NaN");                             // a value that serialises to null
+    CHECK (describe ("calls") == "6");
+    CHECK (describe ("calls += 1, void 0; // a comment") == "undefined");
+    CHECK (describe ("calls") == "7");
+    CHECK (describe ("(calls += 1) ? void 0 : () => {}") == "undefined");
+    CHECK (describe ("calls") == "8");
 
     // An envelope-style replay trap: objects that serialise to null.
-    CHECK (page.describe ("Object.prototype.toJSON = function () { return null; }, 0") == "0");
-    page.describe ("++calls, {}");
-    CHECK (page.describe ("delete Object.prototype.toJSON") == "true");
-    CHECK (page.describe ("calls") == "9");
+    CHECK (describe ("Object.prototype.toJSON = function () { return null; }, 0") == "0");
+    describe ("++calls, {}");
+    CHECK (describe ("delete Object.prototype.toJSON") == "true");
+    CHECK (describe ("calls") == "9");
+
+    // A leading decrement, any ECMAScript whitespace before the code, and
+    // semicolons inside the trailing comments.
+    CHECK (describe ("--calls, void 0") == "undefined");
+    CHECK (describe ("calls") == "8");
+    int expectedCalls = 8;
+    for (const juce::juce_wchar ws : { 0xa0, 0xfeff, 0x1680, 0x2000, 0x202f, 0x205f, 0x3000, 0x2028, 0x2029, 0x0b, 0x0c })
+    {
+        INFO ("whitespace U+" << juce::String::toHexString ((int) ws));
+        CHECK (describe (juce::String::charToString (ws) + "calls += 1, void 0") == "undefined");
+        CHECK (describe ("calls") == juce::String (++expectedCalls));
+    }
+    CHECK (describe ("calls += 1, void 0; // ;;;;") == "undefined");
+    CHECK (describe ("calls") == juce::String (++expectedCalls));
+    CHECK (describe ("calls += 1, void 0; /* ;;;; */ // ;;;;\n// ;\n") == "undefined");
+    CHECK (describe ("calls") == juce::String (++expectedCalls));
+    CHECK (describe ("calls += 1, String(';//'); // ;") == "\";//\"");
+    CHECK (describe ("calls") == juce::String (++expectedCalls));
+    // An HTML-like comment at a line start hides a leading block from the scan.
+    CHECK (describe ("\n--> a comment\n{ label: 6 }") == "6");
+
+    // A cut never lands in a comment or literal, so only trailing trivia is dropped:
+    // the semicolon in this line comment is no terminator, and both lines run.
+    CHECK (describe ("calls = 3") == "3");
+    CHECK (describe ("--calls // ; /*\ncalls += 2; // */") == "4");
+    CHECK (describe ("calls") == "4");
+    // Semicolons in literals followed by `//` use up no cut: four of them here.
+    CHECK (describe ("calls += 1, void \";//;//;//;//\";") == "undefined");
+    CHECK (describe ("calls") == "5");
+    CHECK (describe ("calls += 1, `;//${ ';//' }`; // ;") == "\";//;//\"");
+    CHECK (describe ("calls") == "6");
+    CHECK (describe ("calls += 1, /;\\/\\/[;/]/.test(';//;'); // ;") == "true");
+    CHECK (describe ("calls") == "7");
+    CHECK (describe ("calls += 1, calls / 2 / 4; // ;") == "1");
+    CHECK (describe ("calls") == "8");
+    // Annex B's HTML-like comments are trailing trivia too.
+    CHECK (describe ("calls += 1, void 0; <!-- an HTML-like comment") == "undefined");
+    CHECK (describe ("calls += 1, void 0;\n--> an HTML-like comment") == "undefined");
+    CHECK (describe ("calls += 1, void 0; /* a */\n  --> b <!-- c\n") == "undefined");
+    CHECK (describe ("calls") == "11");
 
     // Declarations stay declarations of the page (a statement script runs as written).
-    CHECK (page.describe ("var declaredVar = 1; void 0") == "null");
-    CHECK (page.describe ("declaredVar") == "1");
-    CHECK (page.describe ("function declaredFn() { return 7 }") == "null");
-    CHECK (page.describe ("declaredFn()") == "7");
-    CHECK (page.describe ("async/*comment*/ function declaredAsync() {}") == "null");
-    CHECK (page.describe ("typeof declaredAsync") == "\"function\"");
-    CHECK (page.describe ("class DeclaredClass {}") == "null");
-    CHECK (page.describe ("typeof DeclaredClass") == "\"function\"");
-    CHECK (page.describe ("let [destructured] = [5]") == "null");
-    CHECK (page.describe ("destructured") == "5");
+    CHECK (describe ("var declaredVar = 1; void 0") == "null");
+    CHECK (describe ("declaredVar") == "1");
+    CHECK (describe ("function declaredFn() { return 7 }") == "null");
+    CHECK (describe ("declaredFn()") == "7");
+    CHECK (describe ("async/*comment*/ function declaredAsync() {}") == "null");
+    CHECK (describe ("typeof declaredAsync") == "\"function\"");
+    CHECK (describe ("class DeclaredClass {}") == "null");
+    CHECK (describe ("typeof DeclaredClass") == "\"function\"");
+    CHECK (describe ("let [destructured] = [5]") == "null");
+    CHECK (describe ("destructured") == "5");
 
     // A block is a block, not an object literal; ASI keeps statements apart.
-    CHECK (page.describe ("{} + 1") == "1");
-    CHECK (page.describe ("{ label: 3 }") == "3");
-    CHECK (page.describe ("/* lead */ { label: 4 }") == "4");
-    CHECK (page.describe ("declaredVar = 2\ndeclaredVar + 1") == "3");
-    CHECK (page.describe ("declaredVar = 5; if (1) declaredVar") == "5");
-    CHECK (page.describe ("// a leading comment\nvoid 0") == "undefined");
-    CHECK (page.describe ("void 0 // a trailing comment;") == "undefined");
+    CHECK (describe ("{} + 1") == "1");
+    CHECK (describe ("{ label: 3 }") == "3");
+    CHECK (describe ("/* lead */ { label: 4 }") == "4");
+    CHECK (describe ("declaredVar = 2\ndeclaredVar + 1") == "3");
+    CHECK (describe ("declaredVar = 5; if (1) declaredVar") == "5");
+    CHECK (describe ("// a leading comment\nvoid 0") == "undefined");
+    CHECK (describe ("void 0 // a trailing comment;") == "undefined");
 
     CHECK_FALSE (page.tookFocus());
 }
@@ -589,6 +681,10 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
        #endif
         CHECK (page.describe ("var fromStatement = 2; void 0") == (collapsesStatements ? "null" : "undefined"));
         CHECK (page.describe ("fromStatement") == "2");
+        CHECK (page.describe ("calls = 3") == "3");
+        CHECK (page.describe ("--calls // ; /*\ncalls += 2; // */") == "4"); // both lines ran
+        CHECK (page.describe ("calls += 1, void \";//;//;//;//\";") == "undefined");
+        CHECK (page.describe ("calls") == "5");
 
         CHECK_FALSE (page.tookFocus());
     }
@@ -598,11 +694,11 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
            "[hosted][reveal]")
 {
    #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_REVEAL_CLICK_SCRIPT)
-    WVD_UNAVAILABLE ("node was not found at configure time: the client half of this case runs on Node");
+    FAIL ("node was not found at configure time: the client half of this case runs on Node");
    #else
     const juce::File node (WVD_NODE_EXECUTABLE), script (WVD_REVEAL_CLICK_SCRIPT);
     if (! node.existsAsFile())
-        WVD_UNAVAILABLE (("node not found at " + node.getFullPathName()).toStdString());
+        FAIL (("node not found at " + node.getFullPathName()).toStdString());
 
     HostedPage page (rotatedScrollerPage(), Evaluator::asConnected);
     OPEN_PAGE (page)
@@ -676,12 +772,25 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
     };
 
-    // However the test ends, nothing it started outlives it.
+    // However the test ends, nothing it started outlives it: the processes below
+    // this one now, and those recorded before the kill, which the kill may have
+    // reparented away from this process (each checked by its start time).
     struct KillLeftovers
     {
+        std::map<pid_t, juce::String> known; // pid -> start time
+
+        void remember (const std::set<pid_t>& pids)
+        {
+            for (auto pid : pids)
+                known.emplace (pid, processStartTime (pid));
+        }
+
         ~KillLeftovers()
         {
-            const auto leftovers = descendantsOf (getpid());
+            std::set<pid_t> leftovers = descendantsOf (getpid());
+            for (const auto& [pid, started] : known)
+                if (started.isNotEmpty() && processStartTime (pid) == started)
+                    leftovers.insert (pid);
             for (auto pid : leftovers)
                 kill (pid, SIGKILL);
             for (auto pid : leftovers)
@@ -689,7 +798,7 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         }
     };
 
-    const KillLeftovers killLeftovers;
+    KillLeftovers killLeftovers;
     const IgnoreSigpipe ignoreSigpipe;
 
     std::set<pid_t> tree;
@@ -701,6 +810,7 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         const auto child = webKitChild();
         REQUIRE (child != 0);
         tree = descendantsOf (getpid());
+        killLeftovers.remember (tree);
         REQUIRE (tree.count (child) == 1);
 
         // The child dies without a goodbye, as when it crashes or a CI job is cancelled.

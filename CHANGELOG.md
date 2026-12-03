@@ -66,6 +66,10 @@ commit comparisons are available from the linked GitHub Releases.
 - The decimal-comma `startedAt` case in `tests/Test_WebViewDriver.cpp` carries
   the hidden tag `[.locale]`, so a project that compiles the file into its own
   suite does not need that locale; this repo's ctest runs it explicitly.
+- The C++ test build includes the hosted WebView fixture by default and never
+  skips it: a missing WebView2 SDK or `node` fails the configure step, and a
+  missing display or WebView fails the test. Configure with `-DWVD_HOSTED_TESTS=OFF` to
+  build and run the unit tests only (it replaces `WVD_HOSTED_TESTS_REQUIRED`).
 - The tests and the demo plugin fetch JUCE 9.0.6 (was 9.0.4); the module is
   verified with 9.0.6. JUCE 8 remains supported: CI builds and runs the unit
   tests against 8.0.12.
@@ -137,9 +141,12 @@ commit comparisons are available from the linked GitHub Releases.
   `page.evaluate` resolves to `undefined`. On Windows, where WebView2
   serialises a top-level `undefined` as `null`, this holds for a script that is
   one expression statement, with or without a trailing `;` and comments
-  (`void 0`, `void 0; // done`, `ok ? void 0 : f()`); the script still runs
-  once, as a script of the page, in the order evaluations were sent, and works
-  under a CSP without `'unsafe-eval'`. A script of several statements or a
+  (HTML-like `<!--` and `-->` ones included), after any ECMAScript whitespace
+  (`void 0`, `void 0; // done;`, `--n, void 0`, `f(";//"); // c`,
+  `ok ? void 0 : f()`). The script still runs once and whole (only the
+  whitespace and comments after its own `;` are left out), as a script of the
+  page, in the order evaluations were sent, and works under a CSP without
+  `'unsafe-eval'`. A script of several statements or a
   declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
   host now runs evals one at a time: a plain expression takes one WebView2
   `ExecuteScript` call, a statement script up to seven. A call unanswered for

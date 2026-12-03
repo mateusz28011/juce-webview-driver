@@ -39,8 +39,12 @@ npm run test:types
 # C++ bridge — fetches JUCE + Catch2 on first configure
 cmake -S tests -B build/test          # add -DWVD_JUCE_DIR=/path/to/JUCE to reuse a local checkout
 cmake --build build/test
-ctest --test-dir build/test --output-on-failure
+ctest --test-dir build/test --output-on-failure   # Linux: under xvfb-run
 ```
+
+The C++ run includes the hosted WebView fixture, which fails when it has no
+display or WebView. Without a display, configure with `-DWVD_HOSTED_TESTS=OFF`
+to build and run the unit tests only (see the README's testing section).
 
 Please run both before opening a PR. CI (`.github/workflows/tests.yml`) runs the
 JS suites on Node 22/24 and the C++ suite on macOS, Windows, and Linux — all

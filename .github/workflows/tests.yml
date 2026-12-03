@@ -60,12 +60,14 @@ jobs:
       matrix:
         os: [macos-15, windows-latest, ubuntu-latest]
         juce: ['']
+        hosted: ['ON']
         include:
           # The module supports JUCE 8 too; the default cells fetch JUCE 9.
           # JUCE 8 cannot host the Linux fixture (see tests/CMakeLists.txt),
-          # so this cell runs the unit tests only.
+          # so this cell builds and runs the unit tests only.
           - os: ubuntu-latest
             juce: 8.0.12
+            hosted: 'OFF'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -96,20 +98,17 @@ jobs:
           path: build/test/_deps
           key: deps-${{ runner.os }}-${{ matrix.juce }}-${{ hashFiles('tests/CMakeLists.txt') }}
 
-      # The hosted WebView fixture must run here: a missing SDK, display or
-      # WebView fails the job instead of skipping the test.
+      # With WVD_HOSTED_TESTS=ON the hosted WebView fixture must run: a missing
+      # SDK fails the configure step, a missing display or WebView the test.
       - name: Configure
         shell: bash
         env:
           JUCE_TAG: ${{ matrix.juce }}
+          HOSTED_TESTS: ${{ matrix.hosted }}
         run: |
-          extra=()
+          extra=("-DWVD_HOSTED_TESTS=$HOSTED_TESTS")
           if [ -n "${WEBVIEW2_DIR:-}" ]; then extra+=("-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$WEBVIEW2_DIR"); fi
-          if [ -n "$JUCE_TAG" ]; then
-            extra+=("-DWVD_JUCE_TAG=$JUCE_TAG")
-          else
-            extra+=("-DWVD_HOSTED_TESTS_REQUIRED=ON")
-          fi
+          if [ -n "$JUCE_TAG" ]; then extra+=("-DWVD_JUCE_TAG=$JUCE_TAG"); fi
           cmake -S tests -B build/test -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
 
       - name: Build
