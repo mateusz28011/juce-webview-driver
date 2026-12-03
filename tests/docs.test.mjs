@@ -1,0 +1,59 @@
+/*
+ * docs.test.mjs — docs/api.md covers the whole public API: every name exported
+ * from a published declaration file (tools/*.d.mts), and every public method of
+ * Page and Locator, appears in it. Adding an export without documenting it
+ * fails here.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const read = (p) => fs.readFileSync(ROOT + p, 'utf8');
+const declFiles = fs.readdirSync(ROOT + 'tools').filter((f) => f.endsWith('.d.mts'));
+
+/** Exported names of a .d.mts: declarations plus `export { a, b as c }` lists. */
+function exportedNames(src) {
+  const names = new Set();
+  for (const m of src.matchAll(/^export (?:declare )?(?:abstract )?(?:function|const|let|var|class|interface|type|enum) ([A-Za-z_$][\w$]*)/gm)) names.add(m[1]);
+  for (const m of src.matchAll(/^export (?:type )?\{([^}]*)\}/gm))
+    for (const part of m[1].split(',')) { const n = part.trim().split(/\s+as\s+/).pop()?.replace(/^type\s+/, ''); if (n) names.add(n); }
+  return names;
+}
+
+/** Public method and property names declared in `declare class <name> { ... }`. */
+function classMembers(src, name) {
+  const start = src.indexOf(`export declare class ${name} `);
+  assert.ok(start >= 0, `class ${name} not found`);
+  const body = src.slice(src.indexOf('{', start) + 1, src.indexOf('\n}', start));
+  const members = new Set();
+  for (const m of body.matchAll(/^ {4}(?:readonly |static |async )*([A-Za-z][\w$]*)\??[(<:]/gm)) members.add(m[1]);
+  members.delete('constructor');
+  return members;
+}
+
+const api = read('docs/api.md');
+const mentioned = (n) => new RegExp(`\\b${n.replace(/\$/g, '\\$')}\\b`).test(api);
+
+test('every exported name in tools/*.d.mts is documented in docs/api.md', () => {
+  assert.ok(declFiles.length >= 3, `declaration files: ${declFiles}`);
+  const missing = [];
+  for (const f of declFiles)
+    for (const n of exportedNames(read(`tools/${f}`))) if (!mentioned(n)) missing.push(`${n} (tools/${f})`);
+  assert.deepEqual(missing, [], 'add these to docs/api.md');
+});
+
+test('every public Page and Locator member is documented in docs/api.md', () => {
+  const src = read('tools/e2e.d.mts');
+  const missing = [];
+  for (const cls of ['Page', 'Locator'])
+    for (const n of classMembers(src, cls)) if (!n.startsWith('_') && !mentioned(n)) missing.push(`${cls}.${n}`);
+  assert.deepEqual(missing, [], 'add these to docs/api.md');
+});
+
+test('the README links the API reference and the testing guide', () => {
+  const readme = read('README.md');
+  assert.match(readme, /\]\(docs\/api\.md\)/);
+  assert.match(readme, /\]\(docs\/testing-guide\.md\)/);
+});
