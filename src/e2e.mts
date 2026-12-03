@@ -1083,7 +1083,12 @@ export class Page {
     const lease = Math.max(ASYNC_LEASE_MS, 4 * this.interval);
     this.log(`evaluateAsync ${expr.length > 80 ? expr.slice(0, 77) + '...' : expr}`);
     try {
-      await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n), ${lease})`, req());
+      const started = await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n), ${lease})`, req());
+      // asyncStart returns 1. Anything else means the snippet never ran: a host
+      // that reports a script error as a null result (WebView2), not as EVAL_ERROR.
+      if (started !== 1)
+        throw new Error(`evaluateAsync could not start the expression (the page returned ${safeJson(started)}); `
+          + 'check that it is ONE valid expression — wrap statements in (async () => { ... })()');
       for (;;) {
         const s = await this.session.evalWvd<unknown>(`window.__wvd.asyncPoll(${key})`, req());
         if (s === 1) break;

@@ -2058,3 +2058,14 @@ test('readBig (eval_big): a re-injection that uses up the budget rejects without
     } finally { server.close(); }
   });
 });
+
+test('evaluateAsync reports a start that did not run (WebView2 returns null for a syntax error)', async () => {
+  const m = asyncMock({ polls: [-1] });
+  const onEval = (code, state) => (code.includes('__wvd.asyncStart(') ? null : m.onEval(code, state));
+  const { server, port } = await startMock({ onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.evaluateAsync('const x = 1; return x;'), /evaluateAsync could not start the expression/);
+    assert.equal(m.seen.polls, 0, 'no poll for a slot that was never created');
+  } finally { server.close(); }
+});
