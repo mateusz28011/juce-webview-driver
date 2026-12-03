@@ -216,9 +216,15 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                         return finish (q2, e, false, juce::var(), probeError);
 
                     // Nothing ran. Try the last few semicolons as the statement's end.
-                    for (int i = e->code.length(); --i >= 0 && e->cuts.size() < 4;)
-                        if (e->code[i] == ';')
-                            e->cuts.add (i);
+                    // One forward pass: String::operator[] walks UTF-8 from the start.
+                    int i = 0;
+                    for (auto c = e->code.getCharPointer(); ! c.isEmpty(); ++c, ++i)
+                        if (*c == ';')
+                        {
+                            e->cuts.insert (0, i);
+                            if (e->cuts.size() > 4)
+                                e->cuts.removeLast();
+                        }
                     tryCut (q2, e);
                 });
             });
