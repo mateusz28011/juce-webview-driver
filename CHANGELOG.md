@@ -5,6 +5,45 @@ commit comparisons are available from the linked GitHub Releases.
 
 ## [Unreleased]
 
+### Upgrading from 0.8.x
+
+Nothing has to change. No export, public C++ header, CMake option of the module
+or protocol version (still 2) changed, and a 0.8.x client and host keep working
+together. What you may notice:
+
+- **Client and host version.** A 0.9 client against a 0.8.x host connects, but
+  `page.activate()` and `connect({ activateHost: true })` return `false` with a
+  process warning (`WVD_HOST_PID_UNKNOWN`) on macOS, because that host reports
+  no pid in `hello`. `waitForInstance` and `connect({ instance })` cannot
+  confirm such a host and say that its module is older. Update the module in
+  the host to use them. A 0.8.x client against a 0.9 host ignores the new
+  `hello` and discovery-record fields.
+- **Pointer actions** (`click`, `hover`, `dblclick`) scroll a target clipped by
+  a nested scroll container into view and send the events to a point the
+  hit-test reached, not always the centre of the element's box. As in 0.8.x, a
+  descendant or an ancestor under that point counts as a hit (an ancestor only
+  when no probe reaches the element itself), so a `pointer-events: none` target
+  is still clicked through its parent. A pointer action whose element was
+  replaced between the check and the dispatch now retries until its timeout
+  instead of failing at once.
+- **`evaluate` of `undefined`** resolves to `undefined` instead of hanging.
+  On Windows this holds for a script that is one expression statement; any
+  other script still resolves to `null`, as the
+  [known limits](docs/api.md#known-limits-on-windows-webview2) describe.
+- **Windows evals** run one at a time, in the order sent, and a call WebView2
+  leaves unanswered for 30 s fails together with the evals queued behind it.
+  A plain expression costs one `ExecuteScript` call, a statement script up to
+  nine.
+- **`readBig({ timeoutMs })`** bounds the whole read, not each request.
+- **Discovery records and `instanceId`.** Records and `hello` carry an
+  `instanceId` (random per bridge start); a record whose `instanceId` is empty
+  or not a string is refused, and `connect({ instance })` throws a `TypeError`
+  for it. `startedAt` always uses `.` before the milliseconds.
+- **JUCE.** 9.0.6 is the tested version; JUCE 8 is still supported (CI runs the
+  unit tests against 8.0.12). `-DWVD_JUCE_TAG` and `-DWVD_HOSTED_TESTS=OFF`
+  only matter if you build this repository's own tests: they now include a
+  hosted WebView fixture that fails, never skips, when it cannot run.
+
 ### Added
 
 - `waitForInstance(selector, { timeout, signal })` in `./shared` resolves one
