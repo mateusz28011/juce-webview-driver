@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <clocale>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -345,18 +346,49 @@ TEST_CASE ("WebViewDriver names each start with a fresh instanceId, in the recor
     REQUIRE (ids[0] != ids[1]);
 }
 
+// Restores LC_NUMERIC when it leaves scope, a failed REQUIRE included.
+struct NumericLocaleGuard
+{
+    NumericLocaleGuard()
+    {
+        const char* current = std::setlocale (LC_NUMERIC, nullptr);
+        saved = current != nullptr ? current : "C";
+    }
+    ~NumericLocaleGuard() { std::setlocale (LC_NUMERIC, saved.c_str()); }
+    NumericLocaleGuard (const NumericLocaleGuard&) = delete;
+    NumericLocaleGuard& operator= (const NumericLocaleGuard&) = delete;
+    std::string saved;
+};
+
+// Switch LC_NUMERIC to a locale whose decimal separator is a comma. Returns the
+// name used, or an empty string when none of the candidates is installed.
+static std::string useDecimalCommaLocale()
+{
+    for (const char* name : { "de_DE.UTF-8", "de_DE.utf8", "de_DE", "de_DE.ISO8859-1", "fr_FR.UTF-8", "fr_FR.utf8",
+                              "pl_PL.UTF-8", "pl_PL.utf8", "de-DE", "German_Germany.1252", "German" })
+        if (std::setlocale (LC_NUMERIC, name) != nullptr
+            && std::strcmp (std::localeconv()->decimal_point, ",") == 0)
+            return name;
+    return {};
+}
+
 TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge]")
 {
-    const char* previous = std::setlocale (LC_NUMERIC, nullptr);
-    const std::string saved = previous != nullptr ? previous : "C";
-    for (const char* name : { "de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany.1252" })
-        if (std::setlocale (LC_NUMERIC, name) != nullptr)
-            break;
-
     auto disc = tempDisc ("wvd_disc_locale.json");
     WebViewDriver bridge;
-    const int port = bridge.start (19121, disc);
-    std::setlocale (LC_NUMERIC, saved.c_str());
+    int port = 0;
+    {
+        NumericLocaleGuard guard;
+        const auto name = useDecimalCommaLocale();
+        INFO ("no decimal-comma locale is installed (on Linux: sudo locale-gen de_DE.UTF-8)");
+        REQUIRE_FALSE (name.empty());
+        // The fixture holds: printf-style formatting now writes a comma.
+        char buf[16] {};
+        std::snprintf (buf, sizeof (buf), "%.1f", 1.5);
+        INFO ("locale " << name);
+        REQUIRE (std::string (buf) == "1,5");
+        port = bridge.start (19121, disc);
+    }
     REQUIRE (port != 0);
     const auto startedAt = juce::JSON::parse (disc.loadFileAsString()).getProperty ("startedAt", juce::var()).toString();
     bridge.stop();
