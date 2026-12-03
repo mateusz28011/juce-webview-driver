@@ -9,6 +9,11 @@
 #     cmake --build build/test
 #     ctest --test-dir build/test --output-on-failure
 #
+#  The hosted WebView fixture is part of the default build and fails when it
+#  cannot run (no display, no WebView). Without a display, build the unit tests
+#  only:
+#     cmake -S tests -B build/test -DWVD_HOSTED_TESTS=OFF
+#
 #  JUCE + Catch2 are fetched on first configure. To reuse a local JUCE checkout
 #  (no download), point at it:
 #     cmake -S tests -B build/test -DWVD_JUCE_DIR=/path/to/JUCE
@@ -89,33 +94,35 @@ add_test(NAME webview_driver_locale_tests COMMAND webview_driver_tests "[locale]
 # SDK comes from NuGet (pass -DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir> if it is not
 # in the default NuGet folder).
 #
-# A developer build leaves the fixture out, or skips it at run time, with the
-# reason printed. CI sets WVD_HOSTED_TESTS_REQUIRED=ON: then a missing SDK fails
-# the configure step and a missing display or WebView fails the test.
-option(WVD_HOSTED_TESTS_REQUIRED "Fail instead of skipping when the hosted WebView fixture cannot run" OFF)
+# On by default: a missing SDK fails the configure step, and a missing display or
+# WebView fails the test, so a run never passes without it. -DWVD_HOSTED_TESTS=OFF
+# leaves it out, for a machine without a display and for the JUCE 8 cell in CI.
+option(WVD_HOSTED_TESTS "Build and run the hosted WebView fixture (fails when it cannot run)" ON)
 
 set(wvd_hosted_args "")
-set(wvd_hosted_skip "")
-if(WIN32)
+set(wvd_hosted_problem "")
+if(WVD_HOSTED_TESTS AND WIN32)
     list(APPEND CMAKE_MODULE_PATH "${JUCE_CMAKE_UTILS_DIR}")
     find_package(WebView2 QUIET)
     if(WebView2_FOUND)
         set(wvd_hosted_args NEEDS_WEBVIEW2 TRUE)
     else()
-        set(wvd_hosted_skip "the WebView2 SDK was not found (install the Microsoft.Web.WebView2 NuGet package)")
+        set(wvd_hosted_problem "the WebView2 SDK was not found (install the Microsoft.Web.WebView2 NuGet package, or pass -DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir>)")
     endif()
 endif()
 # JUCE 8's Linux WebKit child teardown (killChild) never returns once the child
 # was killed by a signal; JUCE 9 handles it.
-if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
+if(WVD_HOSTED_TESTS
+   AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
    AND wvd_juce_version VERSION_LESS 9)
-    set(wvd_hosted_skip "JUCE ${wvd_juce_version} cannot tear down a killed WebKit child on Linux (needs JUCE 9)")
+    set(wvd_hosted_problem "JUCE ${wvd_juce_version} cannot tear down a killed WebKit child on Linux (needs JUCE 9)")
 endif()
 
-if(wvd_hosted_skip AND WVD_HOSTED_TESTS_REQUIRED)
-    message(FATAL_ERROR "juce_webview_driver tests: WVD_HOSTED_TESTS_REQUIRED is ON but the hosted WebView fixture cannot be built: ${wvd_hosted_skip}")
-elseif(wvd_hosted_skip)
-    message(STATUS "juce_webview_driver tests: hosted WebView fixture not built: ${wvd_hosted_skip}")
+if(NOT WVD_HOSTED_TESTS)
+    message(STATUS "juce_webview_driver tests: hosted WebView fixture off (WVD_HOSTED_TESTS=OFF), unit tests only")
+elseif(wvd_hosted_problem)
+    message(FATAL_ERROR "juce_webview_driver tests: the hosted WebView fixture cannot be built: ${wvd_hosted_problem}. "
+                        "Pass -DWVD_HOSTED_TESTS=OFF to build the unit tests only.")
 else()
     juce_add_console_app(webview_driver_hosted_tests
         PRODUCT_NAME "webview_driver_hosted_tests"
@@ -132,8 +139,7 @@ else()
         JUCE_USE_CURL=0
         JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
         WEBVIEW_DRIVER_ENABLED=1
-        JUCE_MODAL_LOOPS_PERMITTED=1
-        WVD_HOSTED_REQUIRED=$<BOOL:${WVD_HOSTED_TESTS_REQUIRED}>)
+        JUCE_MODAL_LOOPS_PERMITTED=1)
 
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver
@@ -148,8 +154,4 @@ else()
 
     add_test(NAME webview_driver_hosted_tests COMMAND webview_driver_hosted_tests)
     set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 300)
-    if(NOT WVD_HOSTED_TESTS_REQUIRED)
-        # Catch2 exits with 4 when every test case skipped (no display, no WebView).
-        set_tests_properties(webview_driver_hosted_tests PROPERTIES SKIP_RETURN_CODE 4)
-    endif()
 endif()

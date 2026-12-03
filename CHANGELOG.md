@@ -66,6 +66,10 @@ commit comparisons are available from the linked GitHub Releases.
 - The decimal-comma `startedAt` case in `tests/Test_WebViewDriver.cpp` carries
   the hidden tag `[.locale]`, so a project that compiles the file into its own
   suite does not need that locale; this repo's ctest runs it explicitly.
+- The C++ test build includes the hosted WebView fixture by default and never
+  skips it: a missing WebView2 SDK fails the configure step, and a missing
+  display or WebView fails the test. Configure with `-DWVD_HOSTED_TESTS=OFF` to
+  build and run the unit tests only (it replaces `WVD_HOSTED_TESTS_REQUIRED`).
 - The tests and the demo plugin fetch JUCE 9.0.6 (was 9.0.4); the module is
   verified with 9.0.6. JUCE 8 remains supported: CI builds and runs the unit
   tests against 8.0.12.

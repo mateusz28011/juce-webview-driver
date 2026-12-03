@@ -44,6 +44,8 @@ npm ci --ignore-scripts && npm run build        # maintainer: compile strict Typ
 npm run test:types                              # consumer-facing TypeScript API fixture
 cmake -S tests -B build/test                    # C++ suite (fetches JUCE 9.0.6); -DWVD_JUCE_DIR=<path> reuses a local JUCE
                                                 # (Linux: needs a decimal-comma locale, e.g. sudo locale-gen de_DE.UTF-8)
+                                                # the hosted fixture fails without a display/WebView;
+                                                # -DWVD_HOSTED_TESTS=OFF builds the unit tests only
 cmake --build build/test && ctest --test-dir build/test --output-on-failure
 npm run release [patch|minor|major|X.Y.Z]       # recovery/local; normal releases use manual release.yml
 ```

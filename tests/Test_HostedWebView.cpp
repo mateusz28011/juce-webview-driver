@@ -21,8 +21,8 @@
     the test builds one from the WebView's, so each engine's parser checks the
     same scripts.
 
-    With WVD_HOSTED_REQUIRED (the CI configuration) a missing display or WebView2
-    runtime fails a case; otherwise it is skipped with the reason.
+    A missing display or WebView2 runtime fails a case with the reason; a build
+    configured with -DWVD_HOSTED_TESTS=OFF leaves this fixture out instead.
   ==============================================================================
 */
 
@@ -47,10 +47,6 @@
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
-#endif
-
-#ifndef WVD_HOSTED_REQUIRED
- #define WVD_HOSTED_REQUIRED 0
 #endif
 
 using webview_driver::WebViewDriver;
@@ -387,17 +383,11 @@ Files cspPage()
              { "/page.js", "try { eval('1'); window.pageEval = 'allowed'; } catch (e) { window.pageEval = 'blocked'; }\n" + pageGlobals } };
 }
 
-#if WVD_HOSTED_REQUIRED
- #define WVD_UNAVAILABLE(reason) FAIL (reason)
-#else
- #define WVD_UNAVAILABLE(reason) SKIP (reason)
-#endif
-
+// A page that cannot open (no display, no WebView2 runtime, a setup failure)
+// fails the case with the reason.
 #define OPEN_PAGE(page)                                                                         \
     {                                                                                           \
         const auto problem = (page).open();                                                     \
-        if (problem.startsWith ("no display") || problem.startsWith ("WebView2 runtime"))       \
-            WVD_UNAVAILABLE (problem.toStdString());                                            \
         INFO (problem);                                                                         \
         REQUIRE (problem.isEmpty());                                                            \
     }
