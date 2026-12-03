@@ -352,6 +352,8 @@ test('connect({ activateHost }) activates the confirmed host, and closes the soc
   const page = await connect({ instance: { label: 'a' }, activateHost: true, log: () => {} });
   page.close();
   if (process.platform === 'darwin') assert.deepEqual(calls().map((c) => c[3]), [`Application(${process.pid}).activate(); 'ok'`]);
+  // Activation is a no-op off macOS, so a host without a pid only fails there.
+  if (process.platform !== 'darwin') return;
   const old = await startBridge({ token: 'T' });
   await assert.rejects(() => connect({ port: old.port, token: 'T', activateHost: true, log: () => {} }), /needs the host pid/);
   await settled(old.state);
