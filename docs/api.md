@@ -477,6 +477,8 @@ What one actionability probe returns (and what locator assertions resolve with):
   {…} within <ms>ms; registered …`); with `TypeError` on an unknown selector key, an
   invalid time, a `timeout` that is not a finite number `>= 0` or an `interval`
   that is not a finite number `> 0`; and with the signal's reason when `signal` aborts.
+- A confirmation round-trip gets what is left of `timeout` (at least 100 ms, at
+  most 1 s); an abort stops it at once and closes its socket.
 - `connect({ instance })` checks the pid in the authenticated `hello` again, since
   the instance can exit between selection and connection.
 

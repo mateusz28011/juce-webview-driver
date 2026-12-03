@@ -308,3 +308,37 @@ test('connect({ activateHost }) activates the confirmed host, and closes the soc
   await settled(old.state);
   assert.equal(old.state.closed, old.state.sockets, 'the socket is closed on that failure');
 });
+
+/** A listener that accepts connections and never answers (a hung or foreign service). */
+async function silentListener() {
+  const state = { sockets: 0, closed: 0 };
+  const server = net.createServer((sock) => {
+    state.sockets++; server.conns.add(sock);
+    sock.on('close', () => { state.closed++; server.conns.delete(sock); });
+    sock.on('error', () => {});
+    sock.resume(); // read (and drop) what arrives, so the client's close is seen
+  });
+  server.conns = new Set();
+  servers.push(server);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { state, port: server.address().port };
+}
+
+test('waitForInstance: an abort or a short timeout stops an active scan and closes its probes', async () => {
+  const a = await silentListener(), b = await silentListener();
+  for (const s of [a, b]) register({ port: s.port, token: 'T', pid: process.pid, label: 'x' });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error('stop now')), 50);
+  let t0 = Date.now();
+  await assert.rejects(() => waitForInstance({ label: 'x' }, { timeout: 10000, signal: ac.signal }), /stop now/);
+  assert.ok(Date.now() - t0 < 400, `abort took ${Date.now() - t0}ms`);
+  await settled(a.state); await settled(b.state);
+  assert.ok(a.state.sockets >= 1 && a.state.closed === a.state.sockets, `the pending probe sockets are closed: ${JSON.stringify([a.state, b.state])}`);
+  assert.ok(b.state.closed === b.state.sockets);
+  t0 = Date.now();
+  await assert.rejects(() => waitForInstance({ label: 'x' }, { timeout: 10 }), { code: 'INSTANCE_NOT_FOUND' });
+  assert.ok(Date.now() - t0 < 400, `a 10 ms wait took ${Date.now() - t0}ms`);
+  t0 = Date.now();
+  await assert.rejects(() => waitForInstance({}, { timeout: 10 }), { code: 'INSTANCE_NOT_FOUND' });
+  assert.ok(Date.now() - t0 < 400, `the sequential default scan took ${Date.now() - t0}ms`);
+});
