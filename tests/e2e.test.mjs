@@ -1189,6 +1189,34 @@ test('click reveals a target clipped by a nested scroll container and clicks it 
   } finally { server.close(); }
 });
 
+test('click prefers the target over an ancestor under a probe point (a clipped button under a parent overlay)', async () => {
+  // A 100 px button in a 60 px overflow:hidden scroller: visible at x 0..60.
+  // Its parent's overlay (a ::before, say) covers x 0..40 of it; the button
+  // itself is on top at x 40..60. The centre of the visible part (30, 20) lands
+  // on the parent, which counts as a hit only when no probe reaches the button:
+  // the click must reach the button, as it did in 0.8.1 (at the box centre).
+  const body = domEl('body', { x: 0, y: 0, w: 800, h: 600 });
+  const box = { x: 0, y: 0, w: 60, h: 100 };
+  const scroller = domEl('scroller', box, { style: { overflowX: 'hidden', overflowY: 'hidden' }, parentNode: body });
+  const btnRect = { x: 0, y: 0, w: 100, h: 40 };
+  const wrap = domEl('wrap', { x: 0, y: 0, w: 100, h: 40 }, { parentNode: scroller });
+  const button = domEl('button', btnRect, { parentNode: wrap });
+  wrap.contains = (o) => o === wrap || o === button;
+  scroller.contains = (o) => o === scroller || o === wrap || o === button;
+  body.contains = (o) => o === body || o === scroller || o === wrap || o === button;
+  const { onEval } = domPage({ elements: { '#btn': [button] }, body,
+    elementFromPoint: (x, y) => (!inRect(box, x, y) ? body : !inRect(btnRect, x, y) ? scroller : x < 40 ? wrap : button) });
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('#btn').click({ timeout: 500 });
+    const clicks = button.events.filter((e) => e.type === 'click');
+    assert.equal(clicks.length, 1, `the button's own click handler fires (wrap got ${JSON.stringify(wrap.events.map((e) => e.type))})`);
+    assert.ok(clicks[0].x >= 40 && clicks[0].x < 60, `at a point where the button is on top (${clicks[0].x},${clicks[0].y})`);
+    assert.equal(wrap.events.length + scroller.events.length + body.events.length, 0, 'nothing else was clicked');
+  } finally { server.close(); }
+});
+
 // The nested-scroller fixture of the click test above, with scroll offsets tracked.
 function clippedRowPage() {
   const box = { x: 0, y: 0, w: 200, h: 100 };

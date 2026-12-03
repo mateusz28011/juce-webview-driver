@@ -443,7 +443,8 @@ export const PAGE_HELPERS = `(() => {
   // not-clickable even though the control is fully reachable. A real blocking
   // overlay covers the whole box, so every probe point fails the same way. The
   // element, a composed descendant or a composed ancestor counts as a hit (see
-  // reaches); anything else under the point means the pointer would land there.
+  // reaches; without a position, an ancestor only when no probe reaches el
+  // itself); anything else under the point means the pointer would land there.
   // Returns the first reachable point and the element under it, or null.
   // With pos ({x, y}: CSS px from the top-left of el's bounding client rect, i.e.
   // after transforms) ONLY that point is tested: it must lie in the visible part
@@ -469,26 +470,42 @@ export const PAGE_HELPERS = `(() => {
       // The centre and the quarter points of the visible bounds first, in this
       // order. A rotated or skewed scroll container shows a polygon, not a
       // rect: a probe outside it is skipped, and when one was (or a clipper cut
-      // into the rect), a grid over the bounds follows. Last, the visible
-      // polygon's centre and the points halfway from there to each vertex, so
-      // even a small visible corner between the grid points is probed. Every
-      // point the rect probes alone would reach comes first, in the same order.
-      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
+      // into the rect), a grid over the bounds follows. Then the centre and
+      // quarter points of the whole box (0.8.x probed those) where they are
+      // visible. Last, the visible polygon's centre and the points halfway from
+      // there to each vertex, so even a small visible corner between the grid
+      // points is probed.
+      // The first probe where el or a descendant is topmost wins: every point
+      // the visible-bounds probes alone would reach comes first, in the same
+      // order. An ancestor on top (see reaches) is kept only as a fallback, for
+      // when no probe reaches el itself: an ancestor's overlay over part of a
+      // button must not take the click from the button.
+      var quarters = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      var pts = quarters.map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
       var skipped = pts.some(function (p) { return !inClips(cl, p[0], p[1]); });
       var poly = clipPolygon(v, cl), n = poly.length;
       if (skipped || poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
+      var bb = el.getBoundingClientRect();
+      quarters.forEach(function (f) {
+        var bx = bb.left + bb.width * f[0], by = bb.top + bb.height * f[1];
+        if (bx >= v.l && bx < v.r && by >= v.t && by < v.b) pts.push([bx, by]);
+      });
       if (n >= 3) {
         var cx = 0, cy = 0;
         for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
         pts.push([cx, cy]);
         for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
       }
+      var fallback = null;
       for (var i = 0; i < pts.length; i++) {
         var x = pts[i][0], y = pts[i][1];
         if (!inClips(cl, x, y)) continue;
         var top = document.elementFromPoint(x, y);
-        if (top && reaches(el, top)) return { x: x, y: y, top: top };
+        if (!top) continue;
+        if (owns(el, top)) return { x: x, y: y, top: top };
+        if (!fallback && owns(top, el)) fallback = { x: x, y: y, top: top };
       }
+      return fallback;
     } catch (e) {}
     return null;
   };

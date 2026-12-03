@@ -382,7 +382,9 @@ enabled (not for `hover`), hit-testable, and its box held still across two polls
   element, one of its composed descendants or one of its composed ancestors
   counts as hit (so a `pointer-events: none` target, or one under its parent's
   `::after`, is hit through that ancestor, as in 0.8.x); anything else under
-  the point does not. A point outside the part its containers show is never
+  the point does not. Without a `position`, an ancestor's point is used only when
+  no probe reaches the element itself, so an ancestor's overlay over part of a
+  button does not take the click from the button. A point outside the part its containers show is never
   probed, so the container of a clipped row is not a hit. A container's
   scrollport is mapped through its composed transform (`getBoxQuads` where the
   browser has it, else the computed transforms of it and its ancestors), so a

@@ -121,7 +121,8 @@ commit comparisons are available from the linked GitHub Releases.
   fixed and absolute elements and slotted content), so a clipped row no longer
   counts as clickable because its container sits under the point. As before,
   the element, a descendant or an ancestor under a probed point counts as hit
-  (a `pointer-events: none` target is hit through its parent). If the target
+  (a `pointer-events: none` target is hit through its parent); an ancestor
+  only when no probe reaches the element itself. If the target
   stops being hittable between the check and the dispatch, the action waits
   and retries; `force` still dispatches on the element directly. Read-only
   calls never scroll.
