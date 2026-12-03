@@ -832,14 +832,46 @@ test('an unpositioned hit finds a small visible corner of a target in a 45deg sc
     offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
   const r = { x: 0, y: 0, w: 38, h: 38 };
   const target = s.child(r);
+  const probes = [];
   const W = installHelpers({ viewport: { w: 800, h: 600 },
-    elementFromPoint: (x, y) => (inDiamond(x, y) ? (inRect(r, x, y) ? target : s.scroller) : s.body) });
+    elementFromPoint: (x, y) => { probes.push([x, y]); return inDiamond(x, y) ? (inRect(r, x, y) ? target : s.scroller) : s.body; } });
   assert.ok(W.hitAt(target, { x: 36, y: 36 }), 'the positioned hit at the visible corner succeeds');
+  probes.length = 0;
   const hit = W.hitAt(target);
   assert.ok(hit, 'so does the unpositioned one');
   assert.ok(inDiamond(hit.x, hit.y) && inRect(r, hit.x, hit.y), `the hit point ${hit.x},${hit.y} is on the visible corner`);
+  // Before it, every probe of the bounds alone (centre, quarter points, grid)
+  // that lies in the diamond, in that order: those reach whatever they reached before.
+  const bounds = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+  for (let gx = 0.1; gx < 1; gx += 0.2) for (let gy = 0.1; gy < 1; gy += 0.2) bounds.push([gx, gy]);
+  const first = bounds.map(([fx, fy]) => [38 * fx, 38 * fy]).filter(([x, y]) => inDiamond(x, y));
+  assert.deepEqual(probes.slice(0, first.length), first, 'the probes of the bounds come first');
+  assert.equal(probes.length, first.length + 1, 'then the polygon probes, the first of which hits');
   assert.equal(W.stateAt(target).hit, true);
   // A target wholly outside the diamond is still not hittable.
   const out = s.child({ x: 0, y: 0, w: 30, h: 30 });
   assert.equal(installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => out }).hitAt(out), null);
+});
+
+test('an unpositioned hit in a 45deg scrollport still probes the centre and quarter points first', () => {
+  // A 100x60 target at the top-left of the diamond is cut by its upper-left
+  // edge. An occluder covers all of it but a 1 px square at the (0.75, 0.25)
+  // quarter point of its visible bounds, (75, 15), which lies inside the
+  // diamond: the first probes find it there, before any polygon or grid point.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const target = s.child({ x: 0, y: 0, w: 100, h: 60 });
+  const occluder = el();
+  const probes = [];
+  const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: (x, y) => {
+    probes.push([x, y]);
+    return !inDiamond(x, y) ? s.body : inRect({ x: 74.5, y: 14.5, w: 1, h: 1 }, x, y) ? target : occluder;
+  } });
+  const hit = W.hitAt(target);
+  assert.ok(hit, `the exposed quarter point is hit (probed ${JSON.stringify(probes)})`);
+  assert.deepEqual([hit.x, hit.y], [75, 15]);
+  const quarter = [[50, 30], [25, 15], [75, 15], [25, 45], [75, 45]].filter(([x, y]) => inDiamond(x, y));
+  assert.deepEqual(probes.slice(0, probes.length), quarter.slice(0, probes.length), 'the centre and quarter points come first, in order');
 });

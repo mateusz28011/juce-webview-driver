@@ -547,18 +547,23 @@ export const PAGE_HELPERS: string = `(() => {
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
-      // A rotated or skewed scroll container shows a polygon, not a rect: the
-      // probes are its centre and the points halfway from there to each vertex
-      // (for an unclipped rect: the centre and the quarter points), so even a
-      // small visible corner is probed. When a clipper cut into the rect, a
-      // grid over it follows; a grid point outside the polygon is skipped.
+      // The centre and the quarter points of the visible bounds first, in this
+      // order. A rotated or skewed scroll container shows a polygon, not a
+      // rect: a probe outside it is skipped, and when one was (or a clipper cut
+      // into the rect), a grid over the bounds follows. Last, the visible
+      // polygon's centre and the points halfway from there to each vertex, so
+      // even a small visible corner between the grid points is probed. Every
+      // point the rect probes alone would reach comes first, in the same order.
+      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
+      var skipped = pts.some(function (p) { return !inClips(cl, p[0], p[1]); });
       var poly = clipPolygon(v, cl), n = poly.length;
-      if (n < 3) return null;
-      var cx = 0, cy = 0;
-      for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
-      var pts = [[cx, cy]];
-      for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
-      if (poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
+      if (skipped || poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
+      if (n >= 3) {
+        var cx = 0, cy = 0;
+        for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
+        pts.push([cx, cy]);
+        for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
+      }
       for (var i = 0; i < pts.length; i++) {
         var x = pts[i][0], y = pts[i][1];
         if (!inClips(cl, x, y)) continue;
