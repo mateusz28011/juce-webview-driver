@@ -75,9 +75,11 @@
 #include "WebViewDriver.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -521,9 +523,63 @@ struct KeepUndefinedQueue
     ScheduleFn schedule;
     std::deque<std::shared_ptr<KeepUndefinedEvaluation>> queue;
     std::shared_ptr<KeepUndefinedEvaluation> current; // the evaluation in flight, if any
-    std::vector<std::shared_ptr<KeepUndefinedEvaluation>> direct; // run as written, unanswered
+    // Run as written, unanswered. Owned here, so one whose answer the WebView
+    // drops is still failed when the evaluator is replaced. (An eval_big job
+    // holds this evaluator only weakly, so the two never own each other.)
+    std::vector<std::shared_ptr<KeepUndefinedEvaluation>> direct;
     bool busy = false;
     bool cancelled = false;
+    std::atomic<bool> retired { false }; // set by retire(), on any thread
+    // Held by retire() and around every check-and-submit to `run`, so that once
+    // retire() returns no request reaches the WebView. Recursive: an evaluator
+    // may answer inside `run`, and that answer may submit again.
+    std::recursive_mutex gate;
+    juce::String retiredWhy; // under `gate`
+
+    // Any thread: from now on no answer, deadline or new evaluation dispatches
+    // anything; a submission in progress finishes first. The first of them on
+    // the message thread (or the cancellation the caller posts) fails what is
+    // owed with the first retirement's `why`.
+    void retire (const juce::String& why)
+    {
+        std::lock_guard<std::recursive_mutex> lk (gate);
+        if (retired.load())
+            return;
+        retiredWhy = why;
+        retired.store (true);
+    }
+
+    juce::String whyRetired()
+    {
+        std::lock_guard<std::recursive_mutex> lk (gate);
+        return retiredWhy;
+    }
+
+    // Message thread: false once cancelled or retired (cancelling a retired queue now).
+    bool live()
+    {
+        if (! cancelled && retired.load())
+            cancel (whyRetired());
+        return ! cancelled;
+    }
+
+    // Message thread: submits `script` unless the evaluator is retired or
+    // cancelled, atomically with respect to retire(). False if it did not.
+    bool submit (const juce::String& script, WebViewDriver::EvalCallback answer, std::function<void()> beforeRun = nullptr)
+    {
+        {
+            std::lock_guard<std::recursive_mutex> lk (gate);
+            if (! cancelled && ! retired.load())
+            {
+                if (beforeRun)
+                    beforeRun();
+                run (script, std::move (answer));
+                return true;
+            }
+        }
+        live(); // fails what is owed, outside the gate
+        return false;
+    }
 
     // Fails what is owed and ignores whatever arrives later. The answers go out
     // before this returns; the evaluations are let go of first, so an answer
@@ -547,11 +603,11 @@ struct KeepUndefinedQueue
     }
 
     // Dropped without cancel(): what it still owes is answered all the same.
-    ~KeepUndefinedQueue() { cancel ("not completed: evaluator replaced"); }
+    ~KeepUndefinedQueue() { cancel (retired.load() ? whyRetired() : juce::String ("not completed: evaluator replaced")); }
 };
 
-// Callbacks hold the queue weakly and check that it was not cancelled: once the
-// evaluator is cancelled or dropped, a late answer or deadline does nothing.
+// Callbacks hold the queue weakly and check that it is live: once the evaluator
+// is retired, cancelled or dropped, a late answer or deadline does nothing.
 struct KeepUndefinedSteps
 {
     using Q = std::shared_ptr<KeepUndefinedQueue>;
@@ -602,18 +658,20 @@ struct KeepUndefinedSteps
         const auto request = ++e->request;
         std::weak_ptr<KeepUndefinedQueue> weak = q;
 
-        q->schedule (kEvalDeadlineMs, [weak, e, request]
+        q->submit (script, [weak, e, request, handle = std::move (onAnswer)] (bool ok, juce::var value, juce::String error)
         {
             auto qq = weak.lock();
-            if (qq != nullptr && ! qq->cancelled && ! e->settled && e->request == request)
-                expire (qq, e);
-        });
-
-        q->run (script, [weak, e, request, handle = std::move (onAnswer)] (bool ok, juce::var value, juce::String error)
-        {
-            auto qq = weak.lock();
-            if (qq != nullptr && ! qq->cancelled && ! e->settled && e->request == request)
+            if (qq != nullptr && qq->live() && ! e->settled && e->request == request)
                 handle (qq, ok, std::move (value), std::move (error));
+        },
+        [q, weak, e, request]
+        {
+            q->schedule (kEvalDeadlineMs, [weak, e, request]
+            {
+                auto qq = weak.lock();
+                if (qq != nullptr && qq->live() && ! e->settled && e->request == request)
+                    expire (qq, e);
+            });
         });
     }
 
@@ -695,13 +753,14 @@ struct KeepUndefined
         queue->direct.push_back (e);
 
         std::weak_ptr<KeepUndefinedQueue> weak = queue;
-        queue->run (code, [weak, e] (bool ok, juce::var value, juce::String error)
+        // Retired since refused(): submit() fails it (it is in `direct`) instead.
+        queue->submit (code, [weak, e] (bool ok, juce::var value, juce::String error)
         {
             auto q = weak.lock();
-            if (q == nullptr || q->cancelled || e->settled)
+            if (q == nullptr || ! q->live() || e->settled)
                 return;
-            auto& d = q->direct;
-            d.erase (std::remove (d.begin(), d.end(), e), d.end());
+            auto& pending = q->direct;
+            pending.erase (std::remove (pending.begin(), pending.end(), e), pending.end());
             e->settle (ok, std::move (value), std::move (error));
         });
     }
@@ -711,10 +770,16 @@ struct KeepUndefined
         the message thread. */
     void cancel (const juce::String& why) const { queue->cancel (why); }
 
+    /** Callable on any thread: once it returns, answers, deadlines and new
+        evaluations dispatch nothing and no request reaches the WebView (a
+        submission in progress finishes first); the first of them on the message
+        thread, or a cancel(), fails what is still owed with the first `why`. */
+    void retire (const juce::String& why) const { queue->retire (why); }
+
 private:
     bool refused (WebViewDriver::EvalCallback& done) const
     {
-        if (! queue->cancelled)
+        if (queue->live())
             return false;
         if (done)
             done (false, juce::var(), "not run: evaluator replaced");
@@ -748,8 +813,9 @@ private:
     never ran); a late answer is ignored and later evaluations run as usual. The
     returned EvalFn holds a KeepUndefined (std::function::target): the bridge runs a
     request that did not ask for `undefined` through its asWritten(), which submits
-    it at once with no deadline, and cancels the evaluator when it is replaced or the
-    bridge stops. Dropping it without cancel() fails
+    it at once with no deadline. When the evaluator is replaced or the bridge stops,
+    the bridge retires it on its own thread (late answers dispatch nothing from then
+    on) and cancels it on the message thread. Dropping it without cancel() fails
     what it still owes. Call it on the message thread. `nonce` makes each request's
     tags unguessable and `schedule` arms the deadline; tests pass their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,

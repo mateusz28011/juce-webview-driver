@@ -34,6 +34,7 @@
 #include <juce_webview_driver/detail/EvalCompletion.h>
 #include "EvalCompletionCorpus.h"
 #include "reference/EvalCompletion_afd313f.h"
+#include "ChildRun.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -45,6 +46,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
@@ -210,18 +212,7 @@ public:
 
         webview_driver::connect (*bridge, *browser, holder);
         if (evaluator != Evaluator::asConnected)
-        {
-            // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
-            // as connect() wires it), with every request it sends recorded.
-            WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
-            {
-                sentScripts.push_back (script);
-                inner (script, std::move (cb));
-            };
-            bridge->setEvalFunction (evaluator == Evaluator::webView2Style
-                                         ? webview_driver::detail::keepUndefined (std::move (recorded))
-                                         : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
-        }
+            installEvaluator (evaluator);
 
         discovery = juce::File::getSpecialLocation (juce::File::tempDirectory)
                         .getChildFile ("wvd_hosted_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)) + ".json");
@@ -352,7 +343,42 @@ public:
     /** The requests keepUndefined sent, with Evaluator::webView2Style. */
     std::vector<juce::String> sentScripts;
 
+    /** With Evaluator::webView2Style: a request it returns true for is recorded but
+        does not reach the WebView until releaseHeld() (it stays unanswered). */
+    std::function<bool (const juce::String&)> hold;
+    std::vector<std::pair<juce::String, WebViewDriver::EvalCallback>> held;
+
+    /** Sends the held requests to the WebView now. */
+    void releaseHeld()
+    {
+        auto h = std::move (held);
+        held.clear();
+        for (auto& [script, cb] : h)
+            webView2StyleEvaluator (*browser) (script, std::move (cb));
+    }
+
+    /** connect() run again on the same live WebView: a new keepUndefined evaluator
+        replaces the bridge's one. */
+    void reconnect() { installEvaluator (Evaluator::webView2Style); }
+
 private:
+    // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
+    // as connect() wires it), with every request it sends recorded.
+    void installEvaluator (Evaluator evaluator)
+    {
+        WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
+        {
+            sentScripts.push_back (script);
+            if (hold != nullptr && hold (script))
+                held.emplace_back (script, std::move (cb));
+            else
+                inner (script, std::move (cb));
+        };
+        bridge->setEvalFunction (evaluator == Evaluator::webView2Style
+                                     ? webview_driver::detail::keepUndefined (std::move (recorded))
+                                     : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
+    }
+
     void globalFocusChanged (juce::Component* focused) override
     {
         if (focused != nullptr && (focused == &holder || holder.isParentOf (focused)))
@@ -471,6 +497,50 @@ Files topLayerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
+// An engine without :modal and :popover-open (they throw), with three dialogs;
+// every click records the id of each element it reaches (capture phase).
+// - #mless: modeless, in #frame (60x20, transformed, overflow hidden), its
+//   target (a div: show() focuses no button, so the frame does not scroll to
+//   it) 100 px to the right: hidden by the frame;
+// - #mless2: modeless, in #frame2 (overflow hidden, no transform: no containing
+//   block for a fixed box), its fixed child button drawn at (300, 200);
+// - #strip: modal, at x -196: only a 4 px strip of it and its button shows.
+Files noModalPage()
+{
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd no :modal fixture</title><style>"
+                              "html, body { margin: 0; padding: 0; overflow: hidden; }"
+                              "#frame, #frame2 { position: absolute; left: 0; width: 60px; height: 20px; overflow: hidden; }"
+                              "#frame { top: 0; transform: translate(0, 0); } #frame2 { top: 40px; }"
+                              "dialog { margin: 0; padding: 0; border: 0; width: 160px; height: 80px; }"
+                              "#mless, #mless2 { position: absolute; inset: 0 auto auto 0; }"
+                              "#in-mless { margin-left: 100px; width: 120px; height: 30px; }"
+                              "#fixed-child { position: fixed; left: 300px; top: 200px; width: 80px; height: 30px; }"
+                              "#strip { position: fixed; left: -196px; top: 300px; width: 200px; height: 60px; }"
+                              "#in-strip { margin: 0; width: 200px; height: 40px; }"
+                              "</style></head><body>"
+                              "<div id=\"frame\"><dialog id=\"mless\"><div id=\"in-mless\">hidden</div></dialog></div>"
+                              "<div id=\"frame2\"><dialog id=\"mless2\"><button id=\"fixed-child\">fixed</button></dialog></div>"
+                              "<dialog id=\"strip\"><button id=\"in-strip\">strip</button></dialog>"
+                              "<script>(function () { var m = Element.prototype.matches;"
+                              " Element.prototype.matches = function (s) {"
+                              " if (s === ':modal' || s === ':popover-open') throw new SyntaxError(s); return m.call(this, s); }; })();"
+                              "window.clicks = [];"
+                              "document.addEventListener('click', function (e) { clicks.push(e.target.id || e.target.tagName); }, true);\n"
+                              + pageGlobals + "</script></body></html>" } };
+}
+
+using wvd_tests::ChildRun;
+
+// Runs a child process and everything it starts (see ChildRun.h) while this
+// thread pumps the message loop, for at most timeoutMs.
+ChildRun runChild (const juce::StringArray& args, int timeoutMs)
+{
+    std::vector<std::string> argv;
+    for (const auto& a : args)
+        argv.push_back (a.toStdString());
+    return wvd_tests::runChildTree (argv, timeoutMs, [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (5); });
+}
+
 // Runs a client script (tests/hosted/*.mjs) on Node against page while this
 // thread pumps the message loop the bridge's evals run on, and returns the JSON
 // object it printed last.
@@ -480,28 +550,16 @@ juce::var runClientScript (HostedPage& page, const char* nodePath, const char* s
     if (! node.existsAsFile())
         FAIL (("node not found at " + node.getFullPathName()).toStdString());
 
-    juce::ChildProcess client;
-    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
-                                               page.discoveryFile().getFullPathName() },
-                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
-    // Drain the pipe while the client runs (a full pipe would stall it); the read
-    // ends at EOF, once the client has exited or been killed.
-    juce::String output;
-    std::thread drain ([&] { output = client.readAllProcessOutput(); });
-    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
-    bool terminated = finished;
-    if (! finished)
-    {
-        client.kill();
-        terminated = client.waitForProcessToFinish (10000); // reaps it
-    }
-    drain.join(); // the killed client's end of the pipe is closed: EOF
-    INFO ("client output: " << output);
-    REQUIRE (terminated);
-    REQUIRE (finished);
-    CHECK (client.getExitCode() == 0);
+    const auto run = runChild ({ node.getFullPathName(), script.getFullPathName(), page.discoveryFile().getFullPathName() }, 60000);
+    INFO ("client output: " << run.output);
+    REQUIRE (run.started);
+    REQUIRE (run.started);
+    REQUIRE (run.terminated);
+    REQUIRE (run.finished);
+    CHECK (run.collected);
+    CHECK (run.exitCode == 0);
 
-    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
+    const auto line = juce::StringArray::fromLines (juce::String::fromUTF8 (run.output.data(), (int) run.output.size()).trim()).strings.getLast();
     const auto result = juce::JSON::parse (line);
     REQUIRE (result.isObject());
     CHECK (result.getProperty ("error", {}).toString().isEmpty());
@@ -596,6 +654,96 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
     CHECK (sink.isObject());
 
     CHECK_FALSE (page.tookFocus());
+}
+
+// Pumps the message loop until the page holds a request back (at most 10 s).
+bool waitForHeld (HostedPage& page)
+{
+    return pumpUntil ([&] { return ! page.held.empty(); }, 10000);
+}
+
+// eval_big keeps the value in a page slot between chunk reads, with no time
+// limit. When connect() runs again on the same live WebView mid-read, the
+// cleanup cannot go through the retired evaluator: it goes through the new one.
+TEST_CASE ("A hosted WebView frees an eval_big page slot through the new evaluator after a reconnect",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+    const juce::String slots = "Object.keys(window.__webviewDriverBig || {}).length";
+
+    page.hold = [] (const juce::String& script) { return script.startsWith ("/*eval_big:chunk"); };
+    const int id = page.send ("eval_big", { { "code", "'y'.repeat(250000)" } });
+    REQUIRE (waitForHeld (page)); // the first chunk read, never answered
+    page.hold = nullptr;
+    CHECK (page.describe (slots) == "1");
+    page.reconnect();
+
+    const auto interrupted = page.reply (id);
+    CHECK_FALSE ((bool) interrupted.getProperty ("ok", true));
+    CHECK (interrupted.getProperty ("error", {}).getProperty ("message", {}).toString().contains ("evaluator replaced"));
+    CHECK (page.describe (slots) == "0");
+}
+
+// A read may pause between chunks for as long as its client waits (a 0.8.1 client
+// may ask for 120 s): nothing in the page drops the value meanwhile.
+TEST_CASE ("A hosted WebView keeps an eval_big value through a long pause between chunk reads",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+
+    // Record every timer the page arms; firing them all below is any amount of time passing.
+    REQUIRE (page.describe ("(function () { window.armed = []; var st = window.setTimeout;"
+                            " window.setTimeout = function (f, ms) { var id = st.apply(window, arguments);"
+                            " armed.push(f); return id; }; return 1 })()") == "1");
+
+    page.hold = [] (const juce::String& script) { return script.startsWith ("/*eval_big:chunk ") && script.contains (" 60000*/"); };
+    const int id = page.send ("eval_big", { { "code", "'z'.repeat(250000)" } });
+    REQUIRE (waitForHeld (page)); // the second chunk read, held back
+    page.hold = nullptr;
+    CHECK (page.describe ("armed.forEach(function (f) { f() }), armed.length") == "0");
+    page.releaseHeld();
+
+    const auto whole = page.reply (id);
+    REQUIRE ((bool) whole.getProperty ("ok", false));
+    CHECK (whole.getProperty ("result", {}).toString() == juce::String::repeatedString ("z", 250000));
+}
+
+// eval_big evaluates the expression in the page's own scope: page globals named
+// like anything the host's helper script uses are the ones it reads.
+TEST_CASE ("A hosted WebView's eval_big expression sees the page's globals, whatever their names",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+    REQUIRE (page.describe ("(function () { window.t = function (x) { return 'hello ' + x };"
+                            " window.K = 'K'; window.u = 'u'; window.l = 'l'; window.s = 's'; window.g = 'g'; window.o = 'o';"
+                            " window.e = 'e'; window.r = 'r'; window.c = 'c'; window.i = 'i'; return 1 })()") == "1");
+    const auto big = page.request ("eval_big", { { "code", "t(\"greeting\") + K + u + l + v + s + g + o + e + r + c + i" } });
+    INFO (juce::JSON::toString (big, true));
+    REQUIRE ((bool) big.getProperty ("ok", false));
+    CHECK (big.getProperty ("result", {}).toString() == "hello greetingKul10sgoerci");
+}
+
+// As in 0.8.1, the expression runs inside a function of its own with no
+// parameters: `arguments` is empty, `new.target` is allowed (undefined), and a
+// direct eval's `var` stays local to it, not a page global.
+TEST_CASE ("A hosted WebView's eval_big expression runs in a function scope of its own, as in 0.8.1",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+    auto big = [&page] (const char* code)
+    {
+        const auto r = page.request ("eval_big", { { "code", code } });
+        return (bool) r.getProperty ("ok", false) ? r.getProperty ("result", {}).toString()
+                                                  : "error: " + r.getProperty ("error", {}).getProperty ("message", {}).toString();
+    };
+    CHECK (big ("arguments.length") == "0");
+    CHECK (big ("typeof new.target") == "undefined");
+    CHECK (big ("(eval('var q = 1'), typeof q) + ' ' + typeof window.q") == "number undefined");
+    CHECK (page.describe ("typeof window.q") == "\"undefined\"");
 }
 
 TEST_CASE ("A hosted WebView answers a request that does not ask for undefined as a 0.8.x host did",
@@ -841,6 +989,57 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
     }
 }
 
+// The runner of the client scripts owns the child's process tree: at its timeout
+// it kills the child and everything the child started, even a process started
+// just before the kill that never got to say so, checks that they all ended,
+// and returns within a bound with the output read to EOF.
+TEST_CASE ("The hosted test runner kills a child's whole process tree at its timeout and returns within a bound",
+           "[hosted][runner]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE)
+    FAIL ("node was not found at configure time: this case runs a Node child");
+   #else
+    const juce::String node (WVD_NODE_EXECUTABLE);
+
+    // A child that never ends; one whose grandchild holds the output pipe for 30 s;
+    // one that starts such a grandchild and then never prints its pid.
+    const juce::String spawn = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],"
+                               " { stdio: ['ignore', 'inherit', 'inherit'] });";
+    const juce::String hangs  = "process.stdout.write('started\\n'); setInterval(() => {}, 1000);";
+    const juce::String holds  = spawn + " process.stdout.write('started ' + c.pid + '\\n'); setInterval(() => {}, 1000);";
+    const juce::String silent = spawn + " require('fs').writeFileSync(process.argv[1], String(c.pid)); setInterval(() => {}, 1000);";
+    const auto pidFile = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("wvd_runner_grandchild.pid");
+    for (const auto& code : { hangs, holds, silent })
+    {
+        INFO (code);
+        pidFile.deleteFile();
+        const auto t0 = juce::Time::getMillisecondCounter();
+        const auto run = code == silent ? runChild ({ node, "-e", code, pidFile.getFullPathName() }, 2000)
+                                        : runChild ({ node, "-e", code }, 2000);
+        const auto elapsed = juce::Time::getMillisecondCounter() - t0;
+        const auto output = juce::String::fromUTF8 (run.output.data(), (int) run.output.size());
+
+        INFO ("output: " << output << ", " << (int) elapsed << " ms");
+        CHECK (run.started);
+        CHECK_FALSE (run.finished);
+        CHECK (run.terminated); // the child and everything it started have ended
+        CHECK (run.collected);  // so the pipe reached EOF and the reader was joined
+        CHECK (elapsed < 15000);
+        if (code != silent)
+            CHECK (output.startsWith ("started"));
+
+        const auto grandchild = code == silent ? pidFile.loadFileAsString().getIntValue()
+                                               : output.fromFirstOccurrenceOf ("started ", false, false).getIntValue();
+        if (code != hangs)
+        {
+            REQUIRE (grandchild > 0);
+            CHECK (wvd_tests::processGone (grandchild, 2000));
+        }
+    }
+    pidFile.deleteFile();
+   #endif
+}
+
 TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, and reveals a clipped target by native scrolling",
            "[hosted][reveal]")
 {
@@ -913,6 +1112,37 @@ TEST_CASE ("The client hits and clicks a modal dialog and a popover drawn in the
     {
         CHECK_FALSE ((bool) popover.getProperty ("hit", true));
     }
+    CHECK_FALSE (page.tookFocus());
+   #endif
+}
+
+// The same on an engine without :modal: every open dialog counts as top layer,
+// and only what is really drawn on top is hit.
+TEST_CASE ("Without :modal, the client clicks only what is drawn: a hidden modeless button gets no event, a fixed child and a modal strip do",
+           "[hosted][reveal][top-layer]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_NO_MODAL_CLICK_SCRIPT)
+    FAIL ("node was not found at configure time: the client half of this case runs on Node");
+   #else
+    HostedPage page (noModalPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_NO_MODAL_CLICK_SCRIPT);
+    INFO ("client result: " << juce::JSON::toString (result, true));
+    REQUIRE ((bool) result.getProperty ("modalThrows", false));
+
+    const auto mless = result.getProperty ("mless", {});
+    CHECK_FALSE ((bool) mless.getProperty ("hit", true));
+    CHECK (mless.getProperty ("result", {}).toString() != "clicked");
+    CHECK (juce::JSON::toString (mless.getProperty ("clicks", {}), true) == "[]"); // no event on the frame or anything else
+
+    const auto fixed = result.getProperty ("fixed", {});
+    CHECK ((bool) fixed.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (fixed.getProperty ("clicks", {}), true) == "[\"fixed-child\"]");
+
+    const auto strip = result.getProperty ("strip", {});
+    CHECK ((bool) strip.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (strip.getProperty ("clicks", {}), true) == "[\"in-strip\"]");
     CHECK_FALSE (page.tookFocus());
    #endif
 }

@@ -131,6 +131,7 @@ else()
 
     target_sources(webview_driver_hosted_tests PRIVATE
         HostedMain.cpp
+        ChildRun.cpp
         Test_HostedWebView.cpp)
 
     target_compile_features(webview_driver_hosted_tests PRIVATE cxx_std_17)
@@ -152,7 +153,8 @@ else()
     target_compile_definitions(webview_driver_hosted_tests PRIVATE
         WVD_NODE_EXECUTABLE="${WVD_NODE_EXECUTABLE}"
         WVD_REVEAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/reveal-click.mjs"
-        WVD_TOP_LAYER_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/top-layer-click.mjs")
+        WVD_TOP_LAYER_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/top-layer-click.mjs"
+        WVD_NO_MODAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/no-modal-click.mjs")
 
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver

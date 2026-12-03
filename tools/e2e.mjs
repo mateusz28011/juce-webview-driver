@@ -201,15 +201,29 @@ export const PAGE_HELPERS = `(() => {
   // ::before/::after overlay), gets the events through that ancestor, as a
   // real pointer's would. Points outside the part of el its containers show
   // are never probed, so a clipping container under a clipped row is no hit.
-  var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
+  var reaches = function (el, n) {
+    if (owns(el, n)) return true;
+    if (!owns(n, el)) return false;
+    // n is an ancestor: not one outside a dialog only assumed to be top layer.
+    for (var x = el; x && x !== n; x = x.parentNode || x.host) if (unproven(x)) return false;
+    return true;
+  };
   // Is n in the top layer (a modal <dialog>, an open popover, the fullscreen
   // element)? It is drawn above everything, positioned against the viewport:
   // no ancestor clips or transforms it. A selector this engine does not know
   // throws (an older WebKit has no :popover-open); that one does not apply.
-  // WebKit 15.4 and 15.5 have modal dialogs but no :modal: there an open
-  // <dialog> counts when a hit test at its centre lands on it (a modal one is
-  // drawn above everything; a modeless one that a box clips there is not).
+  // An engine with modal dialogs but no :modal cannot tell a modal dialog from
+  // a modeless one: there every open <dialog> counts (see unproven), so a modal
+  // one is never clipped by its ancestors. A modeless one is then probed where
+  // its ancestors may hide it; the hit-test there finds what is really on top,
+  // and an ancestor outside such a dialog never counts as a hit (see reaches),
+  // so no event lands on the box that clips it.
   var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
+  var openDialog = function (n) { return /^dialog$/i.test(n.tagName || '') && !!n.open; };
+  var unproven = function (n) {
+    if (typeof n.matches !== 'function' || !openDialog(n)) return false;
+    try { n.matches(':modal'); return false; } catch (e) { return true; }
+  };
   var topLayer = function (n) {
     try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
     if (typeof n.matches !== 'function') return false;
@@ -217,11 +231,7 @@ export const PAGE_HELPERS = `(() => {
     for (var i = 0; i < TOP_LAYER.length; i++) {
       try { if (n.matches(TOP_LAYER[i])) return true; if (i === 0) knowsModal = true; } catch (e) {}
     }
-    if (knowsModal || !/^dialog$/i.test(n.tagName || '') || !n.open) return false;
-    try {
-      var r = n.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      return !!at && owns(n, at);
-    } catch (e) { return false; }
+    return !knowsModal && openDialog(n);
   };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
@@ -538,7 +548,7 @@ export const PAGE_HELPERS = `(() => {
         var top = document.elementFromPoint(x, y);
         if (!top) continue;
         if (owns(el, top)) return { x: x, y: y, top: top };
-        if (!fallback && owns(top, el)) fallback = { x: x, y: y, top: top };
+        if (!fallback && reaches(el, top)) fallback = { x: x, y: y, top: top };
       }
       return fallback;
     } catch (e) {}
