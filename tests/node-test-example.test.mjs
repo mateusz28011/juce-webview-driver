@@ -176,18 +176,23 @@ function watchRun(args, { home, dir, env = {}, deadlineMs = 30000 }) {
     const all = [proc.exitCode === null && proc.signalCode === null ? proc.pid : 0, group ? 0 : lead, ...pids].filter((pid) => pid > 0);
     for (const pid of all) reap(pid);
     if (group) try { process.kill(-lead, 'SIGKILL'); } catch {}
-    const groupGone = () => { try { process.kill(-lead, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
-    const gone = await waitFor(() => !all.some(alive) && (!group || groupGone()), 5000);
+    const gone = await waitFor(() => !all.some(alive) && (!group || groupGone(lead)), 5000);
     await Promise.race([closed.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
     proc.stdout.destroy(); proc.stderr.destroy();
     return gone;
   };
-  return { proc, out: () => out, inner, closed, cleanup };
+  /** The inner runner has exited, and on POSIX its whole process group too. */
+  const innerGone = () => { const lead = inner(); return lead > 0 && !alive(lead) && (process.platform === 'win32' || groupGone(lead)); };
+  return { proc, out: () => out, inner, innerGone, closed, cleanup };
 }
+/** POSIX: no process is left in the process group led by `pgid`. */
+const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
 
-test('--timeout stops a hanging live file and leaves no worker behind', () => {
+test('--timeout stops a hanging live file and leaves no worker behind', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
   const pidFile = path.join(dir, 'worker.pid');
+  let run = null, passed = false;
   try {
     const hang = path.join(dir, 'hang.test.mjs');
     fs.writeFileSync(hang, `import { test } from 'node:test';
@@ -199,18 +204,24 @@ test('hangs', async () => {
 });
 `);
     const t0 = Date.now();
-    const r = runLive([hang, '--timeout', '1500']);
-    assert.equal(r.code, 1, r.out);
+    run = watchRun([hang, '--timeout', '1500'], { home, dir });
+    const { code } = await run.closed;
+    assert.equal(code, 1, run.out());
     assert.ok(Date.now() - t0 < 30000, 'the runner itself stopped the run');
     const pid = readPid(pidFile);
     assert.ok(pid > 0);
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the node:test worker exited with the runner');
+    assert.ok(run.inner() > 0, `the inner runner registered\n${run.out()}`);
+    assert.ok(await waitFor(run.innerGone, 2000), 'the inner runner and its process group are gone');
     const bad = runLive([hang, '--timeout', 'soon']);
     assert.equal(bad.code, 1);
     assert.match(bad.out, /--timeout/);
+    passed = true;
   } finally {
-    reap(readPid(pidFile));
+    const gone = run ? await run.cleanup([readPid(pidFile)]) : true;
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+    if (passed) assert.ok(gone, 'cleanup leaves no inner runner, process group or worker');
   }
 });
 
@@ -254,6 +265,7 @@ test('ignores SIGTERM', async () => {
     if (process.platform !== 'win32') assert.match(run.out(), /SIGKILL/, 'the escalation is reported');
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the worker that ignored SIGTERM is gone');
     assert.equal(readPid(helperFile), 0, 'the runner never ran ps');
+    assert.ok(await waitFor(run.innerGone, 2000), 'the inner runner and its process group are gone');
     passed = true;
   } finally {
     const gone = run ? await run.cleanup([readPid(pidFile), readPid(helperFile)]) : true;
@@ -291,6 +303,7 @@ test('hangs', async () => {
     assert.deepEqual({ code, signal }, { code: 1, signal: null }, run.out());
     assert.match(run.out(), /test processes still running/, 'the runner reports the cleanup');
     assert.ok(await waitFor(() => !alive(worker), 2000), `the worker of the killed inner runner is gone\n${run.out()}`);
+    assert.ok(await waitFor(run.innerGone, 2000), 'its process group is empty');
     passed = true;
   } finally {
     const gone = run ? await run.cleanup([readPid(pidFile)]) : true;
