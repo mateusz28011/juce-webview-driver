@@ -43,6 +43,11 @@
   },
   "files": [
     "tools/",
+    "docs/api.md",
+    "docs/testing-guide.md",
+    "docs/e2e.md",
+    "docs/protocol.md",
+    "docs/screen-recording.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

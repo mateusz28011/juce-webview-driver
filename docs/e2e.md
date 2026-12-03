@@ -1,9 +1,9 @@
 # e2e client — operational details
 
 Everything you need once you're actually *writing* tests with `tools/e2e.mjs`.
-For what the client is, the quick-start, the `node:test` suite pattern, and the
-API summary (Selectors / Page / Locator / `expect`), see the
-[README's E2E section](../README.md#e2e-playwright-style).
+For what the client is and the quick-start, see the
+[README's E2E section](../README.md#e2e-playwright-style); every signature is in
+[api.md](api.md), recipes and pitfalls in [testing-guide.md](testing-guide.md).
 
 ## Live page events
 
@@ -129,8 +129,9 @@ boundary (loopback + token is).
 `await page.backend('name', ...args)` invokes a `withNativeFunction`-registered
 callback (via the generic `__juce__invoke` bridge) and returns its result;
 `page.fireBackend('name', ...args)` is fire-and-forget. A *huge* native result
-(e.g. a 150 KB state dump) stalls JUCE's C→JS completion delivery — have the page
-stash it in a variable and pull it with `readBig()` instead.
+(e.g. a 150 KB state dump) stalls JUCE's C→JS completion delivery — serve it
+through the host's ResourceProvider and read it with `page.fetchResource()`, or
+have the page stash it in a variable and pull it with `readBig()`.
 
 > **Agnostic by design.** This client knows DOM + the generic JUCE bridge — never any
 > specific app's selectors, native-function names, or page globals. Build those as thin
@@ -146,9 +147,11 @@ When the host window isn't frontmost the WebView reports `document.hidden === tr
 A test then reads **stale or empty** state even though `eval` itself still works.
 **The faithful fix is to bring the host window to the foreground** so the real
 visible state is what you test — a window that is merely on-screen (even unfocused)
-reports `hidden === false`. The client does this for you: `connect({ activate: '<App
-Name>' })` (or the exported `activateApp(name)` helper) foregrounds the app on macOS
-before connecting. Only as a last resort for a truly headless/CI run, override the
+reports `hidden === false`. The client does this for you: `connect({ activateHost:
+true })` (or `page.activate()`) foregrounds this host by the pid from its `hello`
+reply on macOS, and `connect({ activate: '<App Name>' })` (or `activateApp(name)`)
+foregrounds an app by name before connecting, for hosts that do not report a pid.
+Only as a last resort for a truly headless/CI run, override the
 signal:
 
 ```js

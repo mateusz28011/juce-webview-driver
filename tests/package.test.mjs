@@ -24,6 +24,9 @@ test('packed npm client supports root/subpath imports and the canonical CLI name
     const paths = new Set(packed[0].files.map((file) => file.path));
     for (const required of ['tools/e2e.mjs', 'tools/e2e.d.mts', 'tools/shared.mjs', 'tools/shared.d.mts', 'tools/webview-driver.mjs'])
       assert.ok(paths.has(required), `${required} is included in the tarball`);
+    for (const doc of ['docs/api.md', 'docs/testing-guide.md'])
+      assert.ok(paths.has(doc), `${doc} is included in the tarball`);
+    assert.ok(![...paths].some((p) => p.endsWith('.png')), 'no images in the tarball');
 
     fs.writeFileSync(path.join(dir, 'package.json'), '{"private":true,"type":"module"}\n');
     npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', packed[0].filename], {

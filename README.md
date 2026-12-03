@@ -204,8 +204,15 @@ page.close();
 
 The client includes CSS/text/role locators, click/fill/type/drag actions,
 auto-retrying assertions, accessibility snapshots, native screenshots, live
-console/network/error events, large-value reads, render-performance probes and
-JUCE native calls. Full API and operational guidance: [docs/e2e.md](docs/e2e.md).
+console/network/error events, large-value reads, promise evaluation, resource
+fetches, instance selection, render-performance probes and JUCE native calls.
+
+- [docs/api.md](docs/api.md) — reference of every export, `Page`, `Locator`,
+  `expect`, `connect` and the CLI.
+- [docs/testing-guide.md](docs/testing-guide.md) — recipes and pitfalls for testing
+  a JUCE WebView plugin (scroll containers, large values, hidden windows, several
+  running instances, polling, retries).
+- [docs/e2e.md](docs/e2e.md) — operational details (events, drags, captures).
 
 ## Discovery & auth
 
