@@ -80,8 +80,9 @@ result of such a script. Return what you need explicitly:
 const n = await page.evaluate(`(() => { const rows = document.querySelectorAll('.row'); return rows.length; })()`);
 ```
 
-Hosts built against modules older than the fix for this hang such an eval until
-the request times out; returning a value avoids it everywhere.
+On macOS and Linux, hosts built against modules older than the fix for this
+hang such an eval until the request times out; on Windows they return `null`.
+Returning a value avoids both.
 
 ## Promises
 
