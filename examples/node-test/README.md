@@ -39,7 +39,11 @@ Anything in it still running after `LIVE_KILL_GRACE_MS` (default 5000) gets
 SIGKILL, and the runner checks that the group is empty 5 s later; the run fails
 either way. On Windows `taskkill /T /F` ends the tree, which a worker cannot
 ignore. The shutdown is bounded by these timers alone: it needs no process
-listing and does not wait for the test stream to end.
+listing and does not wait for the test stream to end. If that child crashes or
+is killed, its workers outlive it in its process group; on POSIX the runner then
+stops the group the same way before passing the child's exit status on. Windows
+has no such group, and `taskkill /T` cannot find the tree of a process that is
+gone, so there a crashed child can leave workers running.
 
 Pass your own files as arguments: `node examples/node-test/run-live.mjs test/live/*.test.mjs --require-live`.
 

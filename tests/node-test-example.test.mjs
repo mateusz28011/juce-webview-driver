@@ -200,6 +200,53 @@ test('ignores SIGTERM', async () => {
   }
 });
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const waitFor = async (ok, ms) => { const until = Date.now() + ms; while (!ok() && Date.now() < until) await new Promise((r) => setTimeout(r, 25)); return ok(); };
+
+// POSIX: the workers live in the inner runner's process group, which outlives
+// it. Windows has no such group: once the inner runner is gone, taskkill /T can
+// no longer find its tree (documented in run-live.mjs).
+test('a crashed or killed inner runner still has its workers stopped', { skip: process.platform === 'win32' && 'no process group to reach orphaned workers on Windows' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
+  const pidFile = path.join(dir, 'worker.pid');
+  // "<worker pid> <inner runner pid>", written once the worker is running its test.
+  const pids = () => { try { const [w, i] = fs.readFileSync(pidFile, 'utf8').split(' ').map(Number); return { worker: w || 0, inner: i || 0 }; } catch { return { worker: 0, inner: 0 }; } };
+  let outer = null, watchdog = null;
+  try {
+    const hang = path.join(dir, 'hang.test.mjs');
+    fs.writeFileSync(hang, `import { test } from 'node:test';
+import fs from 'node:fs';
+test('hangs', async () => {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, process.pid + ' ' + process.ppid);
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});
+`);
+    outer = spawn(process.execPath, [runner, hang], { env: liveEnv(home, { LIVE_KILL_GRACE_MS: '500' }) });
+    let out = '';
+    outer.stdout.on('data', (d) => { out += d; });
+    outer.stderr.on('data', (d) => { out += d; });
+    const closed = new Promise((r) => outer.on('close', (code) => r(code)));
+    // Independent of the runner under test: whatever it does, nothing outlives 30 s.
+    watchdog = setTimeout(() => { reap(outer.pid); reap(pids().inner); reap(pids().worker); }, 30000);
+    assert.ok(await waitFor(() => pids().worker > 0, 20000), `the worker started\n${out}`);
+    const { worker, inner } = pids();
+    assert.notEqual(inner, outer.pid, 'the worker runs under the inner runner');
+    process.kill(inner, 'SIGKILL');
+    const code = await closed;
+    assert.notEqual(code, 0, out);
+    assert.match(out, /test processes still running/, 'the runner reports the cleanup');
+    assert.ok(await waitFor(() => !alive(worker), 2000), `the worker of the killed inner runner is gone\n${out}`);
+  } finally {
+    clearTimeout(watchdog);
+    const { worker, inner } = pids();
+    for (const pid of [outer?.pid, inner, worker]) reap(pid);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('without a test:summary event a failed non-todo test fails the run', async () => {
   const { tally } = await import(pathToFileURL(runner).href);
   const file = '/live/a.test.mjs';
