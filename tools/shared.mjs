@@ -52,6 +52,91 @@ export function listInstances() {
         return [];
     }
 }
+const SELECTOR_KEYS = new Set(['pid', 'label', 'processName', 'startedAt', 'startedAfter']);
+function selectorTime(v) {
+    const t = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(v);
+    if (!Number.isFinite(t))
+        throw new TypeError(`instance selector: startedAfter is not a valid time: ${String(v)}`);
+    return t;
+}
+const textMatches = (want, got) => typeof got === 'string' && (want instanceof RegExp ? new RegExp(want.source, want.flags.replace(/[gy]/g, '')).test(got) : got === want);
+/** A one-line description of a record, for selection errors. */
+function describeInstance(r) {
+    const bits = [`port ${r.port}`];
+    if (r.pid !== undefined)
+        bits.push(`pid ${r.pid}`);
+    if (r.label)
+        bits.push(`label ${JSON.stringify(r.label)}`);
+    if (r.processName)
+        bits.push(`process ${JSON.stringify(r.processName)}`);
+    if (r.startedAt)
+        bits.push(`started ${r.startedAt}`);
+    return bits.join(', ');
+}
+const describeSelector = (sel) => JSON.stringify(sel, (_k, v) => v instanceof RegExp ? String(v) : v);
+/** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
+ *  to appear. Resolves with ONE discovery record (port and token together).
+ *
+ *  - Only live per-port records count (see listInstances): a record whose host
+ *    process exited is skipped. The legacy single file is not consulted.
+ *  - An explicit selector that matches more than one instance rejects at once,
+ *    naming them — narrow it rather than get an arbitrary one. An empty selector
+ *    resolves to the lowest live port, like connect() without options.
+ *  - A record cannot prove its port was not reused after its host died and its
+ *    pid was recycled: connect({ instance }) confirms the pid against the
+ *    authenticated `hello` reply before handing back a Page.
+ *
+ *    const t = Date.now();
+ *    launchHost();
+ *    const rec = await waitForInstance({ startedAfter: t, label: 'Synth A' }, { timeout: 20000 });
+ *    const page = await connect({ instance: rec }); */
+export async function waitForInstance(selector = {}, { timeout = 10000, interval = 100, signal } = {}) {
+    for (const k of Object.keys(selector)) {
+        if (!SELECTOR_KEYS.has(k))
+            throw new TypeError(`unknown instance selector key "${k}" (use pid, label, processName, startedAt, startedAfter)`);
+    }
+    const after = selector.startedAfter !== undefined ? selectorTime(selector.startedAfter) : null;
+    const explicit = Object.values(selector).some((v) => v !== undefined);
+    const match = (r) => {
+        if (selector.pid !== undefined && r.pid !== selector.pid)
+            return false;
+        if (selector.label !== undefined && !textMatches(selector.label, r.label))
+            return false;
+        if (selector.processName !== undefined && !textMatches(selector.processName, r.processName))
+            return false;
+        if (selector.startedAt !== undefined && r.startedAt !== selector.startedAt)
+            return false;
+        if (after !== null) {
+            const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN;
+            if (!(t >= after))
+                return false;
+        }
+        return true;
+    };
+    const deadline = Date.now() + Math.max(0, timeout);
+    for (;;) {
+        signal?.throwIfAborted();
+        const all = listInstances();
+        const hits = all.filter(match);
+        if (hits.length === 1 || (hits.length > 1 && !explicit))
+            return hits[0];
+        if (hits.length > 1) {
+            throw new Error(`${hits.length} running instances match ${describeSelector(selector)}:\n`
+                + hits.map((h) => `  ${describeInstance(h)}`).join('\n')
+                + '\nnarrow the selector (pid, label, startedAfter) so it names one');
+        }
+        const left = deadline - Date.now();
+        if (left <= 0) {
+            throw new Error(`no running instance matches ${describeSelector(selector)} within ${timeout}ms; `
+                + (all.length ? `running:\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running'));
+        }
+        await new Promise((resolve, reject) => {
+            const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, Math.min(interval, left));
+            const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
+    }
+}
 /** The port the host tries first (it scans upward on collision); clients fall
  *  back to it when no discovery file exists. Mirrors WebViewDriver::start(). */
 export const DEFAULT_PORT = 8930;
@@ -120,6 +205,7 @@ export function parseHello(reply) {
         screenshotAvailable: reply.screenshotAvailable === true,
         authRequired: reply.authRequired === true,
         ...(typeof reply.moduleVersion === 'string' ? { moduleVersion: reply.moduleVersion } : {}),
+        ...(typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0 ? { pid: reply.pid } : {}),
     };
 }
 /** Identify both halves of the pairing for an error message. */
