@@ -18,6 +18,7 @@
 
 #if WEBVIEW_DRIVER_ENABLED
 
+#include <juce_webview_driver/detail/EvalCompletion.h> // keepUndefined (WebView2 undefined vs null)
 #include <juce_webview_driver/detail/Screenshot.h> // computeCropPx (pure crop geometry)
 
 #include <catch2/catch_test_macros.hpp>
@@ -440,6 +441,113 @@ TEST_CASE ("WebViewDriver eval of a top-level undefined result replies without a
     REQUIRE (nul.getDynamicObject()->hasProperty ("result"));
 
     bridge.stop();
+}
+
+//==============================================================================
+// keepUndefined (detail/EvalCompletion.h): how the requests to a WebView2-style
+// evaluator follow each other. Whether the engine parses the scripts as intended
+// is checked against real WebViews in Test_HostedWebView.cpp.
+namespace
+{
+struct ScriptedEvaluator
+{
+    std::vector<juce::String> scripts;
+    std::vector<std::function<void (const WebViewDriver::EvalCallback&)>> answers;
+
+    WebViewDriver::EvalFn fn()
+    {
+        return [this] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            scripts.push_back (script);
+            REQUIRE (scripts.size() <= answers.size());
+            answers[scripts.size() - 1] (cb);
+        };
+    }
+};
+
+struct EvalOutcome { bool called = false, ok = false; juce::var value; juce::String error; };
+
+EvalOutcome evaluateKeepingUndefined (ScriptedEvaluator& page, const juce::String& code)
+{
+    EvalOutcome out;
+    webview_driver::detail::keepUndefined (page.fn(), [] { return juce::String ("N"); })
+        (code, [&out] (bool ok, juce::var value, juce::String error) { out = { true, ok, value, error }; });
+    return out;
+}
+
+auto answer (juce::var v)       { return [v] (const WebViewDriver::EvalCallback& cb) { cb (true, v, {}); }; }
+auto failWith (juce::String e)  { return [e] (const WebViewDriver::EvalCallback& cb) { cb (false, juce::var(), e); }; }
+} // namespace
+
+TEST_CASE ("keepUndefined reports the tagged undefined and null of an expression in one request",
+           "[webview_driver][eval_completion]")
+{
+    ScriptedEvaluator page;
+    page.answers = { answer ("N:u") };
+    auto undef = evaluateKeepingUndefined (page, "void 0;");
+    REQUIRE (undef.called);
+    REQUIRE (undef.ok);
+    REQUIRE (undef.value.isUndefined());
+    REQUIRE (page.scripts.size() == 1);
+    // The code is the argument of a top-level call, not inside the helper's body.
+    REQUIRE (page.scripts[0].endsWith ("? \"N:n\" : v)((\nvoid 0\n))"));
+
+    ScriptedEvaluator page2;
+    page2.answers = { answer ("N:n") };
+    auto nul = evaluateKeepingUndefined (page2, "null");
+    REQUIRE (nul.ok);
+    REQUIRE (nul.value.isVoid());
+    REQUIRE (page2.scripts.size() == 1);
+
+    ScriptedEvaluator page3;
+    page3.answers = { answer (42) };
+    auto value = evaluateKeepingUndefined (page3, "6 * 7");
+    REQUIRE (value.ok);
+    REQUIRE ((int) value.value == 42);
+    REQUIRE (page3.scripts.size() == 1);
+}
+
+TEST_CASE ("keepUndefined runs a script that is no expression once, as written, after both requests fail to parse",
+           "[webview_driver][eval_completion]")
+{
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ({}) };
+    const juce::String code = "var x = 1; void 0";
+    auto out = evaluateKeepingUndefined (page, code);
+    REQUIRE (out.ok);
+    REQUIRE (out.value.isVoid()); // WebView2's null for a statement script's undefined
+    REQUIRE (page.scripts.size() == 3);
+    REQUIRE (page.scripts[1] == "if (0) {\n" + page.scripts[0] + "\n} else \"N:p\"");
+    REQUIRE (page.scripts[2] == code);
+}
+
+TEST_CASE ("keepUndefined never runs the code again once the tagged script parsed",
+           "[webview_driver][eval_completion]")
+{
+    // The code ran in the first request but its value serialised to null (NaN, a
+    // toJSON that returns null) or it threw: the parse-only request confirms that.
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ("N:p") };
+    auto out = evaluateKeepingUndefined (page, "++calls");
+    REQUIRE (out.ok);
+    REQUIRE (out.value.isVoid());
+    REQUIRE (page.scripts.size() == 2);
+
+    // A failed first request that parsed keeps its error and is not retried.
+    ScriptedEvaluator failed;
+    failed.answers = { failWith ("gone"), answer ("N:p") };
+    auto err = evaluateKeepingUndefined (failed, "++calls");
+    REQUIRE_FALSE (err.ok);
+    REQUIRE (err.error == "gone");
+    REQUIRE (failed.scripts.size() == 2);
+
+    // If the parse-only request itself fails, nothing more is sent.
+    ScriptedEvaluator unknown;
+    unknown.answers = { answer ({}), failWith ("navigated") };
+    auto lost = evaluateKeepingUndefined (unknown, "++calls");
+    REQUIRE_FALSE (lost.ok);
+    REQUIRE (lost.error == "navigated");
+    REQUIRE (unknown.scripts.size() == 2);
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",
