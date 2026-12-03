@@ -1041,8 +1041,10 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
         INFO (c.code);
         const juce::TemporaryFile pidFile (".pid"); // unique: runs of this case may overlap
         const auto t0 = juce::Time::getMillisecondCounter();
-        const auto run = c.pidFile ? runChild ({ node, "-e", c.code, pidFile.getFile().getFullPathName() }, 2000)
-                                   : runChild ({ node, "-e", c.code }, 2000);
+        // 5 s: a cold Node start on a hosted Windows runner can take over 2 s,
+        // and the child must have printed before it is killed.
+        const auto run = c.pidFile ? runChild ({ node, "-e", c.code, pidFile.getFile().getFullPathName() }, 5000)
+                                   : runChild ({ node, "-e", c.code }, 5000);
         const auto elapsed = juce::Time::getMillisecondCounter() - t0;
         const auto output = juce::String::fromUTF8 (run.output.data(), (int) run.output.size());
 
@@ -1053,7 +1055,7 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
             CHECK (run.exitCode == 0);
         CHECK (run.terminated); // the child and everything it started have ended
         CHECK (run.collected);  // so the pipe reached EOF and the reader was joined
-        CHECK (elapsed < 15000);
+        CHECK (elapsed < 18000);
         if (! c.pidFile)
             CHECK (output.startsWith ("started"));
 
