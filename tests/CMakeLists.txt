@@ -20,17 +20,21 @@ include(FetchContent)
 
 # --- JUCE (reuse a local checkout if given, else fetch) -----------------------
 set(WVD_JUCE_DIR "" CACHE PATH "Path to an existing JUCE source tree; empty = fetch")
+set(WVD_JUCE_TAG "9.0.4" CACHE STRING "JUCE tag to fetch when WVD_JUCE_DIR is empty")
 if(WVD_JUCE_DIR)
     message(STATUS "juce_webview_driver tests: using local JUCE at ${WVD_JUCE_DIR}")
     add_subdirectory("${WVD_JUCE_DIR}" "${CMAKE_BINARY_DIR}/juce" EXCLUDE_FROM_ALL)
+    set(wvd_juce_src "${WVD_JUCE_DIR}")
 else()
-    message(STATUS "juce_webview_driver tests: fetching JUCE 8.0.12")
+    message(STATUS "juce_webview_driver tests: fetching JUCE ${WVD_JUCE_TAG}")
     FetchContent_Declare(juce
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG 8.0.12
+        GIT_TAG ${WVD_JUCE_TAG}
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(juce)
+    set(wvd_juce_src "${juce_SOURCE_DIR}")
 endif()
+get_directory_property(wvd_juce_version DIRECTORY "${wvd_juce_src}" DEFINITION JUCE_VERSION)
 
 # --- Catch2 -------------------------------------------------------------------
 FetchContent_Declare(Catch2
@@ -81,6 +85,12 @@ add_test(NAME webview_driver_tests COMMAND webview_driver_tests)
 # WebKitGTK on Linux (and a display: xvfb-run in CI), WebView2 on Windows, whose
 # SDK comes from NuGet (pass -DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir> if it is not
 # in the default NuGet folder).
+#
+# A developer build leaves the fixture out, or skips it at run time, with the
+# reason printed. CI sets WVD_HOSTED_TESTS_REQUIRED=ON: then a missing SDK fails
+# the configure step and a missing display or WebView fails the test.
+option(WVD_HOSTED_TESTS_REQUIRED "Fail instead of skipping when the hosted WebView fixture cannot run" OFF)
+
 set(wvd_hosted_args "")
 set(wvd_hosted_skip "")
 if(WIN32)
@@ -92,8 +102,16 @@ if(WIN32)
         set(wvd_hosted_skip "the WebView2 SDK was not found (install the Microsoft.Web.WebView2 NuGet package)")
     endif()
 endif()
+# JUCE 8's Linux WebKit child teardown (killChild) never returns once the child
+# was killed by a signal; JUCE 9 handles it.
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
+   AND wvd_juce_version VERSION_LESS 9)
+    set(wvd_hosted_skip "JUCE ${wvd_juce_version} cannot tear down a killed WebKit child on Linux (needs JUCE 9)")
+endif()
 
-if(wvd_hosted_skip)
+if(wvd_hosted_skip AND WVD_HOSTED_TESTS_REQUIRED)
+    message(FATAL_ERROR "juce_webview_driver tests: WVD_HOSTED_TESTS_REQUIRED is ON but the hosted WebView fixture cannot be built: ${wvd_hosted_skip}")
+elseif(wvd_hosted_skip)
     message(STATUS "juce_webview_driver tests: hosted WebView fixture not built: ${wvd_hosted_skip}")
 else()
     juce_add_console_app(webview_driver_hosted_tests
@@ -111,7 +129,8 @@ else()
         JUCE_USE_CURL=0
         JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
         WEBVIEW_DRIVER_ENABLED=1
-        JUCE_MODAL_LOOPS_PERMITTED=1)
+        JUCE_MODAL_LOOPS_PERMITTED=1
+        WVD_HOSTED_REQUIRED=$<BOOL:${WVD_HOSTED_TESTS_REQUIRED}>)
 
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver
@@ -125,5 +144,9 @@ else()
     endif()
 
     add_test(NAME webview_driver_hosted_tests COMMAND webview_driver_hosted_tests)
-    set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 4)
+    set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 300)
+    if(NOT WVD_HOSTED_TESTS_REQUIRED)
+        # Catch2 exits with 4 when every test case skipped (no display, no WebView).
+        set_tests_properties(webview_driver_hosted_tests PROPERTIES SKIP_RETURN_CODE 4)
+    endif()
 endif()
