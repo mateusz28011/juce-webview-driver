@@ -62,6 +62,7 @@
 
 #include "WebViewDriver.h"
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -157,7 +158,12 @@ inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
 
     int i = 0, last = -1;
     bool tokenAfterLast = false, regexAllowed = true, lineStart = true, afterDot = false;
-    std::vector<int> substitutions; // the `{` still open inside each `${` being read
+    bool startsStatement = true;      // the next token may begin a statement (so `{` opens a block)
+    bool wordStartedStatement = false; // the previous token is a word that began a statement (a label before `:`)
+    juce::String prevWord;             // the previous token, if it is a word
+    std::vector<int> substitutions;   // the `{` still open inside each `${` being read
+    std::vector<bool> parens;         // for each open `(`: is it an if/while/for/with header?
+    std::vector<bool> braces;         // for each open `{`: is it a block?
 
     const auto skipLine = [&] { while (i < n && ! isLineTerminator (c[(size_t) i])) ++i; };
 
@@ -175,6 +181,8 @@ inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
         return false;
     };
 
+    static const juce::StringArray controlHeaders { "for", "if", "while", "with" };
+    static const juce::StringArray keywordsBeforeStatement { "do", "else", "finally", "try" };
     static const juce::StringArray keywordsBeforeExpression { "await", "case", "delete", "do", "else", "extends", "in",
                                                               "instanceof", "new", "of", "return", "throw", "typeof",
                                                               "void", "yield" };
@@ -202,12 +210,16 @@ inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
 
         lineStart = false;
         const auto wasAfterDot = std::exchange (afterDot, false);
+        const auto atStatementStart = std::exchange (startsStatement, false);
+        const auto labelCandidate = std::exchange (wordStartedStatement, false);
+        const auto previousWord = std::exchange (prevWord, juce::String());
 
         if (ch == ';')
         {
             last = i++;
             tokenAfterLast = false;
             regexAllowed = true;
+            startsStatement = true;
             continue;
         }
         tokenAfterLast = true;
@@ -274,19 +286,57 @@ inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
             while (i < n && isWordChar (c[(size_t) i]))
                 ++i;
             const juce::String word (juce::CharPointer_UTF32 (c.data() + start), (size_t) (i - start));
-            regexAllowed = ! wasAfterDot && keywordsBeforeExpression.contains (word);
+            regexAllowed = ! wasAfterDot && (keywordsBeforeExpression.contains (word) || keywordsBeforeStatement.contains (word));
+            startsStatement = ! wasAfterDot && keywordsBeforeStatement.contains (word);
+            wordStartedStatement = atStatementStart;
+            prevWord = wasAfterDot ? juce::String() : word;
         }
         else if ((ch == '+' || ch == '-') && next == ch)
         {
             i += 2;
             regexAllowed = false;
         }
+        else if (ch == '(')
+        {
+            parens.push_back (controlHeaders.contains (previousWord));
+            regexAllowed = true;
+            ++i;
+        }
+        else if (ch == ')')
+        {
+            // After an if/while/for/with header a statement starts, so `/` opens a
+            // regular expression; after any other `)` it divides.
+            const auto header = ! parens.empty() && parens.back();
+            if (! parens.empty()) parens.pop_back();
+            regexAllowed = startsStatement = header;
+            ++i;
+        }
+        else if (ch == '{')
+        {
+            // A block where a statement may start (after `;`, a header, else, do,
+            // `=>`, a label or another block's brace), else an object literal.
+            if (! substitutions.empty()) ++substitutions.back();
+            braces.push_back (atStatementStart);
+            regexAllowed = true;
+            startsStatement = atStatementStart;
+            ++i;
+        }
+        else if (ch == '}')
+        {
+            // A statement may follow a block, not an object literal or a function body read as one.
+            if (! substitutions.empty()) --substitutions.back();
+            const auto block = ! braces.empty() && braces.back();
+            if (! braces.empty()) braces.pop_back();
+            regexAllowed = startsStatement = block;
+            ++i;
+        }
         else
         {
-            if (ch == '{' && ! substitutions.empty()) ++substitutions.back();
-            if (ch == '}' && ! substitutions.empty()) --substitutions.back();
             afterDot = ch == '.' && next != '.';
-            regexAllowed = ch != ')' && ch != ']' && ch != '}';
+            regexAllowed = ch != ']';
+            startsStatement = (ch == ':' && labelCandidate) || (ch == '=' && next == '>');
+            if (ch == '=' && next == '>')
+                ++i; // `=>`: an arrow body `{` is a block
             i += (ch == '.' && next == '.' && at (i + 2) == '.') ? 3 : 1;
         }
     }
@@ -303,13 +353,28 @@ inline std::vector<int> triviaTerminators (const std::vector<juce::juce_wchar>& 
     const auto n = (int) c.size();
     const auto at = [&] (int i) -> juce::juce_wchar { return i < n ? c[(size_t) i] : 0; };
 
-    // Only whitespace since the start or the last line terminator: where `-->` opens a comment.
+    // Where `-->` opens a comment: after the start or a line terminator, with only
+    // whitespace and block comments since; a block comment across lines counts as a
+    // line terminator.
     std::vector<bool> lineStart ((size_t) n, false);
-    for (int i = 0, onLineStart = 1; i < n; ++i)
+    for (int i = 0, onLineStart = 1; i < n;)
     {
         lineStart[(size_t) i] = onLineStart != 0;
-        if (isLineTerminator (c[(size_t) i]))                  onLineStart = 1;
-        else if (! isWhiteSpaceOrLineTerminator (c[(size_t) i])) onLineStart = 0;
+        const auto ch = c[(size_t) i];
+        if (ch == '/' && at (i + 1) == '*')
+        {
+            auto j = i + 2;
+            bool crossesLine = false;
+            for (; j < n && ! (c[(size_t) j] == '*' && at (j + 1) == '/'); ++j)
+                crossesLine = crossesLine || isLineTerminator (c[(size_t) j]);
+            if (crossesLine)
+                onLineStart = 1;
+            i = std::min (j + 2, n);
+            continue;
+        }
+        if (isLineTerminator (ch))                  onLineStart = 1;
+        else if (! isWhiteSpaceOrLineTerminator (ch)) onLineStart = 0;
+        ++i;
     }
 
     std::vector<bool> trivia ((size_t) n + 1, false); // c[i..] holds whitespace and comments only
@@ -350,17 +415,28 @@ inline std::vector<int> triviaTerminators (const std::vector<juce::juce_wchar>& 
 }
 
 /** The cuts to try for a statement script, at most kMaxTerminators: the lexer's
-    terminator first, then the other semicolons that only trivia follows, first to
-    last, in case the lexer read a `/` the wrong way. */
+    terminator first, then the last and the first of the semicolons that only trivia
+    follows, then the others first to last. The lexer can read a `/` the wrong way
+    (it guesses where a statement starts). A false candidate comes from a literal
+    before the real terminator or a trailing comment after it, so unless there are
+    both, the real one is the last or the first of these, and a misread costs one
+    request rather than the budget. */
 inline juce::Array<int> terminatorCandidates (const juce::String& code)
 {
     const auto c = scriptChars (code);
+    const auto trivia = triviaTerminators (c);
+
     juce::Array<int> cuts;
+    const auto add = [&cuts] (int i) { if (cuts.size() < kMaxTerminators) cuts.addIfNotAlreadyThere (i); };
     if (const auto lexed = lexedTerminator (c); lexed >= 0)
-        cuts.add (lexed);
-    for (auto i : triviaTerminators (c))
-        if (cuts.size() < kMaxTerminators)
-            cuts.addIfNotAlreadyThere (i);
+        add (lexed);
+    if (! trivia.empty())
+    {
+        add (trivia.back());
+        add (trivia.front());
+    }
+    for (auto i : trivia)
+        add (i);
     return cuts;
 }
 

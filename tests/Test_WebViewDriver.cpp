@@ -1001,6 +1001,21 @@ TEST_CASE ("keepUndefined runs exactly the code before the real terminator, for 
         { "void 0 /*;*/ ; //;",                       "void 0 /*;*/ " },
         { "x = 'it\\'s;//'; // ;",                    "x = 'it\\'s;//'" },
         { "x = a\n/ b; // ;",                         "x = a\n/ b" },
+        // A regular expression where a statement starts: after a control-flow
+        // header, else, do, a label and a block.
+        { "(() => { if (true) /\"/.test(\";//;//;//;//\") })();",            "(() => { if (true) /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { if (true) /'/; })(); /*\n*/ --> done",                  "(() => { if (true) /'/; })()" },
+        { "(() => { if (0) ; else /\"/.test(\";//;//;//;//\") })();",        "(() => { if (0) ; else /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { do /\"/.test(\";//;//;//;//\"); while (0) })();",        "(() => { do /\"/.test(\";//;//;//;//\"); while (0) })()" },
+        { "(() => { for (const s of [1]) /\"/.test(\";//;//;//;//\") })();", "(() => { for (const s of [1]) /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { while (0) /\"/.test(\";//;//;//;//\") })();",            "(() => { while (0) /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { l: /\"/.test(\";//;//;//;//\") })();",                   "(() => { l: /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { {} /\"/.test(\";//;//;//;//\") })();",                   "(() => { {} /\"/.test(\";//;//;//;//\") })()" },
+        { "(() => { if (1) {} else {} /\"/.test(\";//;//;//;//\") })();",    "(() => { if (1) {} else {} /\"/.test(\";//;//;//;//\") })()" },
+        // ... but division after a call, an object literal and a function expression.
+        { "x = f(a) / 2 / 3; // ;",                                        "x = f(a) / 2 / 3" },
+        { "x = {} / 2 / 3; // ;",                                          "x = {} / 2 / 3" },
+        { "x = function () {} / 2 / 3; // ;",                              "x = function () {} / 2 / 3" },
     };
     for (const auto& [code, expected] : corpus)
     {
@@ -1013,6 +1028,28 @@ TEST_CASE ("keepUndefined runs exactly the code before the real terminator, for 
         REQUIRE (code.startsWith (expected + ";"));
         REQUIRE (page.ran == 1);
     }
+}
+
+TEST_CASE ("keepUndefined still finds the terminator when the lexer misreads a slash, at the cost of one request",
+           "[webview_driver][eval_completion]")
+{
+    // The lexer takes the `}` of a function declaration for an object literal's, so
+    // it reads the regular expression after it as a division and the string's
+    // `;//` as a terminator and a comment. The last semicolon that only trivia
+    // follows comes next, before any other candidate.
+    const juce::String expected = "(() => { function f() {} /\"/.test(\";//;//;//;//\") })()";
+    const auto code = expected + ";";
+    ScriptedEvaluator page;
+    const auto acceptOnlyTheRealCut = [&page] (const WebViewDriver::EvalCallback& cb)
+    {
+        cb (true, page.scripts.back().contains ("(a.\n\nb)") ? juce::var ("N:p") : juce::var(), {});
+    };
+    page.answers = { answer ({}), answer ({}), acceptOnlyTheRealCut, acceptOnlyTheRealCut, ranWith (page, "N:u") };
+    auto out = evaluateKeepingUndefined (page, code);
+    REQUIRE (out.value.isUndefined());
+    REQUIRE (page.scripts.size() == 5);
+    REQUIRE (page.scripts[4].endsWith (taggedCall (expected)));
+    REQUIRE (page.ran == 1);
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",

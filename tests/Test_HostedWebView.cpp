@@ -614,6 +614,27 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     CHECK (describe ("calls += 1, void 0; /* a */\n  --> b <!-- c\n") == "undefined");
     CHECK (describe ("calls") == "11");
 
+    // A regular expression where a statement starts, with `;//` inside a literal:
+    // after a control-flow header, else, do, a label and a block. Each runs once.
+    const juce::String trap = "/\"/.test(\";//;//;//;//\")";
+    const juce::StringArray forms {
+                              "(() => { ++calls; if (true) " + trap + " })();",
+                              "(() => { ++calls; if (true) /'/; })(); /*\n*/ --> done",
+                              "(() => { ++calls; if (0) ; else " + trap + " })();",
+                              "(() => { ++calls; do " + trap + "; while (0) })();",
+                              "(() => { ++calls; for (const s of [1]) " + trap + " })();",
+                              "(() => { ++calls; l: " + trap + " })();",
+                              "(() => { ++calls; {} " + trap + " })();",
+                              // a slash the lexer reads the wrong way: one more request
+                              "(() => { ++calls; function f() {} " + trap + " })();" };
+    for (const auto& form : forms)
+    {
+        INFO (form);
+        const auto before = describe ("calls").getIntValue();
+        CHECK (describe (form) == "undefined");
+        CHECK (describe ("calls").getIntValue() == before + 1);
+    }
+
     // Declarations stay declarations of the page (a statement script runs as written).
     CHECK (describe ("var declaredVar = 1; void 0") == "null");
     CHECK (describe ("declaredVar") == "1");
