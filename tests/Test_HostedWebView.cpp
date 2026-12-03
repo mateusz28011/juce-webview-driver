@@ -47,10 +47,13 @@
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
- #include <sys/prctl.h>
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
+#endif
+
+#if JUCE_LINUX
+extern char** environ;
 #endif
 
 using webview_driver::WebViewDriver;
@@ -130,6 +133,15 @@ std::set<pid_t> descendantsOf (pid_t root)
     }
     return out;
 }
+
+#if JUCE_BSD
+juce::String processStartTime (pid_t pid)
+{
+    const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
+    const auto fields = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
+    return fields.size() > 19 ? fields[19] : juce::String();
+}
+#endif
 
 bool processExists (pid_t pid)
 {
@@ -791,45 +803,92 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
    #endif
 }
 
-#if JUCE_LINUX || JUCE_BSD
-// Runs in a helper process that is a child subreaper (see the case below), so
-// every process the page starts stays below it, however its parent dies:
-// whatever is still below it after the teardown is a leak.
-TEST_CASE ("A forced teardown of a hosted WebKitGTK page, inside a child subreaper",
+#if JUCE_LINUX
+// JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with the
+// child already dead that write raises SIGPIPE, which would end this run.
+struct IgnoreSigpipe
+{
+    struct sigaction old {};
+    IgnoreSigpipe()
+    {
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset (&ignore.sa_mask);
+        sigaction (SIGPIPE, &ignore, &old);
+    }
+    ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
+};
+
+// Runs the hidden case `tag` as the workload of a subreaper (see HostedMain.cpp)
+// and returns the subreaper's exit code, or -1 if it overran even its own
+// deadline. `pidFile` goes to the workload as WVD_SUBREAPER_PIDFILE.
+static int runUnderSubreaper (const char* tag, int deadlineMs, const juce::File& pidFile)
+{
+    auto self = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName().toStdString();
+    const auto deadline = std::to_string (deadlineMs);
+    std::vector<std::string> env { "WVD_SUBREAPER_PIDFILE=" + pidFile.getFullPathName().toStdString() };
+    for (auto** e = environ; *e != nullptr; ++e)
+        if (std::strncmp (*e, "WVD_SUBREAPER_PIDFILE=", 22) != 0)
+            env.emplace_back (*e);
+
+    // Nothing that allocates after fork.
+    std::vector<char*> argv { self.data(), const_cast<char*> ("--wvd-subreaper"), const_cast<char*> (deadline.c_str()), const_cast<char*> (tag), nullptr };
+    std::vector<char*> envp;
+    for (auto& e : env)
+        envp.push_back (e.data());
+    envp.push_back (nullptr);
+
+    const auto subreaper = fork();
+    if (subreaper < 0)
+        return -1;
+    if (subreaper == 0)
+    {
+        execve (argv[0], argv.data(), envp.data());
+        _exit (127);
+    }
+
+    // The subreaper ends itself and its tree by its deadline, plus at most 10 s of
+    // killing. If it does not, tell it to stop, and kill it as a last resort.
+    const auto waitFor = [subreaper] (int ms, int& status)
+    {
+        const auto until = juce::Time::getMillisecondCounter() + (juce::uint32) ms;
+        pid_t done = 0;
+        while ((done = waitpid (subreaper, &status, WNOHANG)) == 0 && juce::Time::getMillisecondCounter() < until)
+            juce::Thread::sleep (20);
+        return done == subreaper;
+    };
+
+    int status = 0;
+    if (waitFor (deadlineMs + 30000, status))
+        return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+
+    kill (subreaper, SIGTERM);
+    if (! waitFor (15000, status))
+    {
+        kill (subreaper, SIGKILL);
+        waitpid (subreaper, &status, 0);
+    }
+    return -1;
+}
+
+// Starts a process below this one that waits until it is killed, and writes its
+// pid to the file named by WVD_SUBREAPER_PIDFILE.
+static void startSleeper()
+{
+    const auto pid = fork();
+    if (pid == 0)
+        for (;;)
+            pause();
+    REQUIRE (pid > 0);
+    REQUIRE (juce::File (juce::SystemStats::getEnvironmentVariable ("WVD_SUBREAPER_PIDFILE", {})).replaceWithText (juce::String (pid)));
+}
+
+// Runs as the workload of a subreaper (see the case below), so every process the
+// page starts stays below the subreaper however its parent dies; whatever is
+// still alive when this case ends is a leak, which the subreaper kills and reports.
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page, as a subreaper's workload",
            "[.hosted_teardown_in_subreaper]")
 {
-    int subreaperFlag = 0;
-    REQUIRE (prctl (PR_GET_CHILD_SUBREAPER, &subreaperFlag) == 0);
-    REQUIRE (subreaperFlag == 1);
-
-    // JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with
-    // the child already dead that write raises SIGPIPE, which would end this run.
-    struct IgnoreSigpipe
-    {
-        struct sigaction old {};
-        IgnoreSigpipe()
-        {
-            struct sigaction ignore {};
-            ignore.sa_handler = SIG_IGN;
-            sigemptyset (&ignore.sa_mask);
-            sigaction (SIGPIPE, &ignore, &old);
-        }
-        ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
-    };
-
-    // However the case ends, nothing it started outlives it: as a subreaper this
-    // process is the parent of every orphan below it, so it can kill and reap all.
-    struct KillLeftovers
-    {
-        ~KillLeftovers()
-        {
-            for (auto pid : descendantsOf (getpid()))
-                kill (pid, SIGKILL);
-            while (waitpid (-1, nullptr, 0) > 0) {}
-        }
-    };
-
-    const KillLeftovers killLeftovers;
     const IgnoreSigpipe ignoreSigpipe;
 
     std::set<pid_t> tree;
@@ -847,11 +906,10 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page, inside a child subreap
         REQUIRE (kill (child, SIGKILL) == 0);
     } // the page is torn down here; JUCE must not hang on the signalled child
 
-    // JUCE has reaped its child by now; reap the orphans that came to this process.
+    // Orphans go to the subreaper, which reaps them.
     std::set<pid_t> left;
     pumpUntil ([&]
     {
-        while (waitpid (-1, nullptr, WNOHANG) > 0) {}
         left = descendantsOf (getpid());
         for (auto pid : tree)
             if (processExists (pid))
@@ -866,42 +924,128 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page, inside a child subreap
     CHECK (left.empty());
 }
 
+TEST_CASE ("A subreaper workload that crashes, leaving a process behind", "[.subreaper_crash]")
+{
+    startSleeper();
+    raise (SIGKILL);
+}
+
+TEST_CASE ("A subreaper workload that hangs, with a process below it", "[.subreaper_hang]")
+{
+    startSleeper();
+    for (;;)
+        pause();
+}
+
 TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
            "[hosted][teardown]")
 {
-    // The case itself runs in a fresh copy of this binary that is a child
-    // subreaper (PR_SET_CHILD_SUBREAPER survives exec): a process started between
-    // its snapshot and the kill, and reparented by the kill, still lands below it,
-    // where it is reaped and counted. This process stays as it was.
-    const auto self = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
-    const char* const path = self.toRawUTF8(); // nothing that allocates after fork
-    const auto helper = fork();
-    REQUIRE (helper >= 0);
-    if (helper == 0)
+    // The case runs as the workload of a subreaper (exit code 0: it passed and
+    // nothing outlived it); this process stays as it was.
+    CHECK (runUnderSubreaper ("[.hosted_teardown_in_subreaper]", 120000, {}) == 0);
+}
+
+TEST_CASE ("The teardown subreaper kills and reaps all a crashing or hanging workload leaves",
+           "[hosted][teardown]")
+{
+    struct Workload { const char* tag; int deadlineMs, exitCode; };
+    for (const auto& w : { Workload { "[.subreaper_crash]", 60000, 120 },  // died of a signal
+                           Workload { "[.subreaper_hang]",  8000,  121 } }) // overran the deadline
     {
-        if (prctl (PR_SET_CHILD_SUBREAPER, 1) == 0)
-            execl (path, path, "[.hosted_teardown_in_subreaper]", (char*) nullptr);
-        _exit (127);
+        INFO (w.tag);
+        const auto pidFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                 .getChildFile ("wvd_subreaper_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)));
+        CHECK (runUnderSubreaper (w.tag, w.deadlineMs, pidFile) == w.exitCode);
+        const auto sleeper = (pid_t) pidFile.loadFileAsString().getIntValue();
+        pidFile.deleteFile();
+        REQUIRE (sleeper > 0);
+        CHECK_FALSE (processExists (sleeper));
     }
+}
+#endif
 
-    int status = 0;
-    pid_t done = 0;
-    const auto deadline = juce::Time::getMillisecondCounter() + 120000;
-    while ((done = waitpid (helper, &status, WNOHANG)) == 0 && juce::Time::getMillisecondCounter() < deadline)
-        juce::Thread::sleep (50);
-
-    if (done == 0) // stuck: end it and everything below it
+#if JUCE_BSD
+// No child subreaper here: the processes recorded before the kill are checked by
+// their start time.
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
+           "[hosted][teardown]")
+{
+    // JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with
+    // the child already dead that write raises SIGPIPE, which would end this run.
+    struct IgnoreSigpipe
     {
-        for (auto pid : descendantsOf (helper))
-            kill (pid, SIGKILL);
-        kill (helper, SIGKILL);
-        waitpid (helper, &status, 0);
-    }
+        struct sigaction old {};
+        IgnoreSigpipe()
+        {
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset (&ignore.sa_mask);
+            sigaction (SIGPIPE, &ignore, &old);
+        }
+        ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
+    };
 
-    REQUIRE (done == helper);
-    INFO ("the helper's report is above");
-    CHECK (WIFEXITED (status));
-    CHECK (WEXITSTATUS (status) == 0);
+    // However the test ends, nothing it started outlives it: the processes below
+    // this one now, and those recorded before the kill, which the kill may have
+    // reparented away from this process (each checked by its start time).
+    struct KillLeftovers
+    {
+        std::map<pid_t, juce::String> known; // pid -> start time
+
+        void remember (const std::set<pid_t>& pids)
+        {
+            for (auto pid : pids)
+                known.emplace (pid, processStartTime (pid));
+        }
+
+        ~KillLeftovers()
+        {
+            std::set<pid_t> leftovers = descendantsOf (getpid());
+            for (const auto& [pid, started] : known)
+                if (started.isNotEmpty() && processStartTime (pid) == started)
+                    leftovers.insert (pid);
+            for (auto pid : leftovers)
+                kill (pid, SIGKILL);
+            for (auto pid : leftovers)
+                waitpid (pid, nullptr, 0); // our own children; others fail with ECHILD at once
+        }
+    };
+
+    KillLeftovers killLeftovers;
+    const IgnoreSigpipe ignoreSigpipe;
+
+    std::set<pid_t> tree;
+    {
+        HostedPage page (plainPage(), Evaluator::asConnected);
+        OPEN_PAGE (page)
+        CHECK (page.describe ("1 + 1") == "2");
+
+        const auto child = webKitChild();
+        REQUIRE (child != 0);
+        tree = descendantsOf (getpid());
+        killLeftovers.remember (tree);
+        REQUIRE (tree.count (child) == 1);
+
+        // The child dies without a goodbye, as when it crashes or a CI job is cancelled.
+        REQUIRE (kill (child, SIGKILL) == 0);
+    } // the page is torn down here; JUCE must not hang on the signalled child
+
+    std::set<pid_t> left;
+    pumpUntil ([&]
+    {
+        left.clear();
+        for (auto pid : tree)
+            if (processExists (pid))
+                left.insert (pid);
+        return left.empty();
+    }, 15000);
+
+    juce::StringArray names;
+    for (auto pid : left)
+        names.add (juce::String (pid) + " " + juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().replaceCharacter ('\0', ' '));
+    INFO (names.joinIntoString ("; "));
+    CHECK (left.empty());
+    CHECK (descendantsOf (getpid()).empty());
 }
 #endif
 
