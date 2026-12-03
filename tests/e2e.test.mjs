@@ -1409,6 +1409,36 @@ test('after a page reload wipes window.__wvd, the helpers self-heal (re-inject +
   } finally { server.close(); }
 });
 
+test('an older helper bundle on the page (a 0.8.x client injected it after a reload) is upgraded before use', async () => {
+  // 0.8.x bundles carry no version stamp and lack the helpers this client calls
+  // (stateAt, revealAt, ...): using them as they are would throw in the page.
+  const emitted = [];
+  const { ctx, onEval } = vmPage({ __JUCE__: { backend: { emitEvent: (n, p) => emitted.push(p.name), addEventListener() {} } } });
+  const { server, state, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    const injections = () => state.evals.filter((c) => c.includes('window.__wvd = W')).length;
+    assert.equal(injections(), 1);
+    const stamp = vm.runInContext('window.__wvd.v', ctx);
+    assert.equal(typeof stamp, 'number');
+    // What a 0.8.x client leaves behind: no stamp, the old names only.
+    vm.runInContext('window.__wvd = { fire: window.__wvd.fire, resolveAll: window.__wvd.resolveAll }', ctx);
+    assert.equal(await page.fireBackend('doThing'), true);
+    assert.deepEqual(emitted, ['doThing']);
+    assert.equal(injections(), 2, 're-injected once');
+    assert.equal(vm.runInContext('window.__wvd.v', ctx), stamp);
+    assert.equal(vm.runInContext('typeof window.__wvd.stateAt', ctx), 'function');
+    // An older stamp is upgraded too; a newer one (a newer client's bundle) is used as it is.
+    vm.runInContext(`window.__wvd.v = ${stamp - 1}`, ctx);
+    await page.fireBackend('again');
+    assert.equal(injections(), 3);
+    vm.runInContext(`window.__wvd.v = ${stamp + 1}`, ctx);
+    await page.fireBackend('newer');
+    assert.equal(injections(), 3);
+    assert.deepEqual(emitted, ['doThing', 'again', 'newer']);
+  } finally { server.close(); }
+});
+
 test('a request after the connection closed rejects immediately', async () => {
   const { server, state, port } = await startMock({ onEval: () => 'ok' });
   try {

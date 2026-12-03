@@ -218,6 +218,13 @@ export function fileLogger(file: string, { echo = true }: { echo?: boolean } = {
 const defaultLogFile = () => process.env.WEBVIEW_DRIVER_LOG_FILE || path.join(os.tmpdir(), 'webview_driver_e2e.log');
 
 // ---- page-side helpers, injected once per session -------------------------
+// The revision of the page helper bundle (PAGE_HELPERS), stamped on it as window.__wvd.v.
+// Raise it whenever this client starts calling a helper an earlier bundle lacks:
+// a bundle with no stamp (0.8.x) or an older one is injected again before use.
+// Helpers are only ever added, never renamed or removed, so an older client
+// still finds its own in a newer bundle.
+const WVD_REVISION = 2;
+
 // Defines window.__wvd.{resolveAll, resolve, state}. resolveAll returns matches
 // for a selector; state(el) reports everything the actionability loop needs in
 // ONE round-trip (WKWebView eval is synchronous and does not await promises, so
@@ -832,6 +839,7 @@ export const PAGE_HELPERS: string = `(() => {
     var out = build(root || document.body);
     return out || [];
   };
+  W.v = ${WVD_REVISION};
   window.__wvd = W;
   return 'ok';
 })()`;
@@ -849,9 +857,11 @@ const probeCode = (sel: string, idx: number | null, scroll = false, pos: Positio
 })())`;
 
 /** Returned (instead of evaluating the snippet) when window.__wvd is gone — a page
-    reload wipes it. The session re-injects PAGE_HELPERS and retries once. */
+    reload wipes it — or older than this client (another, older client injected
+    it after a reload). The session re-injects PAGE_HELPERS and retries once. */
 const WVD_MISSING = '__wvd_helpers_missing__';
-const needWvd = (code: string) => `(window.__wvd ? (\n${code}\n) : ${JSON.stringify(WVD_MISSING)})`;
+const needWvd = (code: string) =>
+  `(window.__wvd && window.__wvd.v >= ${WVD_REVISION} ? (\n${code}\n) : ${JSON.stringify(WVD_MISSING)})`;
 
 /** CSS double-quoted string literal (for attribute selectors built from data). */
 const cssString = (s: string) => '"' + String(s).replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\a ').replace(/\r/g, '\\d ') + '"';
