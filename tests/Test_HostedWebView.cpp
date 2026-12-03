@@ -45,6 +45,7 @@
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
+ #include <sys/prctl.h>
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
@@ -126,15 +127,6 @@ std::set<pid_t> descendantsOf (pid_t root)
                 todo.push_back (it->second);
     }
     return out;
-}
-
-// The start time in /proc/<pid>/stat (field 22): with the pid, it names one
-// process, so a pid reused since it was read is never taken for it.
-juce::String processStartTime (pid_t pid)
-{
-    const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
-    const auto fields = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
-    return fields.size() > 19 ? fields[19] : juce::String();
 }
 
 bool processExists (pid_t pid)
@@ -775,9 +767,16 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
 }
 
 #if JUCE_LINUX || JUCE_BSD
-TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
-           "[hosted][teardown]")
+// Runs in a helper process that is a child subreaper (see the case below), so
+// every process the page starts stays below it, however its parent dies:
+// whatever is still below it after the teardown is a leak.
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page, inside a child subreaper",
+           "[.hosted_teardown_in_subreaper]")
 {
+    int subreaperFlag = 0;
+    REQUIRE (prctl (PR_GET_CHILD_SUBREAPER, &subreaperFlag) == 0);
+    REQUIRE (subreaperFlag == 1);
+
     // JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with
     // the child already dead that write raises SIGPIPE, which would end this run.
     struct IgnoreSigpipe
@@ -793,33 +792,19 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
     };
 
-    // However the test ends, nothing it started outlives it: the processes below
-    // this one now, and those recorded before the kill, which the kill may have
-    // reparented away from this process (each checked by its start time).
+    // However the case ends, nothing it started outlives it: as a subreaper this
+    // process is the parent of every orphan below it, so it can kill and reap all.
     struct KillLeftovers
     {
-        std::map<pid_t, juce::String> known; // pid -> start time
-
-        void remember (const std::set<pid_t>& pids)
-        {
-            for (auto pid : pids)
-                known.emplace (pid, processStartTime (pid));
-        }
-
         ~KillLeftovers()
         {
-            std::set<pid_t> leftovers = descendantsOf (getpid());
-            for (const auto& [pid, started] : known)
-                if (started.isNotEmpty() && processStartTime (pid) == started)
-                    leftovers.insert (pid);
-            for (auto pid : leftovers)
+            for (auto pid : descendantsOf (getpid()))
                 kill (pid, SIGKILL);
-            for (auto pid : leftovers)
-                waitpid (pid, nullptr, 0); // our own children; others fail with ECHILD at once
+            while (waitpid (-1, nullptr, 0) > 0) {}
         }
     };
 
-    KillLeftovers killLeftovers;
+    const KillLeftovers killLeftovers;
     const IgnoreSigpipe ignoreSigpipe;
 
     std::set<pid_t> tree;
@@ -831,17 +816,18 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         const auto child = webKitChild();
         REQUIRE (child != 0);
         tree = descendantsOf (getpid());
-        killLeftovers.remember (tree);
         REQUIRE (tree.count (child) == 1);
 
         // The child dies without a goodbye, as when it crashes or a CI job is cancelled.
         REQUIRE (kill (child, SIGKILL) == 0);
     } // the page is torn down here; JUCE must not hang on the signalled child
 
+    // JUCE has reaped its child by now; reap the orphans that came to this process.
     std::set<pid_t> left;
     pumpUntil ([&]
     {
-        left.clear();
+        while (waitpid (-1, nullptr, WNOHANG) > 0) {}
+        left = descendantsOf (getpid());
         for (auto pid : tree)
             if (processExists (pid))
                 left.insert (pid);
@@ -853,7 +839,44 @@ TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture proce
         names.add (juce::String (pid) + " " + juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().replaceCharacter ('\0', ' '));
     INFO (names.joinIntoString ("; "));
     CHECK (left.empty());
-    CHECK (descendantsOf (getpid()).empty());
+}
+
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
+           "[hosted][teardown]")
+{
+    // The case itself runs in a fresh copy of this binary that is a child
+    // subreaper (PR_SET_CHILD_SUBREAPER survives exec): a process started between
+    // its snapshot and the kill, and reparented by the kill, still lands below it,
+    // where it is reaped and counted. This process stays as it was.
+    const auto self = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
+    const char* const path = self.toRawUTF8(); // nothing that allocates after fork
+    const auto helper = fork();
+    REQUIRE (helper >= 0);
+    if (helper == 0)
+    {
+        if (prctl (PR_SET_CHILD_SUBREAPER, 1) == 0)
+            execl (path, path, "[.hosted_teardown_in_subreaper]", (char*) nullptr);
+        _exit (127);
+    }
+
+    int status = 0;
+    pid_t done = 0;
+    const auto deadline = juce::Time::getMillisecondCounter() + 120000;
+    while ((done = waitpid (helper, &status, WNOHANG)) == 0 && juce::Time::getMillisecondCounter() < deadline)
+        juce::Thread::sleep (50);
+
+    if (done == 0) // stuck: end it and everything below it
+    {
+        for (auto pid : descendantsOf (helper))
+            kill (pid, SIGKILL);
+        kill (helper, SIGKILL);
+        waitpid (helper, &status, 0);
+    }
+
+    REQUIRE (done == helper);
+    INFO ("the helper's report is above");
+    CHECK (WIFEXITED (status));
+    CHECK (WEXITSTATUS (status) == 0);
 }
 #endif
 
