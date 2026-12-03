@@ -16,8 +16,17 @@ import { waitForInstance } from '../../tools/shared.mjs';
 
 // Pick the bridge to test. LIVE_LABEL narrows it to one embedder label when
 // several hosts run at once; without it the lowest live port is used.
+// LIVE_WAIT_MS: how long to wait for it to appear (default 0, check once).
 const selector = process.env.LIVE_LABEL ? { label: process.env.LIVE_LABEL } : {};
-const instance = await waitForInstance(selector, { timeout: Number(process.env.LIVE_WAIT_MS ?? 0) }).catch(() => null);
+const wait = Number(process.env.LIVE_WAIT_MS ?? 0);
+if (!(Number.isFinite(wait) && wait >= 0))
+  throw new Error(`LIVE_WAIT_MS must be a number of ms >= 0, got ${JSON.stringify(process.env.LIVE_WAIT_MS)}`);
+// Only "no such instance" makes the cases skip. Anything else, such as two
+// hosts matching LIVE_LABEL, is a broken setup and fails the run.
+const instance = await waitForInstance(selector, { timeout: wait }).catch((e) => {
+  if (e.code === 'INSTANCE_NOT_FOUND') return null;
+  throw e;
+});
 const skip = instance ? false : 'no running bridge (start the Debug host first)';
 
 const page = instance ? await connect({ instance, log: () => {} }) : null;

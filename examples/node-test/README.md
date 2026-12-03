@@ -7,7 +7,9 @@ skipped. A CI job meant to test the live app then passes after testing nothing.
 
 [`run-live.mjs`](run-live.mjs) runs the live files through `node:test`'s `run()`
 API, counts the tests that actually executed (passed or failed; skipped and todo
-excluded), and exits 1 when the run is **required** and that count is zero.
+excluded), and exits 1 when the run is **required** and that count is zero. A file
+with no tests does not count as a test that ran, and a file that fails to load
+fails the run.
 
 ## Run it
 
@@ -21,14 +23,18 @@ REQUIRE_LIVE=1 node examples/node-test/run-live.mjs
 
 # several hosts at once: pick one by its instance label, wait up to 20 s for it
 LIVE_LABEL="Synth A" LIVE_WAIT_MS=20000 node examples/node-test/run-live.mjs --require-live
+
+# stop the whole run after 2 minutes, test workers included (or LIVE_TIMEOUT_MS)
+node examples/node-test/run-live.mjs --require-live --timeout 120000
 ```
 
 Pass your own files as arguments: `node examples/node-test/run-live.mjs test/live/*.test.mjs --require-live`.
 
 ## Files
 
-- `live.test.mjs` — two live cases that skip when `waitForInstance` finds no bridge,
-  and connect to exactly the instance it selected.
+- `live.test.mjs` — two live cases that skip when `waitForInstance` finds no bridge
+  (`INSTANCE_NOT_FOUND`), and connect to exactly the instance it selected. Several
+  hosts matching `LIVE_LABEL`, or a malformed `LIVE_WAIT_MS`, fail the run instead.
 - `run-live.mjs` — the runner. Copy it into your project; it has no dependencies
   beyond Node ≥ 22.
 
