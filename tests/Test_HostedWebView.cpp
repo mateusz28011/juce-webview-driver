@@ -508,6 +508,38 @@ struct ChildRun
     juce::String output;     // stdout and stderr, as far as read
 };
 
+// An engine without :modal and :popover-open (they throw), with three dialogs;
+// every click records the id of each element it reaches (capture phase).
+// - #mless: modeless, in #frame (60x20, transformed, overflow hidden), its
+//   target (a div: show() focuses no button, so the frame does not scroll to
+//   it) 100 px to the right: hidden by the frame;
+// - #mless2: modeless, in #frame2 (overflow hidden, no transform: no containing
+//   block for a fixed box), its fixed child button drawn at (300, 200);
+// - #strip: modal, at x -196: only a 4 px strip of it and its button shows.
+Files noModalPage()
+{
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd no :modal fixture</title><style>"
+                              "html, body { margin: 0; padding: 0; overflow: hidden; }"
+                              "#frame, #frame2 { position: absolute; left: 0; width: 60px; height: 20px; overflow: hidden; }"
+                              "#frame { top: 0; transform: translate(0, 0); } #frame2 { top: 40px; }"
+                              "dialog { margin: 0; padding: 0; border: 0; width: 160px; height: 80px; }"
+                              "#mless, #mless2 { position: absolute; inset: 0 auto auto 0; }"
+                              "#in-mless { margin-left: 100px; width: 120px; height: 30px; }"
+                              "#fixed-child { position: fixed; left: 300px; top: 200px; width: 80px; height: 30px; }"
+                              "#strip { position: fixed; left: -196px; top: 300px; width: 200px; height: 60px; }"
+                              "#in-strip { margin: 0; width: 200px; height: 40px; }"
+                              "</style></head><body>"
+                              "<div id=\"frame\"><dialog id=\"mless\"><div id=\"in-mless\">hidden</div></dialog></div>"
+                              "<div id=\"frame2\"><dialog id=\"mless2\"><button id=\"fixed-child\">fixed</button></dialog></div>"
+                              "<dialog id=\"strip\"><button id=\"in-strip\">strip</button></dialog>"
+                              "<script>(function () { var m = Element.prototype.matches;"
+                              " Element.prototype.matches = function (s) {"
+                              " if (s === ':modal' || s === ':popover-open') throw new SyntaxError(s); return m.call(this, s); }; })();"
+                              "window.clicks = [];"
+                              "document.addEventListener('click', function (e) { clicks.push(e.target.id || e.target.tagName); }, true);\n"
+                              + pageGlobals + "</script></body></html>" } };
+}
+
 // Runs a child process while this thread pumps the message loop, for at most
 // timeoutMs, then kills it. Every wait is bounded: a child that a kill does not
 // end, or a pipe that a process the child started keeps open, cannot hold the
@@ -1105,6 +1137,37 @@ TEST_CASE ("The client hits and clicks a modal dialog and a popover drawn in the
     {
         CHECK_FALSE ((bool) popover.getProperty ("hit", true));
     }
+    CHECK_FALSE (page.tookFocus());
+   #endif
+}
+
+// The same on an engine without :modal: every open dialog counts as top layer,
+// and only what is really drawn on top is hit.
+TEST_CASE ("Without :modal, the client clicks only what is drawn: a hidden modeless button gets no event, a fixed child and a modal strip do",
+           "[hosted][reveal][top-layer]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_NO_MODAL_CLICK_SCRIPT)
+    FAIL ("node was not found at configure time: the client half of this case runs on Node");
+   #else
+    HostedPage page (noModalPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_NO_MODAL_CLICK_SCRIPT);
+    INFO ("client result: " << juce::JSON::toString (result, true));
+    REQUIRE ((bool) result.getProperty ("modalThrows", false));
+
+    const auto mless = result.getProperty ("mless", {});
+    CHECK_FALSE ((bool) mless.getProperty ("hit", true));
+    CHECK (mless.getProperty ("result", {}).toString() != "clicked");
+    CHECK (juce::JSON::toString (mless.getProperty ("clicks", {}), true) == "[]"); // no event on the frame or anything else
+
+    const auto fixed = result.getProperty ("fixed", {});
+    CHECK ((bool) fixed.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (fixed.getProperty ("clicks", {}), true) == "[\"fixed-child\"]");
+
+    const auto strip = result.getProperty ("strip", {});
+    CHECK ((bool) strip.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (strip.getProperty ("clicks", {}), true) == "[\"in-strip\"]");
     CHECK_FALSE (page.tookFocus());
    #endif
 }

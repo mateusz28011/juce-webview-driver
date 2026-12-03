@@ -288,39 +288,28 @@ export const PAGE_HELPERS: string = `(() => {
   // ::before/::after overlay), gets the events through that ancestor, as a
   // real pointer's would. Points outside the part of el its containers show
   // are never probed, so a clipping container under a clipped row is no hit.
-  var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
+  var reaches = function (el, n) {
+    if (owns(el, n)) return true;
+    if (!owns(n, el)) return false;
+    // n is an ancestor: not one outside a dialog only assumed to be top layer.
+    for (var x = el; x && x !== n; x = x.parentNode || x.host) if (unproven(x)) return false;
+    return true;
+  };
   // Is n in the top layer (a modal <dialog>, an open popover, the fullscreen
   // element)? It is drawn above everything, positioned against the viewport:
   // no ancestor clips or transforms it. A selector this engine does not know
   // throws (an older WebKit has no :popover-open); that one does not apply.
-  // An engine with modal dialogs but no :modal: an open <dialog> counts only
-  // when a hit test lands on it, or on one of its descendants, at a point of the
-  // viewport outside the clip of its ancestors. A dialog those ancestors clip
-  // cannot be hit there, a modeless one included; one in the top layer, drawn
-  // above them, can, wherever it is reachable (its centre may be covered or off
-  // screen). With nothing clipping it, or no such point reachable, it does not
-  // count: no clip is lost, though ancestor transforms then still apply to it.
+  // An engine with modal dialogs but no :modal cannot tell a modal dialog from
+  // a modeless one: there every open <dialog> counts (see unproven), so a modal
+  // one is never clipped by its ancestors. A modeless one is then probed where
+  // its ancestors may hide it; the hit-test there finds what is really on top,
+  // and an ancestor outside such a dialog never counts as a hit (see reaches),
+  // so no event lands on the box that clips it.
   var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
-  var DIALOG_PROBES = 5, DIALOG_PARTS = 32;
-  var hitOutsideClips = function (n) {
-    var cl = clipWalk(n, positionMode(n));
-    if (!cl.length) return false;
-    var vp = viewportSize(), rects = [n.getBoundingClientRect()];
-    try {
-      var parts = typeof n.querySelectorAll === 'function' ? n.querySelectorAll('*') : [];
-      for (var k = 0; k < parts.length && k < DIALOG_PARTS; k++) rects.push(parts[k].getBoundingClientRect());
-    } catch (e) {}
-    for (var ri = 0; ri < rects.length; ri++) {
-      var r = rects[ri], steps = ri === 0 ? DIALOG_PROBES : 1;
-      if (!(r.width > 0 && r.height > 0)) continue;
-      for (var i = 0; i < steps; i++) for (var j = 0; j < steps; j++) {
-        var x = r.left + r.width * (i + 0.5) / steps, y = r.top + r.height * (j + 0.5) / steps;
-        if (x < 0 || y < 0 || (vp.w && x >= vp.w) || (vp.h && y >= vp.h) || inClips(cl, x, y)) continue;
-        var at = document.elementFromPoint(x, y);
-        if (at && owns(n, at)) return true;
-      }
-    }
-    return false;
+  var openDialog = function (n) { return /^dialog$/i.test(n.tagName || '') && !!n.open; };
+  var unproven = function (n) {
+    if (typeof n.matches !== 'function' || !openDialog(n)) return false;
+    try { n.matches(':modal'); return false; } catch (e) { return true; }
   };
   var topLayer = function (n) {
     try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
@@ -329,8 +318,7 @@ export const PAGE_HELPERS: string = `(() => {
     for (var i = 0; i < TOP_LAYER.length; i++) {
       try { if (n.matches(TOP_LAYER[i])) return true; if (i === 0) knowsModal = true; } catch (e) {}
     }
-    if (knowsModal || !/^dialog$/i.test(n.tagName || '') || !n.open) return false;
-    try { return hitOutsideClips(n); } catch (e) { return false; }
+    return !knowsModal && openDialog(n);
   };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
@@ -483,18 +471,11 @@ export const PAGE_HELPERS: string = `(() => {
   // absolute box until a positioned one or such an ancestor. The walk ends at
   // a top-layer element: nothing above it clips it, and a fixed one stays put
   // when the window scrolls, whatever its ancestors' transforms.
-  var positionMode = function (el) {
-    var pos = getComputedStyle(el).position;
-    return pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
-  };
   var clippers = function (el) {
-    var mode = positionMode(el);
-    if (topLayer(el)) { var none = []; none.fixed = mode === 'fixed'; return none; }
-    return clipWalk(el, mode);
-  };
-  // clippers() of el as if el itself were not in the top layer (mode: its positionMode).
-  var clipWalk = function (el, mode) {
     var de = document.documentElement, out = [];
+    var pos = getComputedStyle(el).position;
+    var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
+    if (topLayer(el)) { out.fixed = mode === 'fixed'; return out; }
     // The root element's overflow always applies to the viewport (clipped above).
     // So does the body's, unless the root's own overflow is not visible: then the
     // body is a scroll container of its own and clips like any other.
@@ -654,7 +635,7 @@ export const PAGE_HELPERS: string = `(() => {
         var top = document.elementFromPoint(x, y);
         if (!top) continue;
         if (owns(el, top)) return { x: x, y: y, top: top };
-        if (!fallback && owns(top, el)) fallback = { x: x, y: y, top: top };
+        if (!fallback && reaches(el, top)) fallback = { x: x, y: y, top: top };
       }
       return fallback;
     } catch (e) {}
