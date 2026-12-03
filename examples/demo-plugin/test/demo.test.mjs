@@ -7,6 +7,7 @@
  * parameter in C++, and the window as the OS compositor draws it.
  */
 import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
 // Inside this repo the client is imported from the checkout. In your own project:
 //   import { connect, expect } from 'juce-webview-driver';
 import { connect, expect } from '../../../tools/e2e.mjs';
@@ -58,4 +59,24 @@ test('a native screenshot captures the WebGL meter', async (t) => {
   // data-rendered only says the page called WebGL. The pixels say the capture saw
   // it: a blank PNG or a crop of the wrong region fails here.
   checkMeterRows(await readMeterRows(page, png), { gain, box });
+});
+
+test('a click reaches a button its scroll container has clipped', async () => {
+  // The preset strip scrolls sideways. P6 lies inside the window but outside the
+  // strip's own box, so the click has to scroll the strip before it can land.
+  await page.evaluate(`(document.querySelector('[data-testid=presets]').scrollLeft = 0, true)`);
+  const clipped = await page.evaluate(`(() => {
+    const strip = document.querySelector('[data-testid=presets]').getBoundingClientRect();
+    const b = document.querySelector('[data-testid=preset-6]').getBoundingClientRect();
+    return b.left >= strip.right && b.right <= innerWidth && b.bottom <= innerHeight;
+  })()`);
+  assert.equal(clipped, true, 'P6 starts clipped by the strip, inside the window');
+
+  await page.getByTestId('preset-6').click();
+  await expect(page.getByTestId('preset-value')).toHaveText('P6');
+});
+
+test('an expression whose value is undefined evaluates to undefined', async () => {
+  assert.equal(await page.evaluate('void 0', { timeoutMs: 3000 }), undefined);
+  assert.equal(await page.evaluate('1 + 1'), 2);
 });

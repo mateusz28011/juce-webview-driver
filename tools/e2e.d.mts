@@ -221,9 +221,9 @@ export declare class Page {
         await its result. Good for small/medium results. Very large results (>~100KB)
         stall JUCE's C->JS completion delivery regardless of timeout — that ceiling is
         WKWebView's, not the bridge's, so a longer wait will not help. For bulk state,
-        read the juce:// resource route instead (e.g. juce://juce.backend/sequencerState.json
-        or dialogueGroups.json), or stash the value in a page variable and pull it with
-        readBig(). Requires a JUCE WebView host. The completion-poll deadline is the
+        have the host serve it through its WebBrowserComponent ResourceProvider and
+        fetch that resource from the page, or stash the value in a page variable and
+        pull it with readBig(). Requires a JUCE WebView host. The completion-poll deadline is the
         connect() `backendTimeoutMs` option (default 10s). */
     backend<T = unknown>(name: string, ...params: unknown[]): Promise<T>;
     /** Fire a JUCE native function without awaiting a result (resultId = -1). */

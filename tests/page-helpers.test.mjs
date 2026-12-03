@@ -181,7 +181,7 @@ test('ariaSnapshot: aria-label wins, aria-labelledby resolves through getElement
 
 // ---- scroll into view, call records, chunked reads ------------------------------
 
-test('scrollIntoViewIfNeeded: scrolls an off-viewport element to centre, leaves a visible one alone', () => {
+test('scrollIntoViewIfNeeded: scrolls an off-viewport element into view, leaves a visible one alone', () => {
   const calls = [];
   const far = el({ rect: { x: 10, y: 2000, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
   const near = el({ rect: { x: 10, y: 10, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
@@ -189,10 +189,89 @@ test('scrollIntoViewIfNeeded: scrolls an off-viewport element to centre, leaves 
   assert.equal(W.scrollIntoViewIfNeeded(near), false);
   assert.equal(calls.length, 0);
   assert.equal(W.scrollIntoViewIfNeeded(far), true);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ block: 'center', inline: 'center' }]);
+  // The stub never moves, so `nearest` leaves it clipped and the helper centres it.
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),
+    [{ block: 'nearest', inline: 'nearest' }, { block: 'center', inline: 'center' }]);
   const partly = el({ rect: { x: 790, y: 10, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
   assert.equal(W.scrollIntoViewIfNeeded(partly), true, 'partly clipped counts as off-viewport');
   assert.equal(installHelpers().scrollIntoViewIfNeeded(far), false, 'no viewport size known -> no-op');
+});
+
+// A list inside a scroll container (overflow:auto) at the top of a tall viewport:
+// the row's box lies inside the VIEWPORT, yet the container clips it. Scrolling it
+// in moves the row to `shownY`. elementFromPoint mirrors a browser: inside the
+// container's box it returns the row where the row is visible, else the container
+// (an ANCESTOR of the row — which must not count as a hit); outside it, the body.
+function nestedScroller({ rowY, shownY = 40, onScroll = () => {} } = {}) {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const rowRect = { x: 0, y: rowY, w: 200, h: 20 };
+  const scroller = el({ rect: box, style: { overflowX: 'hidden', overflowY: 'auto' } });
+  const calls = [];
+  const row = el({ tag: 'BUTTON', rect: rowRect, parentElement: scroller,
+    scrollIntoView: (o) => { calls.push(o); onScroll(o, rowRect); if (!o || o.block !== 'nearest' || rowRect.y > box.h) rowRect.y = shownY; } });
+  scroller.parentElement = body;
+  scroller.contains = (o) => o === scroller || o === row;
+  body.contains = (o) => o === body || o === scroller || o === row;
+  const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+  const elementFromPoint = (x, y) => (inside(box, x, y) ? (inside(rowRect, x, y) ? row : scroller) : body);
+  return { row, scroller, rowRect, calls, elementFromPoint };
+}
+
+test('state: a row clipped out of its scroll container is not hittable, though its ancestor is under the point', () => {
+  const s = nestedScroller({ rowY: 300 });
+  const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(s.row).hit, false, 'only the container/body is under the row box');
+  s.rowRect.y = 40;
+  assert.equal(W.state(s.row).hit, true, 'scrolled into the container: hittable');
+});
+
+test('scrollIntoViewIfNeeded: reveals a row clipped by a nested scroll container (nearest, then centre)', () => {
+  const s = nestedScroller({ rowY: 300 });
+  const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), true, 'fits the viewport but the container clips it');
+  assert.deepEqual(JSON.parse(JSON.stringify(s.calls)), [{ block: 'nearest', inline: 'nearest' }],
+    'nearest was enough: the row is visible and hittable afterwards');
+  assert.equal(s.rowRect.y, 40);
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), false, 'idempotent once revealed');
+  assert.equal(s.calls.length, 1);
+});
+
+test('scrollIntoViewIfNeeded: centres when nearest leaves the row unreachable', () => {
+  // After a `nearest` scroll a sticky header sits over the row; only centring frees it.
+  const s = nestedScroller({ rowY: 300, onScroll: (o, r) => { r.y = o.block === 'nearest' ? 80 : 40; } });
+  const header = el();
+  const efp = (x, y) => (y >= 75 && y < 100 ? header : s.elementFromPoint(x, y));
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.calls)),
+    [{ block: 'nearest', inline: 'nearest' }, { block: 'center', inline: 'center' }]);
+  assert.equal(W.state(s.row).hit, true);
+});
+
+test('scrollIntoViewIfNeeded: an occluded but unclipped element is not scrolled', () => {
+  const s = nestedScroller({ rowY: 40 });
+  const W = installHelpers({ elementFromPoint: () => el(), viewport: { w: 800, h: 600 } });
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), false, 'an overlay is not a reason to scroll');
+  assert.equal(s.calls.length, 0);
+});
+
+test('clipping ignores overflow ancestors a fixed or absolute element escapes', () => {
+  // A position:fixed popover inside a small overflow:hidden container is drawn
+  // outside it; the container must not count as clipping it.
+  const s = nestedScroller({ rowY: 300 });
+  s.row._style.position = 'fixed';
+  const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(s.row).hit, true);
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), false);
+  // position:absolute whose containing block lies above the scroller escapes it too.
+  s.row._style.position = 'absolute';
+  assert.equal(W.state(s.row).hit, true);
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), false);
+  // ...but not when the scroller itself is positioned (it is the containing block).
+  s.scroller._style.position = 'relative';
+  assert.equal(W.state(s.row).hit, false);
 });
 
 test('callFree drops the page-side backend call record', () => {

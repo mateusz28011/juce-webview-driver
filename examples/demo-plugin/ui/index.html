@@ -16,6 +16,10 @@
     output { color: #e6edf3; font-variant-numeric: tabular-nums; }
     input[type=range] { width: 100%; accent-color: #2dd4bf; }
     canvas { width: 100%; height: 80px; border-radius: 8px; background: #161b22; }
+    /* Narrower than the window and scrolled sideways, so its last buttons sit
+       inside the window but outside the strip's own box. */
+    .presets { width: 260px; display: flex; gap: 6px; overflow-x: auto; }
+    .presets button { flex: 0 0 48px; padding: 4px 0; }
   </style>
 </head>
 <body>
@@ -25,6 +29,12 @@
     <input id="gain" data-testid="gain" type="range" min="0" max="1" step="0.01" value="0.5">
     <!-- WebGL, so a native screenshot of it proves the compositor capture works. -->
     <canvas data-testid="meter" width="640" height="160"></canvas>
+    <div class="presets" data-testid="presets" role="group" aria-label="Presets">
+      <button data-testid="preset-1">P1</button><button data-testid="preset-2">P2</button>
+      <button data-testid="preset-3">P3</button><button data-testid="preset-4">P4</button>
+      <button data-testid="preset-5">P5</button><button data-testid="preset-6">P6</button>
+    </div>
+    <label>Preset <output data-testid="preset-value">none</output></label>
   </main>
 
   <script type="module">
@@ -73,6 +83,12 @@
     }
 
     render();
+
+    // Page-only state: the end-to-end test clicks a preset the strip scrolled away.
+    const preset = document.querySelector("[data-testid=preset-value]");
+    for (const b of document.querySelectorAll(".presets button"))
+      b.addEventListener("click", () => { preset.textContent = b.textContent; });
+
     // Handlers are attached; tests wait for this before interacting.
     document.documentElement.dataset.ready = "true";
   </script>

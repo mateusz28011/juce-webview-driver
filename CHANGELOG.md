@@ -11,6 +11,15 @@ commit comparisons are available from the linked GitHub Releases.
   ASCII-only `juce::String` assertion at launch: the capture script and the
   driver's `DBG` messages are plain ASCII, and the script is read as UTF-8
   (#24).
+- Locator pointer actions (`click`, `hover`, `dblclick`) now reveal a target
+  clipped by a nested scroll container, not only one outside the window, and
+  dispatch the events at a point the hit-test reached instead of the element's
+  centre. The hit-test only probes the visible part of the element, so a
+  clipped row no longer counts as clickable because its container sits under
+  the point.
+- `eval` of an expression whose value is `undefined` no longer hangs until the
+  request times out: the host omits `result` from the reply, so
+  `page.evaluate` resolves to `undefined`.
 
 ## [0.8.1] - 2026-10-13
 
