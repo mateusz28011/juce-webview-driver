@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import type { Socket } from 'node:net';
 
@@ -115,17 +116,75 @@ function describeInstance(r: InstanceRecord): string {
 const describeSelector = (sel: InstanceSelector): string => JSON.stringify(sel, (_k, v: unknown) =>
   v instanceof RegExp ? String(v) : v);
 
+/** Why waitForInstance() found no instance to hand back. Branch on `code`:
+ *  - `'INSTANCE_NOT_FOUND'`: no confirmed running instance matched within the timeout;
+ *  - `'INSTANCE_AMBIGUOUS'`: an explicit selector matched more than one. */
+export class InstanceSelectionError extends Error {
+  readonly code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS';
+  constructor(code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS', message: string) {
+    super(message);
+    this.name = 'InstanceSelectionError';
+    this.code = code;
+  }
+}
+
+const isPort = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 65535;
+const isPid = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0;
+
+/** A record waitForInstance() may consider at all: a valid port, a pid, and a
+ *  string token when it has one. A record without a pid cannot be confirmed. */
+const wellFormed = (r: InstanceRecord): boolean =>
+  isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string');
+
+/** How long one confirmation round-trip may take, in ms. Loopback answers in
+ *  well under that; a listener that never answers is not the instance. */
+const PROBE_TIMEOUT_MS = 1000;
+
+/** Confirm a record against the bridge listening on its port: authenticate with
+ *  the record's token (when it has one) and require the `hello` reply to report
+ *  the record's pid. Resolves false on any failure: refused connection, rejected
+ *  token, a host too old to report its pid, or another process on the port. */
+function probeInstance(r: InstanceRecord, host = '127.0.0.1', timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port: r.port });
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true; clearTimeout(timer); sock.destroy(); resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.on('error', () => finish(false));
+    sock.on('close', () => finish(false));
+    const token = typeof r.token === 'string' && r.token ? r.token : null;
+    onJsonLines(sock, (m) => {
+      if (m.id === 1) {
+        if (m.ok !== true) return finish(false);
+        sock.write(JSON.stringify({ id: 2, op: 'hello' }) + '\n');
+      } else if (m.id === 2) {
+        finish(parseHello(m)?.pid === r.pid);
+      }
+    });
+    sock.on('connect', () => {
+      sock.write(token
+        ? JSON.stringify({ id: 1, op: 'auth', token }) + '\n'
+        : JSON.stringify({ id: 2, op: 'hello' }) + '\n');
+    });
+  });
+}
+
 /** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
  *  to appear. Resolves with ONE discovery record (port and token together).
  *
- *  - Only live per-port records count (see listInstances): a record whose host
- *    process exited is skipped. The legacy single file is not consulted.
- *  - An explicit selector that matches more than one instance rejects at once,
- *    naming them — narrow it rather than get an arbitrary one. An empty selector
- *    resolves to the lowest live port, like connect() without options.
- *  - A record cannot prove its port was not reused after its host died and its
- *    pid was recycled: connect({ instance }) confirms the pid against the
- *    authenticated `hello` reply before handing back a Page.
+ *  - A record counts only once it is confirmed: it names a live pid, and the
+ *    bridge on its port accepts its token and reports that same pid in `hello`.
+ *    So a stale file, a reused port or pid, and a host whose module predates the
+ *    `hello` pid are never selected. The legacy single file is not consulted.
+ *  - An explicit selector that matches more than one instance rejects at once
+ *    (InstanceSelectionError, code `'INSTANCE_AMBIGUOUS'`), naming them — narrow
+ *    it rather than get an arbitrary one. An empty selector resolves to the
+ *    lowest confirmed port.
+ *  - Nothing confirmed within `timeout`: InstanceSelectionError, code
+ *    `'INSTANCE_NOT_FOUND'`. A bad selector or option: TypeError.
  *
  *    const t = Date.now();
  *    launchHost();
@@ -135,6 +194,10 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
   for (const k of Object.keys(selector)) {
     if (!SELECTOR_KEYS.has(k)) throw new TypeError(`unknown instance selector key "${k}" (use pid, label, processName, startedAt, startedAfter)`);
   }
+  if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 0)
+    throw new TypeError(`waitForInstance(): timeout must be a finite number of ms >= 0, got ${String(timeout)}`);
+  if (typeof interval !== 'number' || !Number.isFinite(interval) || interval <= 0)
+    throw new TypeError(`waitForInstance(): interval must be a finite number of ms > 0, got ${String(interval)}`);
   const after = selector.startedAfter !== undefined ? selectorTime(selector.startedAfter) : null;
   const explicit = Object.values(selector).some((v) => v !== undefined);
   const match = (r: InstanceRecord): boolean => {
@@ -148,21 +211,30 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
     }
     return true;
   };
-  const deadline = Date.now() + Math.max(0, timeout);
+  const deadline = Date.now() + timeout;
   for (;;) {
     signal?.throwIfAborted();
     const all = listInstances();
-    const hits = all.filter(match);
-    if (hits.length === 1 || (hits.length > 1 && !explicit)) return hits[0];
+    const candidates = all.filter((r) => wellFormed(r) && match(r));
+    let hits: InstanceRecord[];
+    if (explicit) {
+      const ok = await Promise.all(candidates.map((r) => probeInstance(r)));
+      hits = candidates.filter((_r, i) => ok[i]);
+    } else {
+      hits = [];
+      for (const r of candidates) if (await probeInstance(r)) { hits.push(r); break; }
+    }
+    signal?.throwIfAborted();
+    if (hits.length === 1) return hits[0];
     if (hits.length > 1) {
-      throw new Error(`${hits.length} running instances match ${describeSelector(selector)}:\n`
+      throw new InstanceSelectionError('INSTANCE_AMBIGUOUS', `${hits.length} running instances match ${describeSelector(selector)}:\n`
         + hits.map((h) => `  ${describeInstance(h)}`).join('\n')
         + '\nnarrow the selector (pid, label, startedAfter) so it names one');
     }
     const left = deadline - Date.now();
     if (left <= 0) {
-      throw new Error(`no running instance matches ${describeSelector(selector)} within ${timeout}ms; `
-        + (all.length ? `running:\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running'));
+      throw new InstanceSelectionError('INSTANCE_NOT_FOUND', `no running instance matches ${describeSelector(selector)} within ${timeout}ms; `
+        + (all.length ? `registered (a match must also be confirmed on its port):\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running'));
     }
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, Math.min(interval, left));
