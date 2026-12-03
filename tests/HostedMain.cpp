@@ -8,6 +8,23 @@
     --juce-gtkwebkitfork-child, and does so only for what it considers a
     standalone app. A test runner has no JUCEApplication, so it says it is one and
     serves the child itself.
+
+    On Linux, `--wvd-subreaper <deadline ms> <catch2 arguments...>` makes this
+    process a child subreaper that runs the tests named by the arguments in a
+    fresh copy of the binary (the workload). Every process the workload starts
+    stays below the subreaper however its parent dies, and on every way out (the
+    workload exits, crashes or overruns the deadline, the subreaper is told to
+    stop or its parent dies) the subreaper kills and reaps all of them, within a
+    bounded time. It exits with:
+      0    the workload passed and left nothing behind;
+      1-119 the workload's own failing exit code;
+      120  the workload died of a signal;
+      121  the deadline passed (the workload was killed);
+      122  the workload passed but left processes behind (killed);
+      123  the subreaper could not start;
+      124  something below it would not die within the kill deadline;
+      125  the subreaper was told to stop.
+    It uses no JUCE: nothing of the workload's GUI stack runs in it.
   ==============================================================================
 */
 
@@ -19,8 +36,152 @@
 extern "C" int juce_gtkWebkitMain (int argc, const char* const* argv);
 #endif
 
+#if JUCE_LINUX
+ #include <algorithm>
+ #include <cerrno>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <dirent.h>
+ #include <sys/prctl.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #include <vector>
+
+namespace
+{
+volatile std::sig_atomic_t stopRequested = 0;
+
+long long nowMs()
+{
+    timespec t {};
+    clock_gettime (CLOCK_MONOTONIC, &t);
+    return (long long) t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+void pauseMs (long ms)
+{
+    timespec t { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep (&t, nullptr);
+}
+
+struct Child { pid_t pid; char state; };
+
+/** This process's own children, zombies included, read from /proc. Until this
+    process reaps one, its pid cannot be reused, so it is safe to signal. */
+std::vector<Child> ownChildren()
+{
+    std::vector<Child> out;
+    if (auto* dir = opendir ("/proc"))
+    {
+        while (auto* entry = readdir (dir))
+        {
+            const auto pid = (pid_t) std::atoi (entry->d_name);
+            if (pid <= 0)
+                continue;
+            char path[64], buf[1024] = {};
+            std::snprintf (path, sizeof (path), "/proc/%d/stat", (int) pid);
+            if (auto* f = std::fopen (path, "r"))
+            {
+                const auto n = std::fread (buf, 1, sizeof (buf) - 1, f);
+                std::fclose (f);
+                buf[n] = 0;
+                char state = 0;
+                int ppid = 0;
+                if (const auto* close = std::strrchr (buf, ')'); close != nullptr
+                    && std::sscanf (close + 1, " %c %d", &state, &ppid) == 2 && ppid == (int) getpid())
+                    out.push_back ({ pid, state });
+            }
+        }
+        closedir (dir);
+    }
+    return out;
+}
+
+int runAsSubreaper (int argc, char* argv[])
+{
+    if (argc < 4)
+        return 123;
+    const long long deadline = nowMs() + std::atoll (argv[2]);
+
+    struct sigaction stop {};
+    stop.sa_handler = [] (int) { stopRequested = 1; };
+    sigemptyset (&stop.sa_mask);
+    for (auto sig : { SIGTERM, SIGINT, SIGHUP })
+        sigaction (sig, &stop, nullptr);
+
+    // Stop when the test that started this process dies.
+    if (prctl (PR_SET_CHILD_SUBREAPER, 1) != 0 || prctl (PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() == 1)
+        return 123;
+
+    std::vector<char*> workloadArgs { argv[0] };
+    workloadArgs.insert (workloadArgs.end(), argv + 3, argv + argc);
+    workloadArgs.push_back (nullptr);
+
+    const auto workload = fork();
+    if (workload < 0)
+        return 123;
+    if (workload == 0)
+    {
+        signal (SIGTERM, SIG_DFL);
+        signal (SIGINT, SIG_DFL);
+        signal (SIGHUP, SIG_DFL);
+        prctl (PR_SET_PDEATHSIG, 0);
+        execv ("/proc/self/exe", workloadArgs.data());
+        _exit (127);
+    }
+
+    // Wait for the workload, reaping the orphans that come here meanwhile.
+    int result = -1;
+    while (result < 0 && ! stopRequested && nowMs() < deadline)
+    {
+        int status = 0;
+        const auto p = waitpid (-1, &status, WNOHANG);
+        if (p == workload)
+            result = WIFEXITED (status) ? std::min (WEXITSTATUS (status), 119) : 120;
+        else if (p <= 0)
+            pauseMs (20);
+    }
+    if (result < 0)
+        result = stopRequested ? 125 : 121;
+
+    // Kill and reap everything still below, the workload too if it is still running.
+    // Only this process's own unreaped children are signalled (their pids cannot be
+    // reused before it reaps them), then reaped; as a subreaper it then adopts their
+    // orphans, which the next round signals. A zombie with live threads (its main
+    // thread exited) is signalled too: that ends the rest of its threads.
+    const auto killDeadline = nowMs() + 10000;
+    for (;;)
+    {
+        for (const auto& child : ownChildren())
+        {
+            if (child.state != 'Z' && result == 0)
+                result = 122;
+            kill (child.pid, SIGKILL);
+        }
+
+        int status = 0;
+        pid_t p;
+        while ((p = waitpid (-1, &status, WNOHANG)) > 0) {}
+        if (p < 0 && errno == ECHILD)
+            return result;
+        if (nowMs() >= killDeadline)
+            return 124;
+        pauseMs (20);
+    }
+}
+} // namespace
+#endif
+
 int main (int argc, char* argv[])
 {
+   #if JUCE_LINUX
+    if (argc >= 2 && std::strcmp (argv[1], "--wvd-subreaper") == 0)
+        return runAsSubreaper (argc, argv);
+   #endif
+
    #if JUCE_LINUX || JUCE_BSD
     if (argc >= 2 && juce::String (argv[1]) == "--juce-gtkwebkitfork-child")
         return juce_gtkWebkitMain (argc, argv);

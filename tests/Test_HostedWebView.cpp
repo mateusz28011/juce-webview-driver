@@ -32,6 +32,8 @@
 #if WEBVIEW_DRIVER_ENABLED
 
 #include <juce_webview_driver/detail/EvalCompletion.h>
+#include "EvalCompletionCorpus.h"
+#include "reference/EvalCompletion_afd313f.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -48,6 +50,10 @@
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
+#endif
+
+#if JUCE_LINUX
+extern char** environ;
 #endif
 
 using webview_driver::WebViewDriver;
@@ -128,14 +134,14 @@ std::set<pid_t> descendantsOf (pid_t root)
     return out;
 }
 
-// The start time in /proc/<pid>/stat (field 22): with the pid, it names one
-// process, so a pid reused since it was read is never taken for it.
+#if JUCE_BSD
 juce::String processStartTime (pid_t pid)
 {
     const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
     const auto fields = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
     return fields.size() > 19 ? fields[19] : juce::String();
 }
+#endif
 
 bool processExists (pid_t pid)
 {
@@ -158,7 +164,8 @@ pid_t webKitChild()
 }
 #endif
 
-enum class Evaluator { asConnected, webView2Style };
+// webView2StyleAfd313f: the same, through keepUndefined as of commit afd313f.
+enum class Evaluator { asConnected, webView2Style, webView2StyleAfd313f };
 
 class HostedPage : private juce::FocusChangeListener
 {
@@ -201,16 +208,18 @@ public:
         holder.setVisible (true);
 
         webview_driver::connect (*bridge, *browser, holder);
-        if (evaluator == Evaluator::webView2Style)
+        if (evaluator != Evaluator::asConnected)
         {
             // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
             // as connect() wires it), with every request it sends recorded.
-            bridge->setEvalFunction (webview_driver::detail::keepUndefined (
-                [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
-                {
-                    sentScripts.push_back (script);
-                    inner (script, std::move (cb));
-                }));
+            WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
+            {
+                sentScripts.push_back (script);
+                inner (script, std::move (cb));
+            };
+            bridge->setEvalFunction (evaluator == Evaluator::webView2Style
+                                         ? webview_driver::detail::keepUndefined (std::move (recorded))
+                                         : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
         }
 
         discovery = juce::File::getSpecialLocation (juce::File::tempDirectory)
@@ -526,12 +535,22 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
 {
     HostedPage page (plainPage(), Evaluator::webView2Style);
     OPEN_PAGE (page)
+    // The same scripts, in the same order, on a page of its own through the
+    // keepUndefined of commit afd313f: whatever it reports as undefined, the
+    // module's must too.
+    HostedPage reference (plainPage(), Evaluator::webView2StyleAfd313f);
+    OPEN_PAGE (reference)
 
-    const auto describe = [&page] (const juce::String& code)
+    const auto describe = [&page, &reference] (const juce::String& code)
     {
         const auto first = page.sentScripts.size();
         const auto result = page.describe (code);
         checkRanOnlyTheCode (page, first, code);
+        if (reference.describe (code) == "undefined")
+        {
+            INFO ("afd313f reported undefined for: " << code);
+            CHECK (result == "undefined");
+        }
         return result;
     };
 
@@ -613,6 +632,37 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     CHECK (describe ("calls += 1, void 0;\n--> an HTML-like comment") == "undefined");
     CHECK (describe ("calls += 1, void 0; /* a */\n  --> b <!-- c\n") == "undefined");
     CHECK (describe ("calls") == "11");
+
+    // A regular expression where a statement starts, with `;//` inside a literal:
+    // after a control-flow header, else, do, a label and a block. Each runs once.
+    const juce::String trap = "/\"/.test(\";//;//;//;//\")";
+    const juce::StringArray forms {
+                              "(() => { ++calls; if (true) " + trap + " })();",
+                              "(() => { ++calls; if (true) /'/; })(); /*\n*/ --> done",
+                              "(() => { ++calls; if (0) ; else " + trap + " })();",
+                              "(() => { ++calls; do " + trap + "; while (0) })();",
+                              "(() => { ++calls; for (const s of [1]) " + trap + " })();",
+                              "(() => { ++calls; l: " + trap + " })();",
+                              "(() => { ++calls; {} " + trap + " })();",
+                              // a slash the lexer reads the wrong way: one more request
+                              "(() => { ++calls; function f() {} " + trap + " })();" };
+    for (const auto& form : forms)
+    {
+        INFO (form);
+        const auto before = describe ("calls").getIntValue();
+        CHECK (describe (form) == "undefined");
+        CHECK (describe ("calls").getIntValue() == before + 1);
+    }
+
+    // The unit tests' corpus of statement scripts, on a real parser.
+    for (const auto& [code, expected] : eval_completion_corpus::statementScripts())
+    {
+        INFO (code);
+        describe (code);
+    }
+    CHECK (describe ("(() => { ++calls; function f() {} /\"/.test(\";//;//;//\") })(); // ;") == "undefined");
+    CHECK (describe ("(() => { ++calls; function f() {} /'/; })(), void \"/*\";\n--> done") == "undefined");
+    CHECK (describe ("(() => { ++calls; function f() {} /'/; })(), void \"/*\"; /*\n*/ --> done") == "undefined");
 
     // Declarations stay declarations of the page (a statement script runs as written).
     CHECK (describe ("var declaredVar = 1; void 0") == "null");
@@ -753,7 +803,170 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
    #endif
 }
 
-#if JUCE_LINUX || JUCE_BSD
+#if JUCE_LINUX
+// JUCE (9.0.6 too) sends "quit" down the child's pipe before reaping it; with the
+// child already dead that write raises SIGPIPE, which would end this run.
+struct IgnoreSigpipe
+{
+    struct sigaction old {};
+    IgnoreSigpipe()
+    {
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset (&ignore.sa_mask);
+        sigaction (SIGPIPE, &ignore, &old);
+    }
+    ~IgnoreSigpipe() { sigaction (SIGPIPE, &old, nullptr); }
+};
+
+// Runs the hidden case `tag` as the workload of a subreaper (see HostedMain.cpp)
+// and returns the subreaper's exit code, or -1 if it overran even its own
+// deadline. `pidFile` goes to the workload as WVD_SUBREAPER_PIDFILE.
+static int runUnderSubreaper (const char* tag, int deadlineMs, const juce::File& pidFile)
+{
+    auto self = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName().toStdString();
+    const auto deadline = std::to_string (deadlineMs);
+    std::vector<std::string> env { "WVD_SUBREAPER_PIDFILE=" + pidFile.getFullPathName().toStdString() };
+    for (auto** e = environ; *e != nullptr; ++e)
+        if (std::strncmp (*e, "WVD_SUBREAPER_PIDFILE=", 22) != 0)
+            env.emplace_back (*e);
+
+    // Nothing that allocates after fork.
+    std::vector<char*> argv { self.data(), const_cast<char*> ("--wvd-subreaper"), const_cast<char*> (deadline.c_str()), const_cast<char*> (tag), nullptr };
+    std::vector<char*> envp;
+    for (auto& e : env)
+        envp.push_back (e.data());
+    envp.push_back (nullptr);
+
+    const auto subreaper = fork();
+    if (subreaper < 0)
+        return -1;
+    if (subreaper == 0)
+    {
+        execve (argv[0], argv.data(), envp.data());
+        _exit (127);
+    }
+
+    // The subreaper ends itself and its tree by its deadline, plus at most 10 s of
+    // killing. If it does not, tell it to stop, and kill it as a last resort.
+    const auto waitFor = [subreaper] (int ms, int& status)
+    {
+        const auto until = juce::Time::getMillisecondCounter() + (juce::uint32) ms;
+        pid_t done = 0;
+        while ((done = waitpid (subreaper, &status, WNOHANG)) == 0 && juce::Time::getMillisecondCounter() < until)
+            juce::Thread::sleep (20);
+        return done == subreaper;
+    };
+
+    int status = 0;
+    if (waitFor (deadlineMs + 30000, status))
+        return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+
+    kill (subreaper, SIGTERM);
+    if (! waitFor (15000, status))
+    {
+        kill (subreaper, SIGKILL);
+        waitpid (subreaper, &status, 0);
+    }
+    return -1;
+}
+
+// Starts a process below this one that waits until it is killed, and writes its
+// pid to the file named by WVD_SUBREAPER_PIDFILE.
+static void startSleeper()
+{
+    const auto pid = fork();
+    if (pid == 0)
+        for (;;)
+            pause();
+    REQUIRE (pid > 0);
+    REQUIRE (juce::File (juce::SystemStats::getEnvironmentVariable ("WVD_SUBREAPER_PIDFILE", {})).replaceWithText (juce::String (pid)));
+}
+
+// Runs as the workload of a subreaper (see the case below), so every process the
+// page starts stays below the subreaper however its parent dies; whatever is
+// still alive when this case ends is a leak, which the subreaper kills and reports.
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page, as a subreaper's workload",
+           "[.hosted_teardown_in_subreaper]")
+{
+    const IgnoreSigpipe ignoreSigpipe;
+
+    std::set<pid_t> tree;
+    {
+        HostedPage page (plainPage(), Evaluator::asConnected);
+        OPEN_PAGE (page)
+        CHECK (page.describe ("1 + 1") == "2");
+
+        const auto child = webKitChild();
+        REQUIRE (child != 0);
+        tree = descendantsOf (getpid());
+        REQUIRE (tree.count (child) == 1);
+
+        // The child dies without a goodbye, as when it crashes or a CI job is cancelled.
+        REQUIRE (kill (child, SIGKILL) == 0);
+    } // the page is torn down here; JUCE must not hang on the signalled child
+
+    // Orphans go to the subreaper, which reaps them.
+    std::set<pid_t> left;
+    pumpUntil ([&]
+    {
+        left = descendantsOf (getpid());
+        for (auto pid : tree)
+            if (processExists (pid))
+                left.insert (pid);
+        return left.empty();
+    }, 15000);
+
+    juce::StringArray names;
+    for (auto pid : left)
+        names.add (juce::String (pid) + " " + juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().replaceCharacter ('\0', ' '));
+    INFO (names.joinIntoString ("; "));
+    CHECK (left.empty());
+}
+
+TEST_CASE ("A subreaper workload that crashes, leaving a process behind", "[.subreaper_crash]")
+{
+    startSleeper();
+    raise (SIGKILL);
+}
+
+TEST_CASE ("A subreaper workload that hangs, with a process below it", "[.subreaper_hang]")
+{
+    startSleeper();
+    for (;;)
+        pause();
+}
+
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
+           "[hosted][teardown]")
+{
+    // The case runs as the workload of a subreaper (exit code 0: it passed and
+    // nothing outlived it); this process stays as it was.
+    CHECK (runUnderSubreaper ("[.hosted_teardown_in_subreaper]", 120000, {}) == 0);
+}
+
+TEST_CASE ("The teardown subreaper kills and reaps all a crashing or hanging workload leaves",
+           "[hosted][teardown]")
+{
+    struct Workload { const char* tag; int deadlineMs, exitCode; };
+    for (const auto& w : { Workload { "[.subreaper_crash]", 60000, 120 },  // died of a signal
+                           Workload { "[.subreaper_hang]",  8000,  121 } }) // overran the deadline
+    {
+        INFO (w.tag);
+        const auto pidFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                 .getChildFile ("wvd_subreaper_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)));
+        CHECK (runUnderSubreaper (w.tag, w.deadlineMs, pidFile) == w.exitCode);
+        const auto sleeper = (pid_t) pidFile.loadFileAsString().getIntValue();
+        pidFile.deleteFile();
+        REQUIRE (sleeper > 0);
+        CHECK_FALSE (processExists (sleeper));
+    }
+}
+#endif
+
+#if JUCE_BSD
+// No child subreaper here: the processes recorded before the kill are checked by
+// their start time.
 TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
            "[hosted][teardown]")
 {

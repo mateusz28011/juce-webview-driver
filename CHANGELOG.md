@@ -149,9 +149,9 @@ commit comparisons are available from the linked GitHub Releases.
   `'unsafe-eval'`. A script of several statements or a
   declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
   host now runs evals one at a time: a plain expression takes one WebView2
-  `ExecuteScript` call, a statement script up to seven. A call unanswered for
+  `ExecuteScript` call, a statement script up to nine. A call unanswered for
   30 s fails its eval and the evals queued behind it, and later evals run as
-  usual.
+  usual. See [Known limits on Windows](docs/api.md#known-limits-on-windows-webview2).
 
 ## [0.8.1] - 2026-10-13
 
