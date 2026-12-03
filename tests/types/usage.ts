@@ -10,6 +10,9 @@ import {
   type NetworkEventData,
   type Page,
   type RenderPerfResult,
+  type EvaluateAsyncOptions,
+  type FetchResourceOptions,
+  type ResourceBodyType,
 } from 'juce-webview-driver';
 import {
   CLIENT_PROTOCOL_VERSION,
@@ -75,3 +78,16 @@ async function selectInstance(): Promise<void> {
   void [port, pid, raised];
 }
 void selectInstance;
+
+// Promise-valued evaluation and ResourceProvider reads.
+async function asyncReads(page: Page): Promise<void> {
+  const n: number = await page.evaluateAsync<number>('Promise.resolve(1)', { timeout: 2000 });
+  const text: string = await page.fetchResource('state.txt');
+  const json: { rows: number } = await page.fetchResource<{ rows: number }>('state.json', { as: 'json', baseUrl: 'http://127.0.0.1:5173/' });
+  const bytes: Uint8Array = await page.fetchResource('meter.bin', { as: 'bytes', timeout: 5000 });
+  const opts: FetchResourceOptions = { as: 'text' };
+  const asyncOpts: EvaluateAsyncOptions = { timeout: 1 };
+  const kind: ResourceBodyType = 'bytes';
+  void [n, text, json, bytes, opts, asyncOpts, kind];
+}
+void asyncReads;

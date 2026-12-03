@@ -1609,3 +1609,144 @@ test('getByTestId quotes the id as a CSS string; press derives KeyboardEvent.cod
     }
   } finally { server.close(); }
 });
+
+// ---- evaluateAsync / fetchResource ----------------------------------------------
+// The mock plays the page side of the async slot: asyncStart registers the
+// promise, asyncPoll reports 0 pending / 1 resolved / 2 rejected / -1 gone, and the
+// value comes back through eval_big (asyncValue: '' for undefined, else JSON text).
+function asyncMock({ polls = [1], value = '""', error = 'Error: boom', onPoll } = {}) {
+  const seen = { starts: [], polls: 0, frees: 0, errors: 0 };
+  const onEval = (code, state) => {
+    if (code.includes('window.__wvd =')) return 'ok';
+    if (code.includes('__wvd.asyncStart(')) { seen.starts.push(code); return 1; }
+    if (code.includes('__wvd.asyncPoll(')) {
+      if (onPoll) { const r = onPoll(seen.polls, state); seen.polls++; return r; }
+      return polls[Math.min(seen.polls++, polls.length - 1)];
+    }
+    if (code.includes('__wvd.asyncError(')) { seen.errors++; return error; }
+    if (code.includes('__wvd.asyncFree(')) { seen.frees++; return 1; }
+    return 'ok';
+  };
+  const onEvalBig = (code) => (code.includes('__wvd.asyncValue(') ? value : '');
+  return { seen, onEval, onEvalBig };
+}
+
+test('evaluateAsync waits for the promise and returns its JSON value', async () => {
+  const m = asyncMock({ polls: [0, 0, 1], value: '{"a":[1,2]}' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    assert.deepEqual(await page.evaluateAsync('fetch("x").then((r) => r.json())'), { a: [1, 2] });
+    assert.equal(m.seen.polls, 3, 'polled until settled');
+    assert.ok(m.seen.starts[0].includes('() => (\nfetch("x").then((r) => r.json())\n)'), 'expression wrapped verbatim in a thunk');
+    assert.equal(m.seen.frees, 1, 'the page-side slot is freed');
+  } finally { server.close(); }
+});
+
+test('evaluateAsync resolves undefined for a value JSON cannot carry', async () => {
+  const m = asyncMock({ value: '' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.evaluateAsync('Promise.resolve()'), undefined);
+  } finally { server.close(); }
+});
+
+test('evaluateAsync rejects with the page-side rejection', async () => {
+  const m = asyncMock({ polls: [0, 2], error: 'TypeError: nope' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.evaluateAsync('Promise.reject(new TypeError("nope"))'), /promise rejected: TypeError: nope/);
+    assert.equal(m.seen.frees, 1);
+  } finally { server.close(); }
+});
+
+test('evaluateAsync is bounded by its timeout and frees the slot', async () => {
+  const m = asyncMock({ polls: [0] });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    const t0 = Date.now();
+    await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 150 }), /timed out after 150ms/);
+    assert.ok(Date.now() - t0 < 1000, 'gave up near the timeout');
+    assert.equal(m.seen.frees, 1);
+  } finally { server.close(); }
+});
+
+test('evaluateAsync fails fast when a reload drops the pending promise', async () => {
+  const m = asyncMock({ polls: [0, -1] });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 5000 }), /page reloaded before the promise settled/);
+  } finally { server.close(); }
+});
+
+test('evaluateAsync rejects when the connection drops while waiting', async () => {
+  const m = asyncMock({ onPoll: (n, state) => { if (n >= 1) { for (const s of state.sockets) s.destroy(); return HANG; } return 0; } });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 5000 }), /connection closed/);
+  } finally { server.close(); }
+});
+
+test('evaluate (raw) is unchanged: no async slot is involved', async () => {
+  const m = asyncMock();
+  const { server, port } = await startMock({ onEval: (c, s) => (c === '1+1' ? 2 : m.onEval(c, s)) });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.evaluate('1+1'), 2);
+    assert.equal(m.seen.starts.length, 0);
+  } finally { server.close(); }
+});
+
+test('fetchResource resolves the path against the JUCE ResourceProvider root of the host platform', async () => {
+  for (const [platform, root] of [['mac', 'juce://juce.backend/'], ['linux', 'juce://juce.backend/'], ['windows', 'https://juce.backend/']]) {
+    const m = asyncMock({ value: '"hello"' });
+    const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig, hello: { platform } });
+    try {
+      const page = await openPage(port);
+      assert.equal(await page.fetchResource('data/state.txt'), 'hello');
+      assert.ok(m.seen.starts[0].includes(JSON.stringify(root + 'data/state.txt')), `${platform}: ${m.seen.starts[0].slice(0, 300)}`);
+      assert.ok(m.seen.starts[0].includes('"text"'), 'as defaults to text');
+    } finally { server.close(); }
+  }
+});
+
+test('fetchResource honours baseUrl and absolute URLs, and parses json', async () => {
+  const m = asyncMock({ value: '{"rows":3}' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    assert.deepEqual(await page.fetchResource('/api/state.json', { as: 'json', baseUrl: 'http://127.0.0.1:5173/app/' }), { rows: 3 });
+    assert.ok(m.seen.starts[0].includes('"http://127.0.0.1:5173/api/state.json"'));
+    assert.ok(m.seen.starts[0].includes('"json"'));
+    await page.fetchResource('https://juce.backend/x.bin', { as: 'json' });
+    assert.ok(m.seen.starts[1].includes('"https://juce.backend/x.bin"'), 'an absolute URL is used as is');
+  } finally { server.close(); }
+});
+
+test('fetchResource as bytes decodes the page-side base64 into a Uint8Array', async () => {
+  const bytes = Uint8Array.from([0, 1, 2, 250, 255]);
+  const m = asyncMock({ value: JSON.stringify(Buffer.from(bytes).toString('base64')) });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    const out = await page.fetchResource('meter.bin', { as: 'bytes' });
+    assert.ok(out instanceof Uint8Array);
+    assert.deepEqual([...out], [...bytes]);
+  } finally { server.close(); }
+});
+
+test('fetchResource needs a baseUrl when the platform root is unknown, and a known `as`', async () => {
+  const m = asyncMock();
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig, hello: { platform: 'other' } });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.fetchResource('x.json'), /pass \{ baseUrl \}/);
+    await assert.rejects(() => page.fetchResource('x', { as: 'blob', baseUrl: 'http://h/' }), /as must be 'text', 'json' or 'bytes'/);
+    assert.equal(m.seen.starts.length, 0);
+  } finally { server.close(); }
+});
