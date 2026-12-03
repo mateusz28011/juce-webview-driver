@@ -394,6 +394,51 @@ test('without :modal, no probe of a clipped modeless dialog\'s button reports th
   assert.equal(W.hitAt(d.dialog).top, d.dialog);
 });
 
+test('without :modal, a modeless dialog\'s button with a 4 px strip inside the clipping box is hit in that strip', () => {
+  // show(): drawn in the box, which clips it at y 100; only y 96..100 of the
+  // button shows. Probes from the clipped geometry find it there; elsewhere
+  // they find the body, an ancestor outside the dialog, which is no hit.
+  const d = dialogWithoutModal({ dialogRect: { x: 0, y: 20, w: 200, h: 120 }, position: 'absolute',
+    buttonRect: { x: 10, y: 96, w: 50, h: 40 }, drawn: (x, y) => x < 200 && y < 100 });
+  const W = installHelpers({ elementFromPoint: d.elementFromPoint, viewport: { w: 800, h: 600 } });
+  const hit = W.hitAt(d.button);
+  assert.ok(hit, 'hittable in the strip');
+  assert.equal(hit.top, d.button);
+  assert.ok(hit.y >= 96 && hit.y < 100, `in the strip: ${hit.y}`);
+  assert.equal(W.stateAt(d.button).hit, true);
+  assert.equal(W.revealAt(d.button), false, 'hittable as it is: nothing to scroll');
+  assert.ok(W.hitAt(d.button, { x: 5, y: 2 }), 'a positioned point in the strip');
+  assert.equal(W.hitAt(d.button, { x: 5, y: 10 }), null, 'a positioned point below it is not');
+});
+
+test('without :modal, slotted content of a modeless dialog in a shadow root never takes its shadow host as a hit', () => {
+  // The host's shadow root holds a clipping, transformed frame with an open
+  // modeless dialog whose <slot> shows the host's light-DOM button. The frame
+  // hides the button: under it is the host, an ancestor outside the dialog in
+  // the flat tree (button -> slot -> dialog -> frame -> host), though in the
+  // DOM the button is the host's own child.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const host = el({ tag: 'X-PANEL', rect: { x: 0, y: 0, w: 800, h: 600 }, parentNode: body });
+  const shadowRoot = { nodeType: 11, host };
+  const frame = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: shadowRoot, style: { overflowX: 'hidden', overflowY: 'hidden', transform: 'translateZ(0)' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 200, h: 160 }, parentNode: frame, open: true, matches: noModal, style: { position: 'absolute' } });
+  const slot = el({ tag: 'SLOT', rect: { x: 0, y: 0, w: 0, h: 0 }, parentNode: dialog, style: { display: 'contents' } });
+  const buttonRect = { x: 10, y: 110, w: 50, h: 20 };
+  const button = el({ tag: 'BUTTON', rect: buttonRect, parentNode: host, assignedSlot: slot });
+  host.contains = (o) => o === host || o === button;
+  body.contains = (o) => o === body || o === host || o === button;
+  const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+  const efp = (x, y) => (inside(buttonRect, x, y) && y < 100 ? button : inside(dialog.getBoundingClientRect(), x, y) && x < 200 && y < 100 ? dialog : host);
+  const W = installHelpers({ body, elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.hitAt(button), null, 'a default click finds only the host: no hit');
+  assert.equal(W.hitAt(button, { x: 5, y: 5 }), null, 'nor a positioned one');
+  assert.equal(W.stateAt(button).hit, false);
+  buttonRect.y = 40; // inside the frame: drawn, hit
+  assert.equal(W.hitAt(button).top, button);
+  assert.equal(W.hitAt(button, { x: 5, y: 5 }).top, button);
+});
+
 test('without :modal, a fixed child of a modeless dialog is hit where it is drawn outside the box', () => {
   const d = dialogWithoutModal({ dialogRect: { x: 0, y: 20, w: 200, h: 60 }, position: 'absolute',
     buttonRect: { x: 300, y: 300, w: 50, h: 20 }, buttonStyle: { position: 'fixed' }, drawn: (x, y) => (x < 200 && y < 100) || x >= 300 });

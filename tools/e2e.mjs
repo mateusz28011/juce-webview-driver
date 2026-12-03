@@ -205,7 +205,9 @@ export const PAGE_HELPERS = `(() => {
     if (owns(el, n)) return true;
     if (!owns(n, el)) return false;
     // n is an ancestor: not one outside a dialog only assumed to be top layer.
-    for (var x = el; x && x !== n; x = x.parentNode || x.host) if (unproven(x)) return false;
+    // The walk follows the flat tree, as clipping does: slotted content is
+    // inside the dialog its slot is in, not inside its shadow host's parent.
+    for (var x = el; x && x !== n; x = flatParent(x)) if (unproven(x)) return false;
     return true;
   };
   // Is n in the top layer (a modal <dialog>, an open popover, the fullscreen
@@ -215,9 +217,10 @@ export const PAGE_HELPERS = `(() => {
   // An engine with modal dialogs but no :modal cannot tell a modal dialog from
   // a modeless one: there every open <dialog> counts (see unproven), so a modal
   // one is never clipped by its ancestors. A modeless one is then probed where
-  // its ancestors may hide it; the hit-test there finds what is really on top,
-  // and an ancestor outside such a dialog never counts as a hit (see reaches),
-  // so no event lands on the box that clips it.
+  // its ancestors may hide it, and also where they show it (hitAt probes the
+  // geometry clipped as if it were not top layer as well); the hit-test there
+  // finds what is really on top, and an ancestor outside such a dialog never
+  // counts as a hit (see reaches), so no event lands on the box that clips it.
   var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
   var openDialog = function (n) { return /^dialog$/i.test(n.tagName || '') && !!n.open; };
   var unproven = function (n) {
@@ -384,11 +387,21 @@ export const PAGE_HELPERS = `(() => {
   // absolute box until a positioned one or such an ancestor. The walk ends at
   // a top-layer element: nothing above it clips it, and a fixed one stays put
   // when the window scrolls, whatever its ancestors' transforms.
-  var clippers = function (el) {
+  // through: walk on past an open dialog only assumed to be top layer (see
+  // unproven), as past any other box. out.unproven: the walk ended at one.
+  var clippers = function (el, through) {
     var de = document.documentElement, out = [];
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
-    if (topLayer(el)) { out.fixed = mode === 'fixed'; return out; }
+    var ends = function (n) {
+      if (!topLayer(n)) return false;
+      var assumed = unproven(n);
+      if (through && assumed) return false;
+      out.fixed = mode === 'fixed';
+      out.unproven = assumed;
+      return true;
+    };
+    if (ends(el)) return out;
     // The root element's overflow always applies to the viewport (clipped above).
     // So does the body's, unless the root's own overflow is not visible: then the
     // body is a scroll container of its own and clips like any other.
@@ -408,7 +421,7 @@ export const PAGE_HELPERS = `(() => {
         if (cs.position === 'absolute') mode = 'abs';
         else if (cs.position === 'fixed') mode = 'fixed';
       }
-      if (topLayer(p)) { out.fixed = mode === 'fixed'; return out; }
+      if (ends(p)) return out;
     }
     // The walk stops at a body whose overflow belongs to the viewport, or at the
     // root: neither clips here, but either can still be the containing block of
@@ -429,12 +442,13 @@ export const PAGE_HELPERS = `(() => {
   // Axis-aligned: the bounds of a container's scrollport as drawn (mirrored and
   // quarter-turned ones included). A rotated or skewed one clips this rect by
   // those bounds only when it clips both axes; inClips() is the exact test.
-  var visibleRect = W.visibleRect = function (el) {
+  // through: see clippers.
+  var visibleRect = W.visibleRect = function (el, through) {
     var vp = viewportSize();
     var r = el.getBoundingClientRect();
     var v = { l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height };
     if (vp.w && vp.h) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vp.w); v.b = Math.min(v.b, vp.h); }
-    var cl = clippers(el);
+    var cl = clippers(el, through);
     for (var i = 0; i < cl.length; i++) {
       var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
       var xs = [], ys = [], cs = [[bx.l, bx.t], [bx.r, bx.t], [bx.l, bx.b], [bx.r, bx.b]];
@@ -482,6 +496,41 @@ export const PAGE_HELPERS = `(() => {
     var q2 = at();
     if (q2.x === q.x && q2.y === q.y && typeof window.scrollTo === 'function') window.scrollTo(sx0, sy0);
   };
+  // The points hitAt probes without a position, in order, for el's box bb,
+  // the visible bounds v and the clippers cl (see hitAt).
+  var probePoints = function (bb, v, cl) {
+    var w = v.r - v.l, h = v.b - v.t;
+    if (!(w > 0 && h > 0)) return [];
+    // The centre and the quarter points of the visible bounds first, in this
+    // order. A rotated or skewed scroll container shows a polygon, not a
+    // rect: a probe outside it is skipped, and when one was (or a clipper cut
+    // into the rect), a grid over the bounds follows. Then the centre and
+    // quarter points of the whole box (0.8.x probed those) where they are
+    // visible. Last, the visible polygon's centre and the points halfway from
+    // there to each vertex, so even a small visible corner between the grid
+    // points is probed.
+    // The first probe where el or a descendant is topmost wins: every point
+    // the visible-bounds probes alone would reach comes first, in the same
+    // order. An ancestor on top (see reaches) is kept only as a fallback, for
+    // when no probe reaches el itself: an ancestor's overlay over part of a
+    // button must not take the click from the button.
+    var quarters = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+    var pts = quarters.map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
+    var skipped = pts.some(function (p) { return !inClips(cl, p[0], p[1]); });
+    var poly = clipPolygon(v, cl), n = poly.length;
+    if (skipped || poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
+    quarters.forEach(function (f) {
+      var bx = bb.left + bb.width * f[0], by = bb.top + bb.height * f[1];
+      if (bx >= v.l && bx < v.r && by >= v.t && by < v.b) pts.push([bx, by]);
+    });
+    if (n >= 3) {
+      var cx = 0, cy = 0;
+      for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
+      pts.push([cx, cy]);
+      for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
+    }
+    return pts;
+  };
   // Hit-test several points across the VISIBLE part of the element box, not just
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
   // focus ring) a thin occluder over the centre pixel would otherwise read as
@@ -510,41 +559,19 @@ export const PAGE_HELPERS = `(() => {
         var at = document.elementFromPoint(px, py);
         return at && reaches(el, at) ? { x: px, y: py, top: at } : null;
       }
-      var w = v.r - v.l, h = v.b - v.t;
-      if (!(w > 0 && h > 0)) return null;
-      // The centre and the quarter points of the visible bounds first, in this
-      // order. A rotated or skewed scroll container shows a polygon, not a
-      // rect: a probe outside it is skipped, and when one was (or a clipper cut
-      // into the rect), a grid over the bounds follows. Then the centre and
-      // quarter points of the whole box (0.8.x probed those) where they are
-      // visible. Last, the visible polygon's centre and the points halfway from
-      // there to each vertex, so even a small visible corner between the grid
-      // points is probed.
-      // The first probe where el or a descendant is topmost wins: every point
-      // the visible-bounds probes alone would reach comes first, in the same
-      // order. An ancestor on top (see reaches) is kept only as a fallback, for
-      // when no probe reaches el itself: an ancestor's overlay over part of a
-      // button must not take the click from the button.
-      var quarters = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
-      var pts = quarters.map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
-      var skipped = pts.some(function (p) { return !inClips(cl, p[0], p[1]); });
-      var poly = clipPolygon(v, cl), n = poly.length;
-      if (skipped || poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
-      var bb = el.getBoundingClientRect();
-      quarters.forEach(function (f) {
-        var bx = bb.left + bb.width * f[0], by = bb.top + bb.height * f[1];
-        if (bx >= v.l && bx < v.r && by >= v.t && by < v.b) pts.push([bx, by]);
+      // On an engine without :modal, a dialog only assumed to be top layer
+      // may be a modeless one its ancestors clip: its visible part is then
+      // probed too, after the probes that take it for top layer.
+      var geoms = [{ v: v, cl: cl }];
+      if (cl.unproven) geoms.push({ v: visibleRect(el, true), cl: clippers(el, true) });
+      var bb = el.getBoundingClientRect(), probes = [];
+      geoms.forEach(function (g) {
+        probePoints(bb, g.v, g.cl).forEach(function (p) { probes.push([p[0], p[1], g.cl]); });
       });
-      if (n >= 3) {
-        var cx = 0, cy = 0;
-        for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
-        pts.push([cx, cy]);
-        for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
-      }
       var fallback = null;
-      for (var i = 0; i < pts.length; i++) {
-        var x = pts[i][0], y = pts[i][1];
-        if (!inClips(cl, x, y)) continue;
+      for (var i = 0; i < probes.length; i++) {
+        var x = probes[i][0], y = probes[i][1];
+        if (!inClips(probes[i][2], x, y)) continue;
         var top = document.elementFromPoint(x, y);
         if (!top) continue;
         if (owns(el, top)) return { x: x, y: y, top: top };

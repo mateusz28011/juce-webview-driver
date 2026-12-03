@@ -504,7 +504,12 @@ Files topLayerPage()
 //   it) 100 px to the right: hidden by the frame;
 // - #mless2: modeless, in #frame2 (overflow hidden, no transform: no containing
 //   block for a fixed box), its fixed child button drawn at (300, 200);
-// - #strip: modal, at x -196: only a 4 px strip of it and its button shows.
+// - #strip: modal, at x -196: only a 4 px strip of it and its button shows;
+// - #mless3: modeless, in #frame3 (like #frame), its target #in-mless3 with
+//   only its top 4 px inside the frame;
+// - #sdlg: modeless, in a frame like #frame in the shadow root of #shost, a
+//   box drawn under it; the dialog's <slot> shows the host's own child
+//   #in-slot outside the frame, so only the host is under it.
 Files noModalPage()
 {
     return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd no :modal fixture</title><style>"
@@ -517,11 +522,22 @@ Files noModalPage()
                               "#fixed-child { position: fixed; left: 300px; top: 200px; width: 80px; height: 30px; }"
                               "#strip { position: fixed; left: -196px; top: 300px; width: 200px; height: 60px; }"
                               "#in-strip { margin: 0; width: 200px; height: 40px; }"
+                              "#frame3 { position: absolute; left: 0; top: 80px; width: 60px; height: 20px; overflow: hidden; transform: translate(0, 0); }"
+                              "#mless3 { position: absolute; inset: 0 auto auto 0; }"
+                              "#in-mless3 { margin-top: 16px; width: 60px; height: 30px; }"
+                              "#shost { position: absolute; left: 0; top: 120px; width: 400px; height: 100px; }"
+                              "#in-slot { margin-left: 100px; width: 120px; height: 30px; }"
                               "</style></head><body>"
                               "<div id=\"frame\"><dialog id=\"mless\"><div id=\"in-mless\">hidden</div></dialog></div>"
                               "<div id=\"frame2\"><dialog id=\"mless2\"><button id=\"fixed-child\">fixed</button></dialog></div>"
                               "<dialog id=\"strip\"><button id=\"in-strip\">strip</button></dialog>"
-                              "<script>(function () { var m = Element.prototype.matches;"
+                              "<div id=\"frame3\"><dialog id=\"mless3\"><div id=\"in-mless3\">strip</div></dialog></div>"
+                              "<div id=\"shost\"><div id=\"in-slot\">slotted</div></div>"
+                              "<script>document.getElementById('shost').attachShadow({ mode: 'open' }).innerHTML ="
+                              " '<div style=\"position: absolute; left: 0; top: 0; width: 60px; height: 20px; overflow: hidden; transform: translate(0, 0)\">'"
+                              " + '<dialog id=\"sdlg\" style=\"margin: 0; padding: 0; border: 0; width: 160px; height: 80px; position: absolute; inset: 0 auto auto 0\">'"
+                              " + '<slot></slot></dialog></div>';\n"
+                              "(function () { var m = Element.prototype.matches;"
                               " Element.prototype.matches = function (s) {"
                               " if (s === ':modal' || s === ':popover-open') throw new SyntaxError(s); return m.call(this, s); }; })();"
                               "window.clicks = [];"
@@ -1143,6 +1159,28 @@ TEST_CASE ("Without :modal, the client clicks only what is drawn: a hidden model
     const auto strip = result.getProperty ("strip", {});
     CHECK ((bool) strip.getProperty ("hit", false));
     CHECK (juce::JSON::toString (strip.getProperty ("clicks", {}), true) == "[\"in-strip\"]");
+
+    // A modeless dialog's target with 4 px inside the box that clips it: hit
+    // there, with and without a position.
+    for (const auto* key : { "strip4", "strip4At" })
+    {
+        INFO (key);
+        const auto strip4 = result.getProperty (key, {});
+        CHECK ((bool) strip4.getProperty ("hit", false));
+        CHECK (juce::JSON::toString (strip4.getProperty ("clicks", {}), true) == "[\"in-mless3\"]");
+    }
+
+    // Slotted into a modeless dialog whose box hides it: only the shadow host,
+    // outside the dialog in the flat tree, is under it. No event, with or
+    // without a position.
+    for (const auto* key : { "slotted", "slottedAt" })
+    {
+        INFO (key);
+        const auto slotted = result.getProperty (key, {});
+        CHECK_FALSE ((bool) slotted.getProperty ("hit", true));
+        CHECK (slotted.getProperty ("result", {}).toString() != "clicked");
+        CHECK (juce::JSON::toString (slotted.getProperty ("clicks", {}), true) == "[]");
+    }
     CHECK_FALSE (page.tookFocus());
    #endif
 }
