@@ -17,7 +17,8 @@ commit comparisons are available from the linked GitHub Releases.
   record's port and token together, and fails when the token is refused or the
   host on that port does not report the record's pid. `connect()` without
   `instance` is unchanged.
-- The `hello` reply carries the host process id (`pid`; `page.caps.pid`).
+- The `hello` reply carries the host process id (`pid`; `page.caps.pid`; the CLI
+  `hello` prints it).
 - `page.activate()` and `connect({ activateHost: true })` bring the host to the
   front by that pid on macOS, so the right copy of an app that runs twice is
   raised. `$WEBVIEW_DRIVER_OSASCRIPT` swaps the `osascript` binary it runs, for
