@@ -23,6 +23,10 @@ export interface Discovery {
   processName?: string;
   startedAt?: string;
   label?: string;
+  /** Random per bridge start, so two bridges of one process on the same port
+   *  (one editor closed, another took its port) are told apart. Absent on
+   *  hosts whose module predates it. */
+  instanceId?: string;
   [key: string]: unknown;
 }
 
@@ -143,9 +147,13 @@ const wellFormed = (r: InstanceRecord): boolean =>
 const PROBE_TIMEOUT_MS = 1000;
 const PROBE_MIN_MS = 100;
 
+/** The record's `instanceId`, or null when it has none (an older host). */
+const recordInstanceId = (r: Discovery): string | null =>
+  typeof r.instanceId === 'string' && r.instanceId ? r.instanceId : null;
+
 /** Confirm a record against the bridge listening on its port: authenticate with
  *  the record's token (when it has one) and require the `hello` reply to report
- *  the record's pid. Resolves false on any failure: refused connection, rejected
+ *  the record's pid, and its `instanceId` when the record has one. Resolves false on any failure: refused connection, rejected
  *  token, a host too old to report its pid, or another process on the port.
  *  An abort ends it at once, closing its socket. */
 function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSignal, host = '127.0.0.1'): Promise<boolean> {
@@ -168,7 +176,8 @@ function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSigna
         if (m.ok !== true) return finish(false);
         sock.write(JSON.stringify({ id: 2, op: 'hello' }) + '\n');
       } else if (m.id === 2) {
-        finish(parseHello(m)?.pid === r.pid);
+        const caps = parseHello(m), id = recordInstanceId(r);
+        finish(!!caps && caps.pid === r.pid && (id === null || caps.instanceId === id));
       }
     });
     sock.on('connect', () => {
@@ -183,7 +192,10 @@ function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSigna
  *  to appear. Resolves with ONE discovery record (port and token together).
  *
  *  - A record counts only once it is confirmed: it names a live pid, and the
- *    bridge on its port accepts its token and reports that same pid in `hello`.
+ *    bridge on its port accepts its token and reports that same pid in `hello`
+ *    (and the record's `instanceId`, when the record carries one: a bridge
+ *    without a token accepts any, so the pid alone cannot tell a later editor
+ *    of the same process on the same port from the one that was selected).
  *    So a stale file, a reused port or pid, and a host whose module predates the
  *    `hello` pid are never selected. The legacy single file is not consulted.
  *  - An explicit selector that matches more than one instance rejects at once
@@ -213,7 +225,9 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
     if (selector.processName !== undefined && !textMatches(selector.processName, r.processName)) return false;
     if (selector.startedAt !== undefined && r.startedAt !== selector.startedAt) return false;
     if (after !== null) {
-      const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN;
+      // A module older than the locale-independent format wrote the seconds
+      // with the host's decimal separator, which can be a comma.
+      const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt.replace(/(:\d{2}),(\d)/, '$1.$2')) : NaN;
       if (!(t >= after)) return false;
     }
     return true;
@@ -290,6 +304,9 @@ export interface BridgeCapabilities {
   /** The host process id, from the authenticated `hello` reply. Absent on hosts
    *  built against a module older than the release that started reporting it. */
   pid?: number;
+  /** The bridge's per-start random id (as in its discovery record). Absent on
+   *  hosts built against a module older than the release that started reporting it. */
+  instanceId?: string;
 }
 
 /** Stable machine-readable codes for op-reply errors (`{ok:false, error:{code,message}}`).
@@ -362,6 +379,7 @@ export function parseHello(reply: Record<string, unknown> | null | undefined): B
     authRequired: reply.authRequired === true,
     ...(typeof reply.moduleVersion === 'string' ? { moduleVersion: reply.moduleVersion } : {}),
     ...(typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0 ? { pid: reply.pid } : {}),
+    ...(typeof reply.instanceId === 'string' && reply.instanceId ? { instanceId: reply.instanceId } : {}),
   };
 }
 

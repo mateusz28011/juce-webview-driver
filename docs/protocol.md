@@ -2,7 +2,7 @@
 
 The full contract between the host module and any client (the bundled ones or
 your own). Consumed by third parties — changes are additive only; breaking
-changes bump `protocolVersion` (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+changes bump `protocolVersion` (see [CONTRIBUTING.md](https://github.com/mateusz28011/juce-webview-driver/blob/main/CONTRIBUTING.md)).
 
 ## Discovery & auth
 
@@ -11,10 +11,14 @@ writes the discovery record to **`~/.juce_webview_driver.json`** (deleted on
 stop), `0600` so the plaintext token stays owner-only. It also registers a
 per-instance file **`~/.juce_webview_driver.d/<port>.json`**, so several hosts (e.g.
 multiple plugin instances in a DAW) don't clobber each other in the single legacy
-file. The record is `{port, token, pid, processName, startedAt, label?}`: beyond the
+file. The record is `{port, token, pid, processName, startedAt, instanceId, label?}`: beyond the
 `port`/`token` needed to connect, it carries identity so a user can tell several
 copies of the same plugin apart — `pid`/`processName`/`startedAt` are module-derived,
-`label` is whatever the embedder passed to `setInstanceLabel()`. The client enumerates
+`label` is whatever the embedder passed to `setInstanceLabel()`. `instanceId` is 32 random
+hex characters drawn at each `start()`, so a later bridge of the same process on the
+same port (another editor) can be told from the one a client selected, even when it
+runs without a token. `startedAt` is ISO-8601 with milliseconds and a `.` whatever the
+host's C locale (modules before it could write a decimal comma). The client enumerates
 that directory and picks the requested `--port` (or the lowest), falling back to the
 legacy file for an older single-instance host; `juce-webview-driver instances` prints the full
 list without connecting. The client reads it automatically — no need to know the port. A random
@@ -54,7 +58,7 @@ rule above). A client that sends its requests and then half-closes its side (e.g
 | `{"id","op":"shot_stream","dir"?,"fps"?,"durationMs"?,"rect"?}` | `{"id","op":"shot_stream","ok",dir,count,"warning"?,"error"?}` — frame-rate capture: writes one PNG per frame into `dir` for `durationMs` at ~`fps`, streaming each as a `frame` sink event; the reply carries the final `count`. Persistent SCStream, **macOS 14+ only** — on other platforms the op is not advertised in `hello.ops` and a request for it replies `SCREENSHOT_UNAVAILABLE`. `rect` crops like `shot`. |
 | `{"id","op":"bounds"}` | `{"id","op":"bounds","ok",x,y,w,h}` (screen coords) |
 | `{"id","op":"ping"}` | `{"id","op":"ping","ok":true}` |
-| `{"id","op":"hello"}` | `{"id","op":"hello","ok",protocolVersion,moduleVersion,pid,ops[],platform,screenshotAvailable,authRequired}` — `moduleVersion` is the host's C++ module version; `pid` is the host process id, the same as in its discovery record (both absent on hosts predating them) |
+| `{"id","op":"hello"}` | `{"id","op":"hello","ok",protocolVersion,moduleVersion,pid,instanceId,ops[],platform,screenshotAvailable,authRequired}` — `moduleVersion` is the host's C++ module version; `pid` is the host process id and `instanceId` the bridge's random per-start id, the same as in its discovery record (each absent on hosts predating it) |
 | `{"id","op":"layerdebug","enabled"?}` | `{"id","op":"layerdebug","ok",enabled,"error"?}` — toggles WebKit compositing debug overlays (layer borders + repaint counters) on the WKWebView bound by `connect()` (not other WebViews in its window) via WKPreferences SPI; macOS only, Debug-only module. Overlays render into the window, so `shot` captures them. |
 | `{"id","op":"layertree"}` | `{"id","op":"layertree","ok","text"?,"error"?}` — dumps the first WKWebView's UI-process (remote) CALayer tree as text via the `_caLayerTreeAsText` SPI: a programmatic compositing-layer census (count + geometry) with no screenshot needed; macOS only. |
 | `{"id","op":"sink_replay","since"?}` | re-sends buffered `sink` frames with `seq` > `since`, then `{"id","op":"sink_replay","ok",count}` |

@@ -25,9 +25,11 @@
 #include <juce_events/juce_events.h>
 
 #include <atomic>
+#include <clocale>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <regex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -312,6 +314,55 @@ TEST_CASE ("WebViewDriver publishes an embedder-supplied instance label", "[webv
     REQUIRE ((int) v.getProperty ("pid", 0) > 0);
 
     bridge.stop();
+}
+
+TEST_CASE ("WebViewDriver names each start with a fresh instanceId, in the record and in hello",
+           "[webview_driver][bridge]")
+{
+    // Two editors in one process, one after the other on the same port: pid and
+    // port are equal, so only the per-start instanceId tells the bridges apart.
+    auto disc = tempDisc ("wvd_disc_instance_id.json");
+    juce::String ids[2];
+    int ports[2] {};
+    for (int i = 0; i < 2; ++i)
+    {
+        WebViewDriver bridge;
+        ports[i] = bridge.start (19111, disc);
+        REQUIRE (ports[i] != 0);
+        const auto rec = juce::JSON::parse (disc.loadFileAsString());
+        ids[i] = rec.getProperty ("instanceId", juce::var()).toString();
+        REQUIRE (ids[i].length() == 32);
+
+        auto c = authedClient (ports[i], tokenOf (disc));
+        REQUIRE (sendLine (*c, R"({"id":60,"op":"hello"})"));
+        const auto r = recvReply (*c, 2000);
+        REQUIRE ((bool) r.getProperty ("ok", false));
+        REQUIRE (r.getProperty ("instanceId", juce::var()).toString() == ids[i]);
+        c->close();
+        bridge.stop();
+    }
+    REQUIRE (ports[0] == ports[1]);
+    REQUIRE (ids[0] != ids[1]);
+}
+
+TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge]")
+{
+    const char* previous = std::setlocale (LC_NUMERIC, nullptr);
+    const std::string saved = previous != nullptr ? previous : "C";
+    for (const char* name : { "de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany.1252" })
+        if (std::setlocale (LC_NUMERIC, name) != nullptr)
+            break;
+
+    auto disc = tempDisc ("wvd_disc_locale.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19121, disc);
+    std::setlocale (LC_NUMERIC, saved.c_str());
+    REQUIRE (port != 0);
+    const auto startedAt = juce::JSON::parse (disc.loadFileAsString()).getProperty ("startedAt", juce::var()).toString();
+    bridge.stop();
+    INFO (startedAt);
+    REQUIRE (std::regex_match (startedAt.toStdString(),
+                               std::regex (R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(Z|[+-]\d{2}:\d{2}))")));
 }
 
 TEST_CASE ("WebViewDriver requires the session token before serving any op", "[webview_driver][bridge]")
