@@ -918,18 +918,101 @@ TEST_CASE ("keepUndefined finds the terminator before trailing comments, however
         REQUIRE (page.ran == 1);
     }
 
-    // A semicolon in a string followed by `//` looks like a terminator to the scan;
-    // the parser rejects that cut and the next one is tried.
-    const juce::String code = "f(\";//\"); // c;";
+    // Semicolons inside strings, templates and regular expressions are no
+    // candidates: the lexer sees the literal, so the real terminator comes first
+    // however many of them look like one followed by a comment.
+    for (const juce::String code : { "f(\";//\"); // c;",
+                                     "++calls, void \";//;//;//;//\";",
+                                     "++calls, `;//${ { a: ';//' }.a };//`; // c",
+                                     "++calls, /;\\/\\/[;/]/.source; // c",
+                                     "++calls, 1 / 2 / 3; // c;" })
+    {
+        INFO (code);
+        const auto at = code.lastIndexOfChar (';') == code.length() - 1 && ! code.contains ("// c")
+                          ? code.length() - 1
+                          : code.lastIndexOf ("; // c");
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[2].contains ("(a.\n" + code.substring (at + 1) + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall (code.substring (0, at))));
+        REQUIRE (page.ran == 1);
+    }
+}
+
+TEST_CASE ("keepUndefined accepts HTML-like comments in the trailing trivia",
+           "[webview_driver][eval_completion]")
+{
+    for (const juce::String rest : { " <!-- comment", "\n--> comment", "\n  --> comment\n", " // a\n--> b <!-- c" })
+    {
+        const auto code = "++calls;" + rest;
+        INFO (code);
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[2].contains ("(a.\n" + rest + "\nb)"));
+        REQUIRE (page.scripts[3].endsWith (taggedCall ("++calls")));
+        REQUIRE (page.ran == 1);
+    }
+}
+
+TEST_CASE ("keepUndefined only accepts a cut whose expression ends outside any comment or literal",
+           "[webview_driver][eval_completion]")
+{
+    // `--calls // ; /*` + newline + `calls += 2; // */`: the semicolon in the line
+    // comment, with the rest read on its own, looks like a terminator followed by
+    // a block comment. Each cut probe therefore also parses the expression with a
+    // token right after it on the same line, as the last thing in the request, so
+    // an expression that ends inside a comment or literal cannot parse.
+    const juce::String code = "--calls // ; /*\ncalls += 2; // */";
     ScriptedEvaluator page;
-    page.answers = { answer ({}), answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
-    auto out = evaluateKeepingUndefined (page, code);
-    REQUIRE (out.value.isUndefined());
+    page.answers = { answer ({}), answer ({}), answer ({}), answer ({}), ranWith (page, {}) };
+    evaluateKeepingUndefined (page, code);
     REQUIRE (page.scripts.size() == 5);
-    REQUIRE (page.scripts[2].contains ("(a.\n//\"); // c;\nb)"));
-    REQUIRE (page.scripts[3].contains ("(a.\n // c;\nb)"));
-    REQUIRE (page.scripts[4].endsWith (taggedCall ("f(\";//\")")));
+    for (int i : { 2, 3 })
+    {
+        const auto& probe = page.scripts[(size_t) i];
+        REQUIRE (probe.startsWith ("if (0) {"));
+        const auto expr = probe.fromLastOccurrenceOf ("(() => { ((\n", false, false).upToLastOccurrenceOf (")) });", false, false);
+        REQUIRE (code.startsWith (expr + ";"));
+        REQUIRE (probe.endsWith ("(() => { ((\n" + expr + ")) });\n} else \"N:p\""));
+    }
+    REQUIRE (page.scripts[4] == code); // no cut passed: the code runs as written
     REQUIRE (page.ran == 1);
+}
+
+TEST_CASE ("keepUndefined runs exactly the code before the real terminator, for a corpus of statement scripts",
+           "[webview_driver][eval_completion]")
+{
+    // Even a page that accepts every cut probe runs the expression before the real
+    // terminator: what runs is the original minus only trailing trivia.
+    const std::vector<std::pair<juce::String, juce::String>> corpus {
+        { "void 0; // ;;;;",                          "void 0" },
+        { "f(';', \";\", `;${';'}`); /* ; */ // ;",  "f(';', \";\", `;${';'}`)" },
+        { "a = /;\\//g; // ;",                      "a = /;\\//g" },
+        { "x = y / 2; // ;",                          "x = y / 2" },
+        { "x = typeof /;/; // ;",                     "x = typeof /;/" },
+        { "x = `${ `;//${';'}` }`;\n// ;\n",          "x = `${ `;//${';'}` }`" },
+        { "void 0;\n--> ;\n<!-- ;",                    "void 0" },
+        { "void 0 /*;*/ ; //;",                       "void 0 /*;*/ " },
+        { "x = 'it\\'s;//'; // ;",                    "x = 'it\\'s;//'" },
+        { "x = a\n/ b; // ;",                         "x = a\n/ b" },
+    };
+    for (const auto& [code, expected] : corpus)
+    {
+        INFO (code);
+        ScriptedEvaluator page;
+        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
+        evaluateKeepingUndefined (page, code);
+        REQUIRE (page.scripts.size() == 4);
+        REQUIRE (page.scripts[3].endsWith (taggedCall (expected)));
+        REQUIRE (code.startsWith (expected + ";"));
+        REQUIRE (page.ran == 1);
+    }
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",

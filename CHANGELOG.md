@@ -140,11 +140,13 @@ commit comparisons are available from the linked GitHub Releases.
   request times out: the host omits `result` from the reply, so
   `page.evaluate` resolves to `undefined`. On Windows, where WebView2
   serialises a top-level `undefined` as `null`, this holds for a script that is
-  one expression statement, with or without a trailing `;` and comments, after
-  any ECMAScript whitespace (`void 0`, `void 0; // done;`, `--n, void 0`,
-  `ok ? void 0 : f()`); the script still runs
-  once, as a script of the page, in the order evaluations were sent, and works
-  under a CSP without `'unsafe-eval'`. A script of several statements or a
+  one expression statement, with or without a trailing `;` and comments
+  (HTML-like `<!--` and `-->` ones included), after any ECMAScript whitespace
+  (`void 0`, `void 0; // done;`, `--n, void 0`, `f(";//"); // c`,
+  `ok ? void 0 : f()`). The script still runs once and whole (only the
+  whitespace and comments after its own `;` are left out), as a script of the
+  page, in the order evaluations were sent, and works under a CSP without
+  `'unsafe-eval'`. A script of several statements or a
   declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
   host now runs evals one at a time: a plain expression takes one WebView2
   `ExecuteScript` call, a statement script up to seven. A call unanswered for

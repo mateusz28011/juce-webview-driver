@@ -29,17 +29,21 @@
         parse. A parse-only request (the same script inside `if (0) { }`) tells
         these apart: if it parses, the code already ran and the answer is null.
       - A script that is no expression may still be one expression statement
-        followed by `;` and trivia (`void 0; // done;`). One backward lexical pass
-        finds the semicolons that only whitespace and comments follow, so a
-        semicolon inside the trailing comments is never mistaken for the
-        terminator once an earlier one qualifies; a comment opener inside a string
-        can fool the scan, so the parser has the last word. For each of the first
-        kMaxTerminators of them, a parse-only request checks that the original
-        parses as a script, that the part before the semicolon passes the probes,
-        and that the rest is trivia: `(a.<rest>b)` parses only if the rest holds
-        no token. The first cut that passes runs tagged. If none does, the code
-        runs once as written, and such a statement script keeps WebView2's `null`
-        for `undefined`.
+        followed by `;` and trivia (`void 0; // done;`). A forward lexical pass
+        that reads comments (Annex B's HTML-like ones included), strings,
+        template literals and regular expressions names the last `;` token that
+        only trivia follows; after it come the other semicolons that a backward
+        pass finds followed only by trivia, first to last, in case the lexer read
+        a `/` the wrong way. For each of the first kMaxTerminators of these, a
+        parse-only request checks that the original parses as a script, that the
+        part before the semicolon passes the probes, that the rest is trivia
+        (`(a.<rest>b)` parses only if the rest holds no token), and that the part
+        before it ends outside any comment or literal: it must parse with `))`
+        right after it on its last line, as the last check of the request, so the `;`
+        is a token of the original and what runs is the original minus only its
+        trailing trivia. The first cut that passes runs tagged. If none does, the
+        code runs once as written, and such a statement script keeps WebView2's
+        `null` for `undefined`.
       - Evaluations run one at a time, in the order they arrive, so a script
         whose classification takes several requests is never overtaken by a
         later one. A plain expression takes one request. A request unanswered
@@ -123,16 +127,191 @@ inline bool mayStartExpressionStatement (const juce::String& code)
 /** At most this many candidate terminators are tried for one statement script. */
 constexpr int kMaxTerminators = 4;
 
-/** The character indices of the semicolons that only whitespace and comments
-    follow, as far as a lexical scan can tell, first to last and at most
-    kMaxTerminators of them. One backward pass over the script. */
-inline juce::Array<int> trailingTerminators (const juce::String& code)
+inline std::vector<juce::juce_wchar> scriptChars (const juce::String& code)
 {
     std::vector<juce::juce_wchar> c;
     for (auto p = code.getCharPointer(); ! p.isEmpty();)
         c.push_back (p.getAndAdvance());
+    return c;
+}
 
+/** Identifier and number characters, escapes and non-ASCII letters included. */
+inline bool isWordChar (juce::juce_wchar ch)
+{
+    return ch == '$' || ch == '_' || ch == '\\'
+        || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        || (ch >= 0x80 && ! isWhiteSpaceOrLineTerminator (ch));
+}
+
+/** The index of the last `;` token that only whitespace and comments follow, or -1.
+    One forward pass that reads comments (Annex B's `<!--` anywhere and `-->` at a
+    line start included), strings, template literals with their substitutions and
+    regular expressions, so a semicolon inside any of them is no candidate. As in
+    other tokenisers, the previous token decides whether `/` starts a regular
+    expression; the parser checks the result. -1 as well when a literal or comment
+    does not end. */
+inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
+{
     const auto n = (int) c.size();
+    const auto at = [&] (int i) -> juce::juce_wchar { return i < n ? c[(size_t) i] : 0; };
+
+    int i = 0, last = -1;
+    bool tokenAfterLast = false, regexAllowed = true, lineStart = true, afterDot = false;
+    std::vector<int> substitutions; // the `{` still open inside each `${` being read
+
+    const auto skipLine = [&] { while (i < n && ! isLineTerminator (c[(size_t) i])) ++i; };
+
+    // From just after a backtick or a substitution's `}` to the closing backtick or the next `${`.
+    const auto readTemplate = [&]
+    {
+        while (i < n)
+        {
+            const auto ch = c[(size_t) i];
+            if (ch == '\\')                     { i += 2; }
+            else if (ch == '`')                  { ++i; regexAllowed = false; return true; }
+            else if (ch == '$' && at (i + 1) == '{') { i += 2; substitutions.push_back (0); regexAllowed = true; return true; }
+            else                                 { ++i; }
+        }
+        return false;
+    };
+
+    static const juce::StringArray keywordsBeforeExpression { "await", "case", "delete", "do", "else", "extends", "in",
+                                                              "instanceof", "new", "of", "return", "throw", "typeof",
+                                                              "void", "yield" };
+
+    while (i < n)
+    {
+        const auto ch = c[(size_t) i], next = at (i + 1);
+
+        if (isLineTerminator (ch))                { lineStart = true; ++i; continue; }
+        if (isWhiteSpaceOrLineTerminator (ch))    { ++i; continue; }
+        if (ch == '/' && next == '/')             { skipLine(); continue; }
+        if (ch == '<' && next == '!' && at (i + 2) == '-' && at (i + 3) == '-') { skipLine(); continue; }
+        if (ch == '-' && next == '-' && at (i + 2) == '>' && lineStart)         { skipLine(); continue; }
+        if (ch == '/' && next == '*')
+        {
+            auto j = i + 2;
+            for (; j < n && ! (c[(size_t) j] == '*' && at (j + 1) == '/'); ++j)
+                if (isLineTerminator (c[(size_t) j]))
+                    lineStart = true; // a comment across lines counts as a line break
+            if (j >= n)
+                return -1;
+            i = j + 2;
+            continue;
+        }
+
+        lineStart = false;
+        const auto wasAfterDot = std::exchange (afterDot, false);
+
+        if (ch == ';')
+        {
+            last = i++;
+            tokenAfterLast = false;
+            regexAllowed = true;
+            continue;
+        }
+        tokenAfterLast = true;
+
+        if (ch == '"' || ch == '\'')
+        {
+            for (++i; i < n && c[(size_t) i] != ch;)
+            {
+                if (c[(size_t) i] == '\\')
+                    i += (at (i + 1) == '\r' && at (i + 2) == '\n') ? 3 : 2;
+                else if (c[(size_t) i] == '\n' || c[(size_t) i] == '\r')
+                    return -1;
+                else
+                    ++i;
+            }
+            if (i++ >= n)
+                return -1;
+            regexAllowed = false;
+        }
+        else if (ch == '`')
+        {
+            ++i;
+            if (! readTemplate())
+                return -1;
+        }
+        else if (ch == '}' && ! substitutions.empty() && substitutions.back() == 0)
+        {
+            substitutions.pop_back();
+            ++i;
+            if (! readTemplate())
+                return -1;
+        }
+        else if (ch == '/' && regexAllowed)
+        {
+            bool inClass = false;
+            for (++i; i < n && (inClass || c[(size_t) i] != '/');)
+            {
+                const auto r = c[(size_t) i];
+                if (isLineTerminator (r))
+                    return -1;
+                if (r == '[') inClass = true;
+                if (r == ']') inClass = false;
+                i += r == '\\' ? 2 : 1;
+            }
+            if (i++ >= n)
+                return -1;
+            while (i < n && isWordChar (c[(size_t) i]))
+                ++i; // flags
+            regexAllowed = false;
+        }
+        else if ((ch >= '0' && ch <= '9') || (ch == '.' && next >= '0' && next <= '9'))
+        {
+            for (++i; i < n; ++i)
+            {
+                const auto d = c[(size_t) i], prev = c[(size_t) i - 1];
+                if (! (isWordChar (d) || d == '.' || ((d == '+' || d == '-') && (prev == 'e' || prev == 'E'))))
+                    break;
+            }
+            regexAllowed = false;
+        }
+        else if (isWordChar (ch))
+        {
+            const auto start = i;
+            while (i < n && isWordChar (c[(size_t) i]))
+                ++i;
+            const juce::String word (juce::CharPointer_UTF32 (c.data() + start), (size_t) (i - start));
+            regexAllowed = ! wasAfterDot && keywordsBeforeExpression.contains (word);
+        }
+        else if ((ch == '+' || ch == '-') && next == ch)
+        {
+            i += 2;
+            regexAllowed = false;
+        }
+        else
+        {
+            if (ch == '{' && ! substitutions.empty()) ++substitutions.back();
+            if (ch == '}' && ! substitutions.empty()) --substitutions.back();
+            afterDot = ch == '.' && next != '.';
+            regexAllowed = ch != ')' && ch != ']' && ch != '}';
+            i += (ch == '.' && next == '.' && at (i + 2) == '.') ? 3 : 1;
+        }
+    }
+
+    return last >= 0 && ! tokenAfterLast ? last : -1;
+}
+
+/** The character indices of the semicolons that only whitespace and comments
+    follow, as far as a scan that knows no literals can tell, first to last. One
+    backward pass. A semicolon inside a literal or comment may pass; the parser
+    rejects such a cut. */
+inline std::vector<int> triviaTerminators (const std::vector<juce::juce_wchar>& c)
+{
+    const auto n = (int) c.size();
+    const auto at = [&] (int i) -> juce::juce_wchar { return i < n ? c[(size_t) i] : 0; };
+
+    // Only whitespace since the start or the last line terminator: where `-->` opens a comment.
+    std::vector<bool> lineStart ((size_t) n, false);
+    for (int i = 0, onLineStart = 1; i < n; ++i)
+    {
+        lineStart[(size_t) i] = onLineStart != 0;
+        if (isLineTerminator (c[(size_t) i]))                  onLineStart = 1;
+        else if (! isWhiteSpaceOrLineTerminator (c[(size_t) i])) onLineStart = 0;
+    }
+
     std::vector<bool> trivia ((size_t) n + 1, false); // c[i..] holds whitespace and comments only
     trivia[(size_t) n] = true;
 
@@ -143,7 +322,7 @@ inline juce::Array<int> trailingTerminators (const juce::String& code)
     for (int i = n - 1; i >= 0; --i)
     {
         const auto ch   = c[(size_t) i];
-        const auto next = i + 1 < n ? c[(size_t) i + 1] : 0;
+        const auto next = at (i + 1);
 
         if (isLineTerminator (ch))
             lineEnd = i;
@@ -151,7 +330,9 @@ inline juce::Array<int> trailingTerminators (const juce::String& code)
         bool t = false;
         if (isWhiteSpaceOrLineTerminator (ch))
             t = trivia[(size_t) i + 1];
-        else if (ch == '/' && next == '/')
+        else if ((ch == '/' && next == '/')
+                 || (ch == '<' && next == '!' && at (i + 2) == '-' && at (i + 3) == '-')
+                 || (ch == '-' && next == '-' && at (i + 2) == '>' && lineStart[(size_t) i]))
             t = trivia[(size_t) lineEnd];
         else if (ch == '/' && next == '*')
             t = closeAfter2 >= 0 && trivia[(size_t) closeAfter2 + 2];
@@ -165,10 +346,22 @@ inline juce::Array<int> trailingTerminators (const juce::String& code)
             closeAfter1 = i;
     }
 
-    juce::Array<int> first;
-    for (auto it = found.rbegin(); it != found.rend() && first.size() < kMaxTerminators; ++it)
-        first.add (*it);
-    return first;
+    return { found.rbegin(), found.rend() };
+}
+
+/** The cuts to try for a statement script, at most kMaxTerminators: the lexer's
+    terminator first, then the other semicolons that only trivia follows, first to
+    last, in case the lexer read a `/` the wrong way. */
+inline juce::Array<int> terminatorCandidates (const juce::String& code)
+{
+    const auto c = scriptChars (code);
+    juce::Array<int> cuts;
+    if (const auto lexed = lexedTerminator (c); lexed >= 0)
+        cuts.add (lexed);
+    for (auto i : triviaTerminators (c))
+        if (cuts.size() < kMaxTerminators)
+            cuts.addIfNotAlreadyThere (i);
+    return cuts;
 }
 
 struct EvalCompletionScripts
@@ -194,10 +387,14 @@ struct EvalCompletionScripts
         return "if (0) {\n" + script + "\n} else \"" + parsedTag + "\"";
     }
 
-    /** `code` is `expr;rest`: code parses as a script, expr passes the probes, rest is trivia. */
+    /** `code` is `expr;rest`: code parses as a script, expr passes the probes, rest is
+        trivia, and expr ends outside any comment or literal, so its `;` is the
+        script's own terminator: last in the request, `)) })` on its last line
+        must close the arrow, which nothing after it could do if expr swallowed it. */
     juce::String cutProbe (const juce::String& code, const juce::String& expr, const juce::String& rest) const
     {
-        return parseOnly ("if (0) {\n" + code + "\n}\n" + probes (expr) + "(a.\n" + rest + "\nb);");
+        return parseOnly ("if (0) {\n" + code + "\n}\n" + probes (expr) + "(a.\n" + rest + "\nb);\n"
+                          "(() => { ((\n" + expr + ")) });");
     }
 };
 
@@ -342,7 +539,7 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                         return finish (q2, e, false, juce::var(), probeError);
 
                     // Nothing ran. Try the semicolons before trailing trivia as the statement's end.
-                    e->cuts = trailingTerminators (e->code);
+                    e->cuts = terminatorCandidates (e->code);
                     tryCut (q2, e);
                 });
             });
