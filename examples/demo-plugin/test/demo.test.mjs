@@ -124,6 +124,40 @@ test('clicks reach targets in tricky scroll containers', async () => {
   }
 });
 
+// html { overflow: hidden } makes a short, scrollable body its own scroll container
+// (its overflow no longer belongs to the window). A button below the body's
+// visible area but inside the window must scroll the body.
+test('a click scrolls a body that is its own scroll container', async () => {
+  await page.evaluate(`(() => {
+    const de = document.documentElement, b = document.body;
+    window.__wvdSaved = [de.style.cssText, b.style.cssText];
+    de.style.overflow = 'hidden';
+    b.style.cssText += ';display:block;height:100px;overflow:auto';
+    const btn = document.createElement('button');
+    btn.id = 'wvd-body-row';
+    btn.textContent = 'body row';
+    btn.addEventListener('click', () => { btn.dataset.clicked = 'yes'; });
+    b.appendChild(btn);
+    b.scrollTop = 0;
+    return true;
+  })()`);
+  try {
+    const where = await page.evaluate(`(() => { const r = document.getElementById('wvd-body-row').getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, h: innerHeight, clip: document.body.clientHeight }; })()`);
+    assert.ok(where.top >= where.clip && where.bottom <= where.h, `clipped by the body, inside the window: ${JSON.stringify(where)}`);
+    await page.locator('#wvd-body-row').click({ timeout: 3000 });
+    assert.equal(await page.evaluate(`document.getElementById('wvd-body-row').dataset.clicked || null`), 'yes');
+    assert.ok(await page.evaluate('document.body.scrollTop') > 0, 'the body scrolled');
+  } finally {
+    await page.evaluate(`(() => {
+      document.getElementById('wvd-body-row')?.remove();
+      const [de, b] = window.__wvdSaved || ['', ''];
+      document.documentElement.style.cssText = de; document.body.style.cssText = b; delete window.__wvdSaved;
+      return true;
+    })()`);
+  }
+});
+
 test('an expression whose value is undefined evaluates without hanging', async () => {
   // WebView2 serialises a top-level undefined as null; WKWebView and WebKitGTK keep it.
   const expected = (await page.capabilities()).platform === 'windows' ? null : undefined;

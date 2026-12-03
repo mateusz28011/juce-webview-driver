@@ -36,11 +36,13 @@ function el({ tag = 'DIV', text = '', attrs = {}, style = {}, rect = { x: 0, y: 
 // qsa: Map(selector -> element list); the fake querySelectorAll just serves it,
 // so these tests pin __wvd's own logic (parsing, filtering, dedup, geometry) —
 // not the browser's CSS engine.
-function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null } = {}) {
+function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement } = {}) {
   const document = {
     querySelectorAll: (s) => qsa.get(s) || [],
     elementFromPoint,
     getElementById: (id) => byId[id] || null,
+    body,
+    documentElement,
   };
   const win = { document, ...(viewport ? { innerWidth: viewport.w, innerHeight: viewport.h } : {}) };
   win.window = win;
@@ -316,6 +318,25 @@ test('clipping uses the scrollport, not the border box: a row under a thick bord
   Object.assign(t.scroller, { clientLeft: 5, clientTop: 5, clientWidth: 90, clientHeight: 40, offsetWidth: 100, offsetHeight: 50 });
   assert.deepEqual(JSON.parse(JSON.stringify(installHelpers({ viewport: { w: 800, h: 600 } }).visibleRect(t.row))),
     { l: 10, t: 10, r: 190, b: 20 });
+});
+
+test('the body clips like a scroll container when the root element does not propagate its overflow', () => {
+  // html { overflow: hidden } + a 200px body { overflow: auto }: the row at y 400 is
+  // inside the 600px viewport but clipped by the body.
+  const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 600 }, style: { overflowX: 'hidden', overflowY: 'hidden' } });
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 200 }, style: { overflowX: 'auto', overflowY: 'auto' }, parentNode: html });
+  const calls = [];
+  const row = el({ tag: 'BUTTON', rect: { x: 0, y: 400, w: 100, h: 20 }, parentNode: body, scrollIntoView: (o) => calls.push(o) });
+  body.contains = (o) => o === body || o === row;
+  const efp = (x, y) => (y < 200 ? body : html);
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 }, body, documentElement: html });
+  assert.equal(W.state(row).hit, false, 'clipped by the body');
+  assert.equal(W.scrollIntoViewIfNeeded(row), true, 'scrolls the body');
+  assert.ok(calls.length > 0);
+  // With the root's overflow visible, the body's overflow belongs to the viewport.
+  html._style.overflowX = html._style.overflowY = 'visible';
+  const W2 = installHelpers({ elementFromPoint: () => row, viewport: { w: 800, h: 600 }, body, documentElement: html });
+  assert.equal(W2.state(row).hit, true, 'the viewport, not the body, clips');
 });
 
 test('hitPoint: only the target or its composed descendants count, never an ancestor', () => {
