@@ -426,3 +426,32 @@ test('asyncFree drops the slot; a late settlement is ignored; a lost slot is rep
   assert.equal(W.asyncPoll('k'), -1, 'freed slots stay gone');
   assert.throws(() => W.asyncValue('k'), /lost/);
 });
+
+// ---- explicit action position ---------------------------------------------------
+
+test('hitPoint with a position tests exactly that point of the bounding box', () => {
+  const child = el();
+  const target = el({ rect: { x: 100, y: 50, w: 40, h: 20 }, contains: (o) => o === target || o === child });
+  const parent = el({ contains: () => true });
+  const seen = [];
+  let top = target;
+  const W = installHelpers({ elementFromPoint: (x, y) => { seen.push([x, y]); return top; }, viewport: { w: 800, h: 600 } });
+  assert.deepEqual({ ...W.hitPoint(target, { x: 5, y: 15 }), top: undefined }, { x: 105, y: 65, top: undefined });
+  assert.deepEqual(seen, [[105, 65]], 'only the requested point is probed');
+  top = child;
+  assert.ok(W.hitPoint(target, { x: 5, y: 15 }), 'a descendant under the point counts');
+  top = parent;
+  assert.equal(W.hitPoint(target, { x: 5, y: 15 }), null, 'an ancestor under an explicit point does not');
+  top = target;
+  assert.equal(W.hitPoint(target, { x: 40, y: 5 }), null, 'x == width is outside the box');
+  assert.equal(W.hitPoint(target, { x: 5, y: -1 }), null);
+  assert.equal(W.state(target, { x: 5, y: 15 }).hit, true);
+  assert.equal(W.state(target, { x: 50, y: 15 }).hit, false, 'state() reports the hit at that point');
+});
+
+test('hitPoint with a position refuses a point clipped by the viewport', () => {
+  const target = el({ rect: { x: 780, y: 10, w: 40, h: 20 } });
+  const W = installHelpers({ elementFromPoint: () => target, viewport: { w: 800, h: 600 } });
+  assert.ok(W.hitPoint(target, { x: 10, y: 5 }), 'visible part');
+  assert.equal(W.hitPoint(target, { x: 30, y: 5 }), null, 'past the right edge of the viewport');
+});

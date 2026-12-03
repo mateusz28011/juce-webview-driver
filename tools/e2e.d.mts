@@ -107,6 +107,23 @@ export type LocatorProbe = {
 export type ActionOptions = TimeoutOptions & {
     force?: boolean;
 };
+/** A point in CSS px from the top-left corner of the element's bounding client
+    rect — the axis-aligned box after CSS transforms, as getBoundingClientRect()
+    reports it. Under `scale(2)`, `{ x: 20 }` is 10 px of the element's own
+    layout; under a rotation, the box corners lie outside the element. */
+export type Position = {
+    x: number;
+    y: number;
+};
+export type ClickOptions = ActionOptions & {
+    /** 'left' (default) clicks; 'right' dispatches the DOM contextmenu sequence. */
+    button?: 'left' | 'right';
+    /** Click at this point instead of a hit-tested one (see Position). */
+    position?: Position;
+};
+export type DblclickOptions = ActionOptions & {
+    position?: Position;
+};
 export type FillOptions = TimeoutOptions & {
     enter?: boolean;
 };
@@ -402,6 +419,7 @@ export declare class Locator {
         @internal */
     _probe(opts?: RequestOptions & {
         scroll?: boolean;
+        position?: Position | null;
     }): Promise<LocatorProbe>;
     count(): Promise<number>;
     isVisible(): Promise<boolean>;
@@ -409,13 +427,19 @@ export declare class Locator {
     getAttribute(name: string): Promise<string | null>;
     private _waitStable;
     private _pointerAction;
-    click({ timeout, force }?: ActionOptions): Promise<void>;
+    /** Click the element: pointer + mouse events at a point the hit-test reached
+        (see Position for `position`). `button: 'right'` dispatches pointerdown,
+        mousedown, pointerup, mouseup and contextmenu with button 2 — the page's
+        own contextmenu handlers run; native menus are out of reach (isTrusted is
+        false and nothing goes through the OS). */
+    click({ timeout, force, button, position }?: ClickOptions): Promise<void>;
     fill(value: string | number, { timeout, enter }?: FillOptions): Promise<void>;
     /** Hover the element centre (pointerover/mouseover) — opens hover menus/tooltips.
         Hover doesn't require enabled: tooltips on disabled controls are legitimate. */
     hover({ timeout, force }?: ActionOptions): Promise<void>;
-    /** Double click (full single-click sequence twice + dblclick). */
-    dblclick({ timeout, force }?: ActionOptions): Promise<void>;
+    /** Double click (full single-click sequence twice + dblclick), optionally at
+        `position` (see Position). */
+    dblclick({ timeout, force, position }?: DblclickOptions): Promise<void>;
     /** Type char-by-char (per-key events) — for inputs that react to keydown, not
         just value changes. Use fill() for a one-shot set; type() for keystroke fidelity. */
     type(value: string | number, { timeout }?: TimeoutOptions): Promise<void>;
@@ -446,8 +470,9 @@ export declare class Locator {
         Each probe gets the time left (floored at PROBE_FLOOR_MS) as its request
         timeout, so a stalled host cannot stretch the wait past `timeout`.
         @internal */
-    _waitUntil(pred: (probe: LocatorProbe) => boolean, timeout: number | undefined, what: string, { scroll }?: {
+    _waitUntil(pred: (probe: LocatorProbe) => boolean, timeout: number | undefined, what: string, { scroll, position }?: {
         scroll?: boolean;
+        position?: Position | null;
     }): Promise<LocatorProbe>;
 }
 export interface LocatorAssertionMatchers {

@@ -1133,11 +1133,11 @@ test('pointer actions scroll the target into view inside the actionability probe
     for (const act of ['click', 'hover', 'dblclick']) {
       probes.length = 0;
       await page.locator('#far')[act]();
-      assert.ok(probes.length && probes.every((c) => c.includes('scrollIntoViewIfNeeded(el)')), `${act} probes scroll`);
+      assert.ok(probes.length && probes.every((c) => c.includes('scrollIntoViewIfNeeded(el, pos)')), `${act} probes scroll`);
     }
     probes.length = 0;
     await page.locator('#far').fill('x');
-    assert.ok(!probes.some((c) => c.includes('scrollIntoViewIfNeeded(el)')), 'non-pointer probes do not scroll');
+    assert.ok(!probes.some((c) => c.includes('scrollIntoViewIfNeeded(el, pos)')), 'non-pointer probes do not scroll');
   } finally { server.close(); }
 });
 
@@ -1749,4 +1749,80 @@ test('fetchResource needs a baseUrl when the platform root is unknown, and a kno
     await assert.rejects(() => page.fetchResource('x', { as: 'blob', baseUrl: 'http://h/' }), /as must be 'text', 'json' or 'bytes'/);
     assert.equal(m.seen.starts.length, 0);
   } finally { server.close(); }
+});
+
+// ---- click / dblclick options --------------------------------------------------
+
+test('click({ position }) probes and dispatches at that point of the element box', async () => {
+  const probes = [];
+  const { onEval, seen } = actionMock();
+  const { server, port } = await startMock({ onEval: (c) => { if (c.includes('resolveAll(') && !c.includes('window.__wvd =')) probes.push(c); return onEval(c); } });
+  try {
+    const page = await openPage(port);
+    await page.locator('.pad').click({ position: { x: 5, y: 6 } });
+    assert.ok(probes.length >= 2 && probes.every((c) => c.includes('{"x":5,"y":6}')), 'actionability checks the same point');
+    const action = seen.at(-1);
+    assert.ok(action.includes('const pos = {"x":5,"y":6}'), 'dispatch uses the same point');
+    assert.ok(action.includes('window.__wvd.hitPoint(el, pos)'));
+    assert.ok(action.includes("mse('click', 0)"));
+  } finally { server.close(); }
+});
+
+test("click({ button: 'right' }) dispatches the contextmenu sequence with button 2", async () => {
+  const { onEval, seen } = actionMock();
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('.row').click({ button: 'right' });
+    const action = seen.at(-1);
+    assert.ok(action.includes("ptr('pointerdown', 2, 2)") && action.includes("mse('mousedown', 2, 1, 2)"), 'right button pressed');
+    assert.ok(action.includes("mse('mouseup', 0, 1, 2)"));
+    assert.ok(action.includes("mse('contextmenu', 0, 1, 2)"), 'contextmenu fired');
+    assert.ok(!action.includes("mse('click'"), 'no click event for the right button');
+    assert.ok(action.indexOf("'mouseup'") < action.indexOf("'contextmenu'"), 'contextmenu after mouseup');
+  } finally { server.close(); }
+});
+
+test('dblclick({ position }) dispatches both clicks and the dblclick at that point', async () => {
+  const { onEval, seen } = actionMock();
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('.cell').dblclick({ position: { x: 1, y: 2 } });
+    const action = seen.at(-1);
+    assert.ok(action.includes('const pos = {"x":1,"y":2}'));
+    assert.ok(action.includes("mse('dblclick', 0, 2)"));
+  } finally { server.close(); }
+});
+
+test('click/dblclick reject an unknown button or a malformed position before touching the page', async () => {
+  const { onEval, seen } = actionMock();
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await assert.rejects(() => page.locator('.x').click({ button: 'middle' }), /button must be 'left' or 'right'/);
+    await assert.rejects(() => page.locator('.x').click({ position: { x: 'a', y: 1 } }), /position must be \{ x, y \}/);
+    await assert.rejects(() => page.locator('.x').dblclick({ position: { x: -1, y: 1 } }), /position must be \{ x, y \}/);
+    assert.equal(seen.length, 0);
+  } finally { server.close(); }
+});
+
+test('click({ position }) and right-click retry when the verified point vanished before dispatch', async () => {
+  for (const opts of [{ position: { x: 3, y: 4 } }, { button: 'right' }]) {
+    let dispatches = 0;
+    const probes = [];
+    const onEval = (code) => {
+      if (code.includes('window.__wvd =')) return 'ok';
+      if (code.includes('resolveAll(')) { probes.push(code); return found(); }
+      dispatches++;
+      return dispatches === 1 ? 'not-hittable' : 'ok';
+    };
+    const { server, port } = await startMock({ onEval });
+    try {
+      const page = await openPage(port);
+      await page.locator('.pad').click(opts);
+      assert.equal(dispatches, 2, `${JSON.stringify(opts)}: dispatched again after the wait started over`);
+      if (opts.position) assert.ok(probes.every((c) => c.includes('{"x":3,"y":4}')), 'every probe checks the same point');
+    } finally { server.close(); }
+  }
 });

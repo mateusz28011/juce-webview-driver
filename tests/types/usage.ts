@@ -13,6 +13,9 @@ import {
   type EvaluateAsyncOptions,
   type FetchResourceOptions,
   type ResourceBodyType,
+  type ClickOptions,
+  type DblclickOptions,
+  type Position,
 } from 'juce-webview-driver';
 import {
   CLIENT_PROTOCOL_VERSION,
@@ -91,3 +94,14 @@ async function asyncReads(page: Page): Promise<void> {
   void [n, text, json, bytes, opts, asyncOpts, kind];
 }
 void asyncReads;
+
+// Pointer options: a point in the element's bounding box, and the right button.
+async function pointerOptions(page: Page): Promise<void> {
+  const at: Position = { x: 4, y: 8 };
+  const right: ClickOptions = { button: 'right', position: at, timeout: 1000 };
+  await page.locator('.row').click(right);
+  await page.locator('.row').click({ button: 'left', force: true });
+  const twice: DblclickOptions = { position: at };
+  await page.locator('.cell').dblclick(twice);
+}
+void pointerOptions;
