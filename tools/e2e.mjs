@@ -31,7 +31,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BridgeOpError, DEFAULT_PORT, assertProtocolSupported, loadDiscovery, onJsonLines, parseHello, requireOp } from './shared.mjs';
+import { BridgeOpError, DEFAULT_PORT, assertProtocolSupported, loadDiscovery, onJsonLines, parseHello, requireOp, waitForInstance } from './shared.mjs';
 export { BridgeOpError } from './shared.mjs';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let readBigSeq = 0;
@@ -54,6 +54,20 @@ export function activateApp(appName) {
         if (process.platform !== 'darwin' || !appName)
             return resolve(false);
         execFile('osascript', ['-e', `tell application ${JSON.stringify(appName)} to activate`], (err) => resolve(!err));
+    });
+}
+/** Bring the app with process id `pid` to the foreground (macOS; resolves false
+ *  elsewhere, or when no app has that pid). JXA's Application(pid) addresses the
+ *  process itself and activates it with an Apple event, like activateApp(name)
+ *  does by name; NSRunningApplication activation from a background helper is
+ *  ignored by recent macOS. Unlike activateApp(name) it cannot pick the wrong
+ *  copy of an app that runs twice. page.activate() calls it with the host's pid. */
+function activatePid(pid) {
+    return new Promise((resolve) => {
+        if (process.platform !== 'darwin')
+            return resolve(false);
+        const script = `Application(${Math.trunc(pid)}).activate(); 'ok'`;
+        execFile('osascript', ['-l', 'JavaScript', '-e', script], (err, stdout) => resolve(!err && String(stdout).trim() === 'ok'));
     });
 }
 /** A logger that appends timestamped action lines to ONE file and (by default)
@@ -713,17 +727,29 @@ async function handshake(session) {
     return caps;
 }
 // ---- public API -----------------------------------------------------------
-export async function connect({ host = '127.0.0.1', port, token, timeout = 5000, interval = 50, log, logFile, logEcho, backendTimeoutMs = 10000, activate } = {}) {
+export async function connect({ host = '127.0.0.1', port, token, timeout = 5000, interval = 50, log, logFile, logEcho, backendTimeoutMs = 10000, activate, instance, instanceTimeout = 0, activateHost = false } = {}) {
+    if (instance && (port !== undefined || token !== undefined))
+        throw new TypeError('connect(): pass either `instance` or `port`/`token`, not both — a port must be used with its own record\'s token');
     // Foreground the host window first (see activateApp) so polling/timers are live
     // by the time state is read; the brief wait lets visibilitychange handlers run.
     if (activate) {
         await activateApp(activate);
         await sleep(300);
     }
-    const portHint = port ?? (process.env.WEBVIEW_DRIVER_PORT ? Number(process.env.WEBVIEW_DRIVER_PORT) : undefined);
-    const disc = loadDiscovery(portHint);
-    const resolvedPort = portHint ?? disc.port ?? DEFAULT_PORT;
-    const resolvedToken = token ?? process.env.WEBVIEW_DRIVER_TOKEN ?? disc.token ?? '';
+    let resolvedPort, resolvedToken, selected = null;
+    if (instance) {
+        selected = typeof instance.port === 'number'
+            ? instance
+            : await waitForInstance(instance, { timeout: instanceTimeout });
+        resolvedPort = selected.port;
+        resolvedToken = typeof selected.token === 'string' ? selected.token : '';
+    }
+    else {
+        const portHint = port ?? (process.env.WEBVIEW_DRIVER_PORT ? Number(process.env.WEBVIEW_DRIVER_PORT) : undefined);
+        const disc = loadDiscovery(portHint);
+        resolvedPort = portHint ?? disc.port ?? DEFAULT_PORT;
+        resolvedToken = token ?? process.env.WEBVIEW_DRIVER_TOKEN ?? disc.token ?? '';
+    }
     // Resolve the action logger: an explicit log fn wins; otherwise log to ONE file
     // (logFile / $WEBVIEW_DRIVER_LOG_FILE / a default in tmp) so every run leaves a trace.
     const file = (typeof log === 'function') ? null : (logFile || defaultLogFile());
@@ -745,6 +771,12 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
         // module version independently, so this is what turns a stale module pin into
         // a named mismatch instead of a late `unknown op` or an unchecked reply.
         caps = await handshake(session);
+        // A record names a process as well as a port. If that host exited and the
+        // port now belongs to another bridge (whose token happened to match, or which
+        // runs without auth), say so instead of driving the wrong app.
+        if (selected && typeof selected.pid === 'number' && caps?.pid !== undefined && caps.pid !== selected.pid)
+            throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
+                + '(the instance exited and its port was reused); select the instance again');
         requireOp(caps, 'eval', 'connect()'); // the helpers below, and every locator, ride on it
         await session.injectHelpers(); // once here; evalWvd re-injects after a page reload
     }
@@ -754,6 +786,8 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
     }
     const page = new Page(session, { defaultTimeout: timeout, interval, log: logger, backendTimeoutMs, caps });
     page.logFile = file; // where actions are being written (null if a custom log fn was passed)
+    if (activateHost && await page.activate())
+        await sleep(300);
     return page;
 }
 export class Page {
@@ -1139,6 +1173,21 @@ export class Page {
         finally {
             off();
         }
+    }
+    /** Bring THIS host's window to the foreground, targeting the process id the
+        host reported in its authenticated `hello` reply — so with several copies of
+        an app running, the one this page drives is the one raised (activateApp(name)
+        cannot tell them apart). macOS only: resolves false on other platforms, and
+        when the app could not be activated. Throws when the host does not report
+        its pid (a module older than this feature). connect({ activateHost: true })
+        calls it right after the handshake. */
+    async activate() {
+        const pid = this.caps?.pid;
+        if (typeof pid !== 'number')
+            throw new Error('page.activate() needs the host pid from the hello handshake, which this host does not report '
+                + '(its juce_webview_driver module predates it); use activateApp(name) or update the module');
+        this.log(`activate pid ${pid}`);
+        return activatePid(pid);
     }
     close() { this.session.close(); }
 }

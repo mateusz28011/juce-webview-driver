@@ -16,7 +16,10 @@ import {
   DEFAULT_PORT,
   clientVersion,
   loadDiscovery,
+  waitForInstance,
   type BridgeCapabilities,
+  type InstanceRecord,
+  type InstanceSelector,
 } from 'juce-webview-driver/shared';
 
 async function exercisePublicTypes(page: Page): Promise<void> {
@@ -60,3 +63,15 @@ async function exercisePublicTypes(page: Page): Promise<void> {
 }
 
 void connect({ activate: 'My App' }).then(exercisePublicTypes);
+
+// Instance selection: pick one running bridge, then connect to exactly that one.
+async function selectInstance(): Promise<void> {
+  const rec: InstanceRecord = await waitForInstance({ label: /Synth/, startedAfter: Date.now() - 1000 }, { timeout: 5000, signal: AbortSignal.timeout(6000) });
+  const port: number = rec.port;
+  const byRecord: Page = await connect({ instance: rec, activateHost: true });
+  const bySelector: Page = await connect({ instance: { pid: 123 } satisfies InstanceSelector, instanceTimeout: 2000 });
+  const pid: number | undefined = byRecord.caps?.pid;
+  const raised: boolean = await bySelector.activate();
+  void [port, pid, raised];
+}
+void selectInstance;

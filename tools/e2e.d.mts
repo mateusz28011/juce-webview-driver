@@ -1,5 +1,5 @@
 import type { Socket } from 'node:net';
-import type { BridgeCapabilities } from './shared.mjs';
+import type { BridgeCapabilities, InstanceRecord, InstanceSelector } from './shared.mjs';
 export { BridgeOpError } from './shared.mjs';
 export type { BridgeError, BridgeErrorCode } from './shared.mjs';
 type ProtocolMessage = Record<string, unknown>;
@@ -76,7 +76,19 @@ export type ConnectOptions = {
     logFile?: string;
     logEcho?: boolean;
     backendTimeoutMs?: number;
+    /** Foreground the app with this name before connecting (macOS; see activateApp). */
     activate?: string;
+    /** Which running bridge to connect to: a selector (resolved with waitForInstance
+        from ./shared) or a record it returned. Its port and token are used together;
+        `port`/`token` and $WEBVIEW_DRIVER_PORT/$WEBVIEW_DRIVER_TOKEN must not be mixed
+        in. The host's pid in `hello` must match the record's, or connect() fails. */
+    instance?: InstanceSelector | InstanceRecord;
+    /** How long a selector `instance` may wait for its bridge to appear, in ms
+        (default 0: it must already be running). */
+    instanceTimeout?: number;
+    /** After authenticating (and confirming the instance), foreground the host
+        process by its pid — see page.activate(). macOS only; elsewhere a no-op. */
+    activateHost?: boolean;
 };
 export type LocatorState = {
     visible: boolean;
@@ -172,7 +184,7 @@ declare class Session {
     evalWvd<T = unknown>(code: string, opts?: RequestOptions): Promise<T>;
     close(): void;
 }
-export declare function connect({ host, port, token, timeout, interval, log, logFile, logEcho, backendTimeoutMs, activate }?: ConnectOptions): Promise<Page>;
+export declare function connect({ host, port, token, timeout, interval, log, logFile, logEcho, backendTimeoutMs, activate, instance, instanceTimeout, activateHost }?: ConnectOptions): Promise<Page>;
 export declare class Page {
     readonly session: Session;
     readonly defaultTimeout: number;
@@ -323,6 +335,14 @@ export declare class Page {
             h: number;
         }>;
     }>;
+    /** Bring THIS host's window to the foreground, targeting the process id the
+        host reported in its authenticated `hello` reply — so with several copies of
+        an app running, the one this page drives is the one raised (activateApp(name)
+        cannot tell them apart). macOS only: resolves false on other platforms, and
+        when the app could not be activated. Throws when the host does not report
+        its pid (a module older than this feature). connect({ activateHost: true })
+        calls it right after the handshake. */
+    activate(): Promise<boolean>;
     close(): void;
 }
 export declare class Locator {

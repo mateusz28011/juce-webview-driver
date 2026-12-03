@@ -46,16 +46,130 @@ function pidAlive(pid: unknown): boolean {
  *  present a readable instance list instead of blindly picking the lowest port.
  *  Records whose `pid` no longer exists (a host that crashed without removing its
  *  file) are skipped, so a stale file is never picked over a live instance. */
-export function listInstances(): Array<Discovery & { port: number }> {
+export function listInstances(): InstanceRecord[] {
   const dir = path.join(os.homedir(), '.juce_webview_driver.d');
   try {
     return fs.readdirSync(dir)
       .filter((f) => f.endsWith('.json'))
       .map((f) => readDiscoveryFile(path.join(dir, f)))
-      .filter((d): d is Discovery & { port: number } => d !== null && typeof d.port === 'number')
+      .filter((d): d is InstanceRecord => d !== null && typeof d.port === 'number')
       .filter((d) => pidAlive(d.pid))
       .sort((a, b) => a.port - b.port);
   } catch { return []; }
+}
+
+/** A discovery record known to name a port: what listInstances() and
+ *  waitForInstance() return. Its `port` and `token` belong together — never
+ *  pair one record's port with another's token. */
+export type InstanceRecord = Discovery & { port: number };
+
+/** Which running bridge to pick, over the fields hosts already publish. Every
+ *  given field must match. An empty selector means "any instance" and keeps the
+ *  default pick (the lowest live port).
+ *  - `pid`: the host process id (one process can host several bridges, e.g. two
+ *    editors in one DAW: add `label` to tell those apart);
+ *  - `label`: the embedder's setInstanceLabel() text, exact string or RegExp;
+ *  - `processName`: the host executable's name, exact string or RegExp;
+ *  - `startedAt`: the bridge start time exactly as published (ISO-8601);
+ *  - `startedAfter`: the bridge started at or after this time (a record without
+ *    `startedAt` never matches). Take `Date.now()` before launching a host, then
+ *    wait with `{ startedAfter }` to get that launch and not an older copy. */
+export interface InstanceSelector {
+  pid?: number;
+  label?: string | RegExp;
+  processName?: string | RegExp;
+  startedAt?: string;
+  startedAfter?: Date | string | number;
+}
+
+export interface WaitForInstanceOptions {
+  /** How long to wait for a match, in ms (default 10000). 0 checks once. */
+  timeout?: number;
+  /** Re-scan interval while waiting, in ms (default 100). */
+  interval?: number;
+  /** Abort the wait; the promise rejects with the signal's reason. */
+  signal?: AbortSignal;
+}
+
+const SELECTOR_KEYS = new Set(['pid', 'label', 'processName', 'startedAt', 'startedAfter']);
+
+function selectorTime(v: Date | string | number): number {
+  const t = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(v);
+  if (!Number.isFinite(t)) throw new TypeError(`instance selector: startedAfter is not a valid time: ${String(v)}`);
+  return t;
+}
+
+const textMatches = (want: string | RegExp, got: unknown): boolean =>
+  typeof got === 'string' && (want instanceof RegExp ? new RegExp(want.source, want.flags.replace(/[gy]/g, '')).test(got) : got === want);
+
+/** A one-line description of a record, for selection errors. */
+function describeInstance(r: InstanceRecord): string {
+  const bits = [`port ${r.port}`];
+  if (r.pid !== undefined) bits.push(`pid ${r.pid}`);
+  if (r.label) bits.push(`label ${JSON.stringify(r.label)}`);
+  if (r.processName) bits.push(`process ${JSON.stringify(r.processName)}`);
+  if (r.startedAt) bits.push(`started ${r.startedAt}`);
+  return bits.join(', ');
+}
+
+const describeSelector = (sel: InstanceSelector): string => JSON.stringify(sel, (_k, v: unknown) =>
+  v instanceof RegExp ? String(v) : v);
+
+/** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
+ *  to appear. Resolves with ONE discovery record (port and token together).
+ *
+ *  - Only live per-port records count (see listInstances): a record whose host
+ *    process exited is skipped. The legacy single file is not consulted.
+ *  - An explicit selector that matches more than one instance rejects at once,
+ *    naming them — narrow it rather than get an arbitrary one. An empty selector
+ *    resolves to the lowest live port, like connect() without options.
+ *  - A record cannot prove its port was not reused after its host died and its
+ *    pid was recycled: connect({ instance }) confirms the pid against the
+ *    authenticated `hello` reply before handing back a Page.
+ *
+ *    const t = Date.now();
+ *    launchHost();
+ *    const rec = await waitForInstance({ startedAfter: t, label: 'Synth A' }, { timeout: 20000 });
+ *    const page = await connect({ instance: rec }); */
+export async function waitForInstance(selector: InstanceSelector = {}, { timeout = 10000, interval = 100, signal }: WaitForInstanceOptions = {}): Promise<InstanceRecord> {
+  for (const k of Object.keys(selector)) {
+    if (!SELECTOR_KEYS.has(k)) throw new TypeError(`unknown instance selector key "${k}" (use pid, label, processName, startedAt, startedAfter)`);
+  }
+  const after = selector.startedAfter !== undefined ? selectorTime(selector.startedAfter) : null;
+  const explicit = Object.values(selector).some((v) => v !== undefined);
+  const match = (r: InstanceRecord): boolean => {
+    if (selector.pid !== undefined && r.pid !== selector.pid) return false;
+    if (selector.label !== undefined && !textMatches(selector.label, r.label)) return false;
+    if (selector.processName !== undefined && !textMatches(selector.processName, r.processName)) return false;
+    if (selector.startedAt !== undefined && r.startedAt !== selector.startedAt) return false;
+    if (after !== null) {
+      const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN;
+      if (!(t >= after)) return false;
+    }
+    return true;
+  };
+  const deadline = Date.now() + Math.max(0, timeout);
+  for (;;) {
+    signal?.throwIfAborted();
+    const all = listInstances();
+    const hits = all.filter(match);
+    if (hits.length === 1 || (hits.length > 1 && !explicit)) return hits[0];
+    if (hits.length > 1) {
+      throw new Error(`${hits.length} running instances match ${describeSelector(selector)}:\n`
+        + hits.map((h) => `  ${describeInstance(h)}`).join('\n')
+        + '\nnarrow the selector (pid, label, startedAfter) so it names one');
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new Error(`no running instance matches ${describeSelector(selector)} within ${timeout}ms; `
+        + (all.length ? `running:\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running'));
+    }
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, Math.min(interval, left));
+      const onAbort = () => { clearTimeout(t); reject(signal!.reason); };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
 }
 
 /** The port the host tries first (it scans upward on collision); clients fall
@@ -86,6 +200,9 @@ export interface BridgeCapabilities {
   screenshotAvailable: boolean;
   authRequired: boolean;
   moduleVersion?: string;
+  /** The host process id, from the authenticated `hello` reply. Absent on hosts
+   *  built against a module older than the release that started reporting it. */
+  pid?: number;
 }
 
 /** Stable machine-readable codes for op-reply errors (`{ok:false, error:{code,message}}`).
@@ -157,6 +274,7 @@ export function parseHello(reply: Record<string, unknown> | null | undefined): B
     screenshotAvailable: reply.screenshotAvailable === true,
     authRequired: reply.authRequired === true,
     ...(typeof reply.moduleVersion === 'string' ? { moduleVersion: reply.moduleVersion } : {}),
+    ...(typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0 ? { pid: reply.pid } : {}),
   };
 }
 

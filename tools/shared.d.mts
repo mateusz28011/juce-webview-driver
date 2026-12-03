@@ -17,9 +17,56 @@ export interface Discovery {
  *  present a readable instance list instead of blindly picking the lowest port.
  *  Records whose `pid` no longer exists (a host that crashed without removing its
  *  file) are skipped, so a stale file is never picked over a live instance. */
-export declare function listInstances(): Array<Discovery & {
+export declare function listInstances(): InstanceRecord[];
+/** A discovery record known to name a port: what listInstances() and
+ *  waitForInstance() return. Its `port` and `token` belong together — never
+ *  pair one record's port with another's token. */
+export type InstanceRecord = Discovery & {
     port: number;
-}>;
+};
+/** Which running bridge to pick, over the fields hosts already publish. Every
+ *  given field must match. An empty selector means "any instance" and keeps the
+ *  default pick (the lowest live port).
+ *  - `pid`: the host process id (one process can host several bridges, e.g. two
+ *    editors in one DAW: add `label` to tell those apart);
+ *  - `label`: the embedder's setInstanceLabel() text, exact string or RegExp;
+ *  - `processName`: the host executable's name, exact string or RegExp;
+ *  - `startedAt`: the bridge start time exactly as published (ISO-8601);
+ *  - `startedAfter`: the bridge started at or after this time (a record without
+ *    `startedAt` never matches). Take `Date.now()` before launching a host, then
+ *    wait with `{ startedAfter }` to get that launch and not an older copy. */
+export interface InstanceSelector {
+    pid?: number;
+    label?: string | RegExp;
+    processName?: string | RegExp;
+    startedAt?: string;
+    startedAfter?: Date | string | number;
+}
+export interface WaitForInstanceOptions {
+    /** How long to wait for a match, in ms (default 10000). 0 checks once. */
+    timeout?: number;
+    /** Re-scan interval while waiting, in ms (default 100). */
+    interval?: number;
+    /** Abort the wait; the promise rejects with the signal's reason. */
+    signal?: AbortSignal;
+}
+/** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
+ *  to appear. Resolves with ONE discovery record (port and token together).
+ *
+ *  - Only live per-port records count (see listInstances): a record whose host
+ *    process exited is skipped. The legacy single file is not consulted.
+ *  - An explicit selector that matches more than one instance rejects at once,
+ *    naming them — narrow it rather than get an arbitrary one. An empty selector
+ *    resolves to the lowest live port, like connect() without options.
+ *  - A record cannot prove its port was not reused after its host died and its
+ *    pid was recycled: connect({ instance }) confirms the pid against the
+ *    authenticated `hello` reply before handing back a Page.
+ *
+ *    const t = Date.now();
+ *    launchHost();
+ *    const rec = await waitForInstance({ startedAfter: t, label: 'Synth A' }, { timeout: 20000 });
+ *    const page = await connect({ instance: rec }); */
+export declare function waitForInstance(selector?: InstanceSelector, { timeout, interval, signal }?: WaitForInstanceOptions): Promise<InstanceRecord>;
 /** The port the host tries first (it scans upward on collision); clients fall
  *  back to it when no discovery file exists. Mirrors WebViewDriver::start(). */
 export declare const DEFAULT_PORT = 8930;
@@ -46,6 +93,9 @@ export interface BridgeCapabilities {
     screenshotAvailable: boolean;
     authRequired: boolean;
     moduleVersion?: string;
+    /** The host process id, from the authenticated `hello` reply. Absent on hosts
+     *  built against a module older than the release that started reporting it. */
+    pid?: number;
 }
 /** Stable machine-readable codes for op-reply errors (`{ok:false, error:{code,message}}`).
  *  Branch on `code`, never the human `message`. Mirrors the C++ makeError() sites and
