@@ -197,7 +197,11 @@ export const PAGE_HELPERS = `(() => {
   // scrollbars), scaled like its border box when it is transformed.
   var scrollport = function (p) {
     var pr = p.getBoundingClientRect();
-    if (typeof p.clientWidth !== 'number' || typeof p.clientHeight !== 'number')
+    // Only an HTML element has a scrollport. A non-HTML clipper (an <svg> with
+    // display:block gets overflow:hidden from the UA sheet) has no offset box
+    // and may report a 0x0 client box: it clips to its own border box.
+    if (typeof p.clientWidth !== 'number' || typeof p.clientHeight !== 'number'
+        || typeof p.offsetWidth !== 'number' || typeof p.offsetHeight !== 'number')
       return { l: pr.left, t: pr.top, r: pr.left + pr.width, b: pr.top + pr.height };
     var sx = p.offsetWidth ? pr.width / p.offsetWidth : 1, sy = p.offsetHeight ? pr.height / p.offsetHeight : 1;
     var l = pr.left + (p.clientLeft || 0) * sx, t = pr.top + (p.clientTop || 0) * sy;
