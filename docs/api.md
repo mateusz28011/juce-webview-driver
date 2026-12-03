@@ -190,6 +190,17 @@ top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webv
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
 
+#### Known limits on Windows (WebView2)
+
+`undefined` is recovered only for a script the host classifies as one
+expression statement; anything else keeps WebView2's `null`. Such a script runs
+inside a wrapper (and, if it ends with `;` and comments, cut before them), so
+line numbers in its stack traces count from the wrapper: the script's first
+line is not reported as line 1. A statement script (`f(); // done`) may take up
+to nine WebView2 requests to classify. For the same result on every platform,
+end the script with the expression whose value you need, or return JSON
+(`JSON.stringify(...)`).
+
 ### `page.evaluateAsync(expr, options?)`
 
 `evaluateAsync<T>(expr: string, { timeout }?: EvaluateAsyncOptions): Promise<T>` —
