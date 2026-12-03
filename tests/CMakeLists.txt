@@ -78,6 +78,9 @@ endif()
 
 enable_testing()
 add_test(NAME webview_driver_tests COMMAND webview_driver_tests)
+# Hidden from the default run because it needs a decimal-comma locale (on Linux:
+# sudo locale-gen de_DE.UTF-8); here it must run, and fails without one.
+add_test(NAME webview_driver_locale_tests COMMAND webview_driver_tests "[locale]")
 
 # --- hosted WebView fixture ---------------------------------------------------
 # A real WebBrowserComponent with the driver attached, driven over the loopback
