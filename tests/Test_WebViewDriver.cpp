@@ -373,7 +373,10 @@ static std::string useDecimalCommaLocale()
     return {};
 }
 
-TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge]")
+// Needs a decimal-comma locale installed, so it is hidden from a default run (a host
+// that compiles this file into its own suite stays green without one). This repo's
+// ctest runs it explicitly: webview_driver_tests "[locale]".
+TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge][.locale]")
 {
     auto disc = tempDisc ("wvd_disc_locale.json");
     WebViewDriver bridge;
