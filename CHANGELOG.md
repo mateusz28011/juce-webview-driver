@@ -11,10 +11,10 @@ Nothing has to change. No export, public C++ header, CMake option of the module
 or protocol version (still 2) changed, and a 0.8.x client and host keep working
 together. What you may notice:
 
-- **Client and host version.** A 0.9 client against a 0.8.x host connects, but
-  `page.activate()` and `connect({ activateHost: true })` return `false` with a
-  process warning (`WVD_HOST_PID_UNKNOWN`) on macOS, because that host reports
-  no pid in `hello`. `waitForInstance` and `connect({ instance })` cannot
+- **Client and host version.** A 0.9 client against a 0.8.x host connects,
+  `connect({ activateHost: true })` included, but on macOS `page.activate()`
+  returns `false` and activation emits a process warning
+  (`WVD_HOST_PID_UNKNOWN`), because that host reports no pid in `hello`. `waitForInstance` and `connect({ instance })` cannot
   confirm such a host and say that its module is older. Update the module in
   the host to use them. A 0.8.x client against a 0.9 host ignores the new
   `hello` and discovery-record fields.
