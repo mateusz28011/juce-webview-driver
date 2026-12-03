@@ -486,6 +486,63 @@ TEST_CASE ("WebViewDriver eval returns the evaluator result and surfaces its err
     bridge.stop();
 }
 
+// A WebView2 ExecuteScript whose callback never fires: the wrapped evaluator fails
+// that eval at its deadline (shortened here) and the bridge answers the next one.
+TEST_CASE ("WebViewDriver keeps answering evals after a WebView2 evaluation never completes",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_stuck.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (18966, disc);
+    REQUIRE (port != 0);
+
+    bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+        [] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            if (script.contains ("never()")) return; // the callback is lost
+            cb (true, juce::var (7), {});
+        },
+        [] { return juce::String ("N"); },
+        [] (int, std::function<void()> f) { juce::Timer::callAfterDelay (200, std::move (f)); }));
+
+    auto c = authedClient (port, tokenOf (disc));
+
+    REQUIRE (sendLine (*c, R"j({"id":30,"op":"eval","code":"never()"})j"));
+    REQUIRE (sendLine (*c, R"j({"id":31,"op":"eval","code":"queued()"})j"));
+    // Both replies are written at the deadline, often in one read: split them here
+    // (recvReply keeps only the first line of what it reads).
+    juce::String both;
+    const auto start = juce::Time::getMillisecondCounter();
+    while (both.indexOfChar ('\n') == both.lastIndexOfChar ('\n') && juce::Time::getMillisecondCounter() - start < 3000)
+    {
+        pumpMessages (5);
+        if (c->waitUntilReady (true, 5) > 0)
+        {
+            char buf[4096];
+            const int n = c->read (buf, sizeof (buf), false);
+            if (n <= 0) break;
+            both += juce::String::fromUTF8 (buf, n);
+        }
+    }
+    const auto lines = juce::StringArray::fromLines (both.trimEnd());
+    REQUIRE (lines.size() == 2);
+    const auto stuck  = juce::JSON::parse (lines[0]);
+    const auto queued = juce::JSON::parse (lines[1]);
+    REQUIRE ((int) stuck.getProperty ("id", -1) == 30);
+    REQUIRE_FALSE ((bool) stuck.getProperty ("ok", true));
+    REQUIRE (stuck.getProperty ("error", {}).getProperty ("code", {}).toString() == "EVAL_ERROR");
+    REQUIRE ((int) queued.getProperty ("id", -1) == 31);
+    REQUIRE_FALSE ((bool) queued.getProperty ("ok", true));
+
+    REQUIRE (sendLine (*c, R"j({"id":32,"op":"eval","code":"later()"})j"));
+    const auto later = recvReply (*c, 3000);
+    REQUIRE ((int) later.getProperty ("id", -1) == 32);
+    REQUIRE ((bool) later.getProperty ("ok", false));
+    REQUIRE ((int) later.getProperty ("result", -1) == 7);
+
+    bridge.stop();
+}
+
 // WKWebView reports a successful script whose value is `undefined` as a nil result,
 // which JUCE hands over as var::undefined(). Serialised as-is it would put a bare
 // `undefined` into the reply line -- not JSON, so the client never matches a reply
@@ -690,6 +747,53 @@ TEST_CASE ("keepUndefined runs one evaluation at a time, in the order they arriv
     REQUIRE (sent[4].endsWith ("v)((\nv = 2\n))"));
     waiting.back() (true, juce::var (2), {});
     REQUIRE (finished == std::vector<juce::String> { "first", "second" });
+}
+
+TEST_CASE ("keepUndefined fails a stuck evaluation and the queue behind it at its deadline, then keeps working",
+           "[webview_driver][eval_completion]")
+{
+    // A WebView2 ExecuteScript whose callback never fires must not hold back every
+    // later evaluation, as the serial queue otherwise would.
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    std::vector<std::pair<int, std::function<void()>>> timers;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& s, WebViewDriver::EvalCallback cb)
+    {
+        sent.push_back (s);
+        waiting.push_back (std::move (cb));
+    },
+    [] { return juce::String ("N"); },
+    [&] (int ms, std::function<void()> f) { timers.emplace_back (ms, std::move (f)); });
+
+    std::vector<std::pair<bool, juce::String>> first, second, third;
+    evaluate ("stuck()", [&] (bool ok, juce::var, juce::String e) { first.emplace_back (ok, e); });
+    evaluate ("queued()", [&] (bool ok, juce::var, juce::String e) { second.emplace_back (ok, e); });
+    REQUIRE (sent.size() == 1);
+    REQUIRE (timers.size() == 1);
+    REQUIRE (timers[0].first == webview_driver::detail::kEvalDeadlineMs);
+
+    timers[0].second(); // the deadline passes; the callback never came
+    REQUIRE (first.size() == 1);
+    REQUIRE_FALSE (first[0].first);
+    REQUIRE (first[0].second.contains ("did not complete"));
+    REQUIRE (second.size() == 1);   // failed without being sent
+    REQUIRE_FALSE (second[0].first);
+    REQUIRE (sent.size() == 1);
+
+    waiting[0] (true, juce::var ("N:u"), {}); // a late callback is ignored
+    REQUIRE (first.size() == 1);
+    REQUIRE (sent.size() == 1);
+
+    // The next evaluation runs as usual, and its finished request's timer is a no-op.
+    evaluate ("6 * 7", [&] (bool ok, juce::var v, juce::String) { third.emplace_back (ok, v.toString()); });
+    REQUIRE (sent.size() == 2);
+    waiting[1] (true, juce::var (42), {});
+    REQUIRE (third.size() == 1);
+    REQUIRE (third[0] == std::pair<bool, juce::String> (true, "42"));
+    for (auto& t : timers)
+        t.second();
+    REQUIRE (third.size() == 1);
+    REQUIRE (first.size() == 1);
 }
 
 TEST_CASE ("keepUndefined finds the semicolons of a large statement script in linear time",

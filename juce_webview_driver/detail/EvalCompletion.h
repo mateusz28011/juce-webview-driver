@@ -37,7 +37,9 @@
         `undefined`.
       - Evaluations run one at a time, in the order they arrive, so a script
         whose classification takes several requests is never overtaken by a
-        later one.
+        later one. A plain expression takes one request. A request unanswered
+        for kEvalDeadlineMs fails its evaluation and the ones queued behind it,
+        so a lost WebView2 callback cannot hold the bridge up for good.
 
     Header-only so the hosted fixture can drive it against WKWebView and
     WebKitGTK as well (tests/Test_HostedWebView.cpp).
@@ -123,13 +125,24 @@ struct EvalCompletionScripts
     }
 };
 
+/** How long one WebView2 request may go unanswered before its evaluation fails. */
+constexpr int kEvalDeadlineMs = 30000;
+
+/** Runs `f` on the message thread after `ms` milliseconds. */
+using ScheduleFn = std::function<void (int ms, std::function<void()> f)>;
+
 /** Wraps a WebView2-style evaluator (top-level undefined, a throw and a script that
     does not parse all arrive as a null result) so that an expression script reports
     undefined as var::undefined(). Every code path runs the code at most once, and
-    evaluations run one at a time in arrival order. Call it on the message thread.
-    `nonce` makes each request's tags unguessable; tests pass a fixed one. */
+    evaluations run one at a time in arrival order. A request still unanswered after
+    kEvalDeadlineMs fails its evaluation and every one queued behind it (those never
+    ran); a late answer is ignored and later evaluations run as usual. Call it on the
+    message thread. `nonce` makes each request's tags unguessable and `schedule`
+    arms the deadline; tests pass their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
-                                            std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); })
+                                            std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); },
+                                            ScheduleFn schedule = [] (int ms, std::function<void()> f)
+                                            { juce::Timer::callAfterDelay (ms, std::move (f)); })
 {
     using Callback = WebViewDriver::EvalCallback;
 
@@ -139,11 +152,14 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
         Callback done;
         EvalCompletionScripts s;
         juce::Array<int> cuts; // semicolon positions still to try, last first
+        int request = 0;       // the request in flight; earlier answers and deadlines are stale
+        bool settled = false;  // done has been called
     };
 
     struct Serial
     {
         WebViewDriver::EvalFn run;
+        ScheduleFn schedule;
         std::deque<std::shared_ptr<Evaluation>> queue;
         bool busy = false;
     };
@@ -154,6 +170,7 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
     {
         using Q = std::shared_ptr<Serial>;
         using E = std::shared_ptr<Evaluation>;
+        using Handler = std::function<void (const Q&, bool, juce::var, juce::String)>;
 
         static void next (const Q& q)
         {
@@ -169,32 +186,67 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                 runAsWritten (q, e);
         }
 
+        static void settle (const E& e, bool ok, juce::var value, juce::String error)
+        {
+            e->settled = true;
+            e->done (ok, std::move (value), std::move (error));
+        }
+
         static void finish (const Q& q, const E& e, bool ok, juce::var value, juce::String error)
         {
-            e->done (ok, std::move (value), std::move (error));
+            settle (e, ok, std::move (value), std::move (error));
             q->busy = false;
             next (q);
         }
 
+        // The request in flight never answered: fail it and everything behind it.
+        static void expire (const Q& q, const E& e)
+        {
+            auto behind = std::move (q->queue);
+            q->queue.clear();
+            settle (e, false, juce::var(), "WebView2 did not complete the evaluation within "
+                                               + juce::String (kEvalDeadlineMs / 1000) + " s");
+            for (auto& b : behind)
+                settle (b, false, juce::var(), "not run: an earlier WebView2 evaluation did not complete");
+            q->busy = false;
+            next (q);
+        }
+
+        // Sends one request of `e` and hands its answer to `onAnswer`, unless the
+        // evaluation has settled (its deadline passed) by then.
+        static void send (const Q& q, const E& e, const juce::String& script, Handler onAnswer)
+        {
+            const auto request = ++e->request;
+            std::weak_ptr<Serial> weak = q;
+
+            q->schedule (kEvalDeadlineMs, [weak, e, request]
+            {
+                auto qq = weak.lock();
+                if (qq != nullptr && ! e->settled && e->request == request)
+                    expire (qq, e);
+            });
+
+            q->run (script, [weak, e, request, handle = std::move (onAnswer)] (bool ok, juce::var value, juce::String error)
+            {
+                auto qq = weak.lock();
+                if (qq != nullptr && ! e->settled && e->request == request)
+                    handle (qq, ok, std::move (value), std::move (error));
+            });
+        }
+
         static void runAsWritten (const Q& q, const E& e)
         {
-            std::weak_ptr<Serial> weak = q;
-            q->run (e->code, [weak, e] (bool ok, juce::var value, juce::String error)
+            send (q, e, e->code, [e] (const Q& qq, bool ok, juce::var value, juce::String error)
             {
-                if (auto qq = weak.lock())
-                    finish (qq, e, ok, std::move (value), std::move (error));
+                finish (qq, e, ok, std::move (value), std::move (error));
             });
         }
 
         // `parsed`: a parse-only request has already accepted this expression.
         static void tryExpression (const Q& q, const E& e, const juce::String& expr, bool parsed)
         {
-            std::weak_ptr<Serial> weak = q;
-            q->run (e->s.tagged (expr), [weak, e, expr, parsed] (bool ok, juce::var result, juce::String error)
+            send (q, e, e->s.tagged (expr), [e, expr, parsed] (const Q& qq, bool ok, juce::var result, juce::String error)
             {
-                auto qq = weak.lock();
-                if (qq == nullptr) return;
-
                 if (ok && result.isString())
                 {
                     if (result.toString() == e->s.undefinedTag) return finish (qq, e, true, juce::var::undefined(), {});
@@ -206,10 +258,8 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                 if (parsed) // the code ran: its value serialises to null, or it threw
                     return ok ? finish (qq, e, true, juce::var(), {}) : finish (qq, e, false, juce::var(), error);
 
-                qq->run (e->s.parseOnly (e->s.tagged (expr)), [weak, e, ok, error] (bool probeOk, juce::var p, juce::String probeError)
+                send (qq, e, e->s.parseOnly (e->s.tagged (expr)), [e, ok, error] (const Q& q2, bool probeOk, juce::var p, juce::String probeError)
                 {
-                    auto q2 = weak.lock();
-                    if (q2 == nullptr) return;
                     if (probeOk && p.isString() && p.toString() == e->s.parsedTag)
                         return ok ? finish (q2, e, true, juce::var(), {}) : finish (q2, e, false, juce::var(), error);
                     if (! probeOk)
@@ -239,11 +289,8 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
             const auto expr = e->code.substring (0, at);
             const auto rest = e->code.substring (at + 1);
 
-            std::weak_ptr<Serial> weak = q;
-            q->run (e->s.cutProbe (e->code, expr, rest), [weak, e, expr] (bool ok, juce::var p, juce::String error)
+            send (q, e, e->s.cutProbe (e->code, expr, rest), [e, expr] (const Q& qq, bool ok, juce::var p, juce::String error)
             {
-                auto qq = weak.lock();
-                if (qq == nullptr) return;
                 if (! ok)
                     return finish (qq, e, false, juce::var(), error);
                 if (p.isString() && p.toString() == e->s.parsedTag)
@@ -254,7 +301,8 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
     };
 
     auto serial = std::make_shared<Serial>();
-    serial->run = std::move (evaluate);
+    serial->run      = std::move (evaluate);
+    serial->schedule = std::move (schedule);
 
     return [serial, makeNonce = std::move (nonce)] (const juce::String& code, Callback done)
     {
