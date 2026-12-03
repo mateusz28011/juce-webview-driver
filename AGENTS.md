@@ -136,7 +136,8 @@ Linux.
 
 - WKWebView `evaluateJavascript` stalls on >~100 KB returns — chunk via
   `readBig`. An `undefined` eval result comes back as a reply without `result`
-  (bare `undefined` in the reply line is not JSON and used to hang the request).
+  (bare `undefined` in the reply line is not JSON and used to hang the request),
+  except on WebView2, whose `ExecuteScript` serialises it as `null`.
 - A backgrounded host window makes the page report `document.hidden === true`
   (apps pause polling → stale reads). Use `connect({ activate: '<App Name>' })`.
 - Synthetic input is `isTrusted === false`: ordinary component handlers fire

@@ -24,9 +24,9 @@ commit comparisons are available from the linked GitHub Releases.
   scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the
   request times out: the host omits `result` from the reply, so
-  `page.evaluate` resolves to `undefined`. On Windows (WebView2, which reports
-  `undefined` as `null`) the host evaluates expressions in a small wrapper to
-  tell the two apart; statements still run unwrapped.
+  `page.evaluate` resolves to `undefined` on macOS and Linux. On Windows,
+  WebView2 serialises a top-level `undefined` as `null`, so `page.evaluate`
+  resolves to `null` there.
 
 ## [0.8.1] - 2026-10-13
 

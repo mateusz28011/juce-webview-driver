@@ -26,7 +26,6 @@
 #if WEBVIEW_DRIVER_ENABLED
 
 #include "CaptureScript.h"
-#include "EvalEnvelope.h"
 #include "LayerDebug.h"
 #include "Screenshot.h"
 
@@ -1833,8 +1832,7 @@ void connect (WebViewDriver& bridge, juce::WebBrowserComponent& webView, juce::C
     juce::Component::SafePointer<juce::WebBrowserComponent> wv (&webView);
     juce::Component::SafePointer<juce::Component>           bc (&boundsComponent);
 
-    // Runs `code` as-is: the plain path everywhere but WebView2.
-    auto evalRaw = [wv] (const juce::String& code, WebViewDriver::EvalCallback cb) mutable
+    bridge.setEvalFunction ([wv] (const juce::String& code, WebViewDriver::EvalCallback cb) mutable
     {
         if (auto* w = wv.getComponent())
         {
@@ -1845,43 +1843,13 @@ void connect (WebViewDriver& bridge, juce::WebBrowserComponent& webView, juce::C
                 else if (const auto* res = r.getResult())
                     cb (true, *res, {});
                 else
-                    cb (true, juce::var(), {});
+                    cb (true, juce::var(), {}); // Windows: success-or-null indistinguishable
             });
         }
         else
         {
             cb (false, juce::var(), "webview gone");
         }
-    };
-
-    // WebView2 reports `undefined` as null; the envelope (EvalEnvelope.h) keeps them
-    // apart. Elsewhere JUCE already passes var::undefined() through.
-    const auto nonce = juce::Uuid().toString();
-
-    bridge.setEvalFunction ([wv, evalRaw, nonce] (const juce::String& code, WebViewDriver::EvalCallback cb) mutable
-    {
-        const auto wrapped = detail::kUseEvalEnvelope ? detail::wrapEvalForEnvelope (code, nonce) : juce::String();
-        if (wrapped.isEmpty())
-            return evalRaw (code, cb);
-
-        auto* w = wv.getComponent();
-        if (w == nullptr)
-            return cb (false, juce::var(), "webview gone");
-
-        w->evaluateJavascript (wrapped, [evalRaw, code, cb, nonce] (juce::WebBrowserComponent::EvaluationResult r) mutable
-        {
-            if (const auto* err = r.getError())
-                return cb (false, juce::var(), err->message);
-
-            juce::var value;
-            const auto* res = r.getResult();
-            switch (detail::decodeEvalEnvelope (res != nullptr ? *res : juce::var(), nonce, value))
-            {
-                case detail::EnvelopeResult::undefinedValue: return cb (true, juce::var::undefined(), {});
-                case detail::EnvelopeResult::value:          return cb (true, value, {});
-                case detail::EnvelopeResult::notEnvelope:    return evalRaw (code, cb); // not an expression: nothing ran
-            }
-        });
     });
 
     bridge.setBoundsFunction ([bc]() mutable -> juce::Rectangle<int>

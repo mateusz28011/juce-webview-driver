@@ -1272,33 +1272,6 @@ test('pointer actions dispatch at the verified hit point, not the centre', async
   } finally { server.close(); }
 });
 
-// The WebView2 eval envelope (detail/EvalEnvelope.h) runs under V8 there, as here.
-function envelopeScript(code, nonce = 'N') {
-  const src = fs.readFileSync(new URL('../juce_webview_driver/detail/EvalEnvelope.h', import.meta.url), 'utf8');
-  const open = 'R"WVDENV(', start = src.indexOf(open), end = src.indexOf(')WVDENV"');
-  assert.ok(start >= 0 && end > start, 'envelope raw-literal markers not found');
-  return src.slice(start + open.length, end).replaceAll('@NONCE@', nonce).replace('@CODE@', () => code);
-}
-
-test('the WebView2 eval envelope tells undefined from null and keeps script semantics', () => {
-  const ctx = vm.createContext({ calls: 0 });
-  const run = (code) => JSON.parse(JSON.stringify(vm.runInContext(envelopeScript(code), ctx)));
-  assert.deepEqual(run('void 0'), { __wvdEnvelope: 'N', undefined: true });
-  assert.deepEqual(run('(() => { calls++; })()'), { __wvdEnvelope: 'N', undefined: true });
-  assert.equal(ctx.calls, 1, 'the expression ran exactly once');
-  assert.deepEqual(run('null'), { __wvdEnvelope: 'N', json: 'null' });
-  assert.deepEqual(run('({ a: [1, "x"] })'), { __wvdEnvelope: 'N', json: '{"a":[1,"x"]}' });
-  assert.deepEqual(run('"s" // trailing comment'), { __wvdEnvelope: 'N', json: '"s"' });
-  assert.deepEqual(run('() => 1'), { __wvdEnvelope: 'N', json: null }, 'a function reads as null, as raw');
-  assert.deepEqual(run('(() => { const o = {}; o.o = o; return o; })()'), { __wvdEnvelope: 'N', json: null }, 'cyclic -> null, not a failed envelope');
-  assert.deepEqual(run('(() => { calls++; throw new Error("x"); })()'), { __wvdEnvelope: 'N', threw: true });
-  assert.equal(ctx.calls, 2, 'a throwing expression is not re-run');
-  assert.deepEqual(run('this === globalThis'), { __wvdEnvelope: 'N', json: 'true' }, 'this is the global object');
-  // Statements are a SyntaxError before anything runs; the host then runs them raw.
-  assert.throws(() => vm.runInContext(envelopeScript('calls++; var a = 1; a'), ctx), { name: 'SyntaxError' });
-  assert.equal(ctx.calls, 2, 'nothing ran');
-});
-
 test('evaluate resolves undefined when the host reply carries no result', async () => {
   // A host answers a top-level `undefined` value with { ok: true } and no `result`.
   const { server, port } = await startMock({ onEval: (code) => (code === 'void 0' ? undefined : 'ok') });
