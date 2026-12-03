@@ -142,16 +142,22 @@ void runEval (const WebViewDriver::EvalFn& fn, const juce::String& code, bool re
         fn (code, std::move (done));
 }
 
-// An evaluator that was replaced or stopped: keepUndefined()'s fails what it still
-// owes with `why` and ignores late answers, on the message thread.
+// An evaluator that was replaced or stopped: keepUndefined()'s is retired before
+// this returns, on any thread, so a late answer dispatches nothing (no eval_big
+// chunk read or cleanup); what it still owes fails with `why` on the message
+// thread. The posted cancellation holds it weakly: if JUCE refuses the post
+// during shutdown, or the evaluator is gone first, nothing is kept alive.
 void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why)
 {
-    if (old == nullptr || old.target<detail::KeepUndefined>() == nullptr)
+    auto* k = old != nullptr ? old.target<detail::KeepUndefined>() : nullptr;
+    if (k == nullptr)
         return;
-    auto cancel = [retired = std::move (old), why]
+    k->retire (why);
+    std::weak_ptr<detail::KeepUndefinedQueue> retired = k->queue;
+    auto cancel = [retired, why]
     {
-        if (auto* k = retired.target<detail::KeepUndefined>())
-            k->cancel (why);
+        if (auto q = retired.lock())
+            q->cancel (why);
     };
     if (juce::MessageManager::existsAndIsCurrentThread())
         cancel();
@@ -1165,10 +1171,10 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //
     // Each eval completion fires on the message thread, so the whole state machine
     // runs there. The job holds no reference to its own callbacks: only the
-    // evaluator's pending completion does (on Windows also keepUndefined's queue
-    // and deadline timer, which let go of it the moment that evaluation settles),
-    // so a finished job is freed at once rather than holding its accumulated
-    // result, and an abandoned one when its evaluation fails or is dropped.
+    // evaluator's pending completion does (keepUndefined, on Windows, tracks an
+    // eval_big request only weakly, so the job and the evaluator it holds never
+    // own each other), so a finished job is freed at once rather than holding its
+    // accumulated result, and an abandoned one when its evaluation fails or is dropped.
     struct EvalBigJob : public std::enable_shared_from_this<EvalBigJob>
     {
         EvalBigJob (EvalFn f, std::weak_ptr<Connection> c, juce::var requestId, juce::String k)

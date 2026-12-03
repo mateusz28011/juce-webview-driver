@@ -694,6 +694,71 @@ TEST_CASE ("WebViewDriver stop lets go of a stuck evaluation, and a late answer 
     bridge.reset();
 }
 
+// stop() or connect() again on a thread other than the message thread retires the
+// evaluator before it returns: a completion the WebView delivers before the
+// message loop runs the posted cancellation dispatches nothing (no chunk read, no
+// cleanup). Nothing posted keeps the retired evaluator alive either: once the
+// WebView lets go of its pending completion, the eval_big job and the evaluator
+// are freed, whether or not the posted cancellation ever runs.
+TEST_CASE ("WebViewDriver retires the evaluator before an off-thread stop or replacement returns",
+           "[webview_driver][bridge][eval_completion]")
+{
+    for (const bool replace : { false, true })
+    {
+        INFO ((replace ? "setEvalFunction" : "stop") << " on another thread");
+
+        auto disc = tempDisc ("wvd_disc_eval_offthread.json");
+        WebViewDriver bridge;
+        const int port = bridge.start (19331, disc);
+        REQUIRE (port != 0);
+
+        std::vector<juce::String> sent;
+        std::vector<WebViewDriver::EvalCallback> waiting;
+        auto fn = webview_driver::detail::keepUndefined (
+            [&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+            {
+                sent.push_back (script);
+                waiting.push_back (std::move (cb));
+            },
+            [] { return juce::String ("N"); },
+            [] (int, std::function<void()>) {});
+        std::weak_ptr<webview_driver::detail::KeepUndefinedQueue> evaluator
+            = fn.target<webview_driver::detail::KeepUndefined>()->queue;
+        bridge.setEvalFunction (std::move (fn));
+
+        auto c = authedClient (port, tokenOf (disc));
+        REQUIRE (sendLine (*c, R"j({"id":70,"op":"eval_big","code":"'x'.repeat(10)"})j"));
+        const auto start = juce::Time::getMillisecondCounter();
+        while (sent.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+            pumpMessages (5);
+        REQUIRE (sent.size() == 1); // the init request, unanswered
+
+        std::thread other ([&]
+        {
+            if (replace)
+                bridge.setEvalFunction ([] (const juce::String&, WebViewDriver::EvalCallback cb) { cb (true, juce::var (1), {}); });
+            else
+                bridge.stop();
+        });
+        other.join();
+
+        // No pumping: the posted cancellation has not run. The init answer arrives.
+        auto init = std::move (waiting[0]);
+        waiting.clear();
+        init (true, juce::var (10), {});
+        CHECK (sent.size() == 1); // no chunk read and no cleanup went to the retired evaluator
+
+        // The WebView lets go of its completions: nothing else holds the job or the evaluator.
+        init = nullptr;
+        waiting.clear();
+        CHECK (evaluator.expired());
+
+        pumpMessages (20);
+        CHECK (sent.size() == 1);
+        bridge.stop();
+    }
+}
+
 // A request without keepUndefined (a 0.8.x client, every eval_big request) goes to
 // WebView2 the moment it arrives, as in 0.8.x: it waits behind no unanswered
 // request, its own or an opted-in one, and no deadline fails it.

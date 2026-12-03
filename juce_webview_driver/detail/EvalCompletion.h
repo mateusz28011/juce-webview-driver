@@ -75,6 +75,7 @@
 #include "WebViewDriver.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -521,9 +522,33 @@ struct KeepUndefinedQueue
     ScheduleFn schedule;
     std::deque<std::shared_ptr<KeepUndefinedEvaluation>> queue;
     std::shared_ptr<KeepUndefinedEvaluation> current; // the evaluation in flight, if any
-    std::vector<std::shared_ptr<KeepUndefinedEvaluation>> direct; // run as written, unanswered
+    // Run as written, unanswered. Held weakly: only the WebView's pending
+    // completion owns such an evaluation, so an eval_big job (which holds this
+    // evaluator to read its next chunk) and the evaluator never own each other.
+    std::vector<std::weak_ptr<KeepUndefinedEvaluation>> direct;
     bool busy = false;
     bool cancelled = false;
+    std::atomic<bool> retired { false }; // set by retire(), on any thread
+    juce::String retiredWhy;             // written once, before `retired`
+
+    // Any thread: from now on no answer, deadline or new evaluation dispatches
+    // anything. The first of them on the message thread (or the cancellation the
+    // caller posts) fails what is owed with `why`.
+    void retire (const juce::String& why)
+    {
+        if (retired.load())
+            return;
+        retiredWhy = why;
+        retired.store (true);
+    }
+
+    // Message thread: false once cancelled or retired (cancelling a retired queue now).
+    bool live()
+    {
+        if (! cancelled && retired.load())
+            cancel (retiredWhy);
+        return ! cancelled;
+    }
 
     // Fails what is owed and ignores whatever arrives later. The answers go out
     // before this returns; the evaluations are let go of first, so an answer
@@ -539,19 +564,20 @@ struct KeepUndefinedQueue
         if (current != nullptr)
             owed.push_front (std::move (current));
         current = nullptr;
-        for (auto& e : direct)
-            owed.push_back (std::move (e));
+        for (auto& w : direct)
+            if (auto e = w.lock())
+                owed.push_back (std::move (e));
         direct.clear();
         for (auto& e : owed)
             e->settle (false, juce::var(), why);
     }
 
     // Dropped without cancel(): what it still owes is answered all the same.
-    ~KeepUndefinedQueue() { cancel ("not completed: evaluator replaced"); }
+    ~KeepUndefinedQueue() { cancel (retired.load() ? retiredWhy : juce::String ("not completed: evaluator replaced")); }
 };
 
-// Callbacks hold the queue weakly and check that it was not cancelled: once the
-// evaluator is cancelled or dropped, a late answer or deadline does nothing.
+// Callbacks hold the queue weakly and check that it is live: once the evaluator
+// is retired, cancelled or dropped, a late answer or deadline does nothing.
 struct KeepUndefinedSteps
 {
     using Q = std::shared_ptr<KeepUndefinedQueue>;
@@ -605,14 +631,14 @@ struct KeepUndefinedSteps
         q->schedule (kEvalDeadlineMs, [weak, e, request]
         {
             auto qq = weak.lock();
-            if (qq != nullptr && ! qq->cancelled && ! e->settled && e->request == request)
+            if (qq != nullptr && qq->live() && ! e->settled && e->request == request)
                 expire (qq, e);
         });
 
         q->run (script, [weak, e, request, handle = std::move (onAnswer)] (bool ok, juce::var value, juce::String error)
         {
             auto qq = weak.lock();
-            if (qq != nullptr && ! qq->cancelled && ! e->settled && e->request == request)
+            if (qq != nullptr && qq->live() && ! e->settled && e->request == request)
                 handle (qq, ok, std::move (value), std::move (error));
         });
     }
@@ -692,16 +718,20 @@ struct KeepUndefined
 
         auto e  = std::make_shared<KeepUndefinedEvaluation>();
         e->done = std::move (done);
-        queue->direct.push_back (e);
+        auto& d = queue->direct;
+        d.erase (std::remove_if (d.begin(), d.end(), [] (const auto& w) { return w.expired(); }), d.end());
+        d.push_back (e);
 
         std::weak_ptr<KeepUndefinedQueue> weak = queue;
         queue->run (code, [weak, e] (bool ok, juce::var value, juce::String error)
         {
             auto q = weak.lock();
-            if (q == nullptr || q->cancelled || e->settled)
+            if (q == nullptr || ! q->live() || e->settled)
                 return;
-            auto& d = q->direct;
-            d.erase (std::remove (d.begin(), d.end(), e), d.end());
+            auto& pending = q->direct;
+            pending.erase (std::remove_if (pending.begin(), pending.end(),
+                                           [&e] (const auto& w) { return w.expired() || w.lock() == e; }),
+                           pending.end());
             e->settle (ok, std::move (value), std::move (error));
         });
     }
@@ -711,10 +741,16 @@ struct KeepUndefined
         the message thread. */
     void cancel (const juce::String& why) const { queue->cancel (why); }
 
+    /** Callable on any thread: once it returns, answers, deadlines and new
+        evaluations dispatch nothing; the first of them on the message thread, or a
+        cancel(), fails what is still owed with `why`. An answer already being
+        handled on the message thread when this is called may still finish. */
+    void retire (const juce::String& why) const { queue->retire (why); }
+
 private:
     bool refused (WebViewDriver::EvalCallback& done) const
     {
-        if (! queue->cancelled)
+        if (queue->live())
             return false;
         if (done)
             done (false, juce::var(), "not run: evaluator replaced");
@@ -748,8 +784,9 @@ private:
     never ran); a late answer is ignored and later evaluations run as usual. The
     returned EvalFn holds a KeepUndefined (std::function::target): the bridge runs a
     request that did not ask for `undefined` through its asWritten(), which submits
-    it at once with no deadline, and cancels the evaluator when it is replaced or the
-    bridge stops. Dropping it without cancel() fails
+    it at once with no deadline. When the evaluator is replaced or the bridge stops,
+    the bridge retires it on its own thread (late answers dispatch nothing from then
+    on) and cancels it on the message thread. Dropping it without cancel() fails
     what it still owes. Call it on the message thread. `nonce` makes each request's
     tags unguessable and `schedule` arms the deadline; tests pass their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
