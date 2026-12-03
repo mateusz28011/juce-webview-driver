@@ -36,13 +36,14 @@ function el({ tag = 'DIV', text = '', attrs = {}, style = {}, rect = { x: 0, y: 
 // qsa: Map(selector -> element list); the fake querySelectorAll just serves it,
 // so these tests pin __wvd's own logic (parsing, filtering, dedup, geometry) —
 // not the browser's CSS engine.
-function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {}, windowProps = null } = {}) {
+function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {}, windowProps = null, document: docProps = {} } = {}) {
   const document = {
     querySelectorAll: (s) => qsa.get(s) || [],
     elementFromPoint,
     getElementById: (id) => byId[id] || null,
     body,
     documentElement,
+    ...docProps,
   };
   const win = { document, ...(viewport ? { innerWidth: viewport.w, innerHeight: viewport.h } : {}) };
   if (windowProps) Object.setPrototypeOf(win, windowProps);
@@ -294,6 +295,46 @@ test('a transformed scroller clips fixed and absolute targets (it is their conta
     const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
     assert.equal(W.state(s.row).hit, false, JSON.stringify(style));
   }
+});
+
+test('a top-layer element (modal dialog, open popover, fullscreen) escapes every clip above it', () => {
+  // A modal <dialog>, an open popover or the fullscreen element is drawn in
+  // the top layer: no ancestor clips it, not even a transformed (or contained)
+  // scroller that would be the containing block of an ordinary fixed box.
+  // A selector the engine does not know throws; that must not break the probe.
+  const kinds = {
+    modal: { matches: (s) => s === ':modal' },
+    popover: { matches: (s) => { if (s === ':modal') throw new SyntaxError('unsupported'); return s === ':popover-open'; } },
+    fullscreen: { fullscreen: true },
+  };
+  for (const [kind, opts] of Object.entries(kinds)) {
+    for (const style of [{ transform: 'translateZ(0)' }, { containerType: 'inline-size' }]) {
+      const s = nestedScroller({ rowY: 300 });
+      s.row._style.position = 'fixed';
+      Object.assign(s.scroller._style, style);
+      if (opts.matches) s.row.matches = opts.matches;
+      const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+      const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 },
+        document: opts.fullscreen ? { fullscreenElement: s.row } : {} });
+      const what = `${kind} ${JSON.stringify(style)}`;
+      assert.equal(W.state(s.row).hit, true, `${what}: viewport-contained, hittable`);
+      assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(s.row))), { l: 0, t: 300, r: 200, b: 320 }, what);
+      assert.equal(W.scrollIntoViewIfNeeded(s.row), false, `${what}: nothing to scroll`);
+    }
+  }
+});
+
+test('a button inside a top-layer dialog is clipped by the dialog, not by the dialog\'s ancestors', () => {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', transform: 'scale(1)' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 250, w: 300, h: 100 }, parentNode: outer,
+    style: { position: 'fixed', overflowX: 'auto', overflowY: 'auto' }, matches: (s) => s === ':modal' });
+  const btnRect = { x: 10, y: 300, w: 50, h: 20 };
+  const btn = el({ tag: 'BUTTON', rect: btnRect, parentNode: dialog });
+  const W = installHelpers({ elementFromPoint: () => btn, viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(btn).hit, true, 'the transformed overflow:hidden ancestor does not clip the dialog');
+  btnRect.y = 360; // below the dialog's own scrollport: the dialog clips it
+  assert.equal(W.state(btn).hit, false, 'the dialog still clips its own content');
 });
 
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {

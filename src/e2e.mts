@@ -282,6 +282,17 @@ export const PAGE_HELPERS: string = `(() => {
   // real pointer's would. Points outside the part of el its containers show
   // are never probed, so a clipping container under a clipped row is no hit.
   var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
+  // Is n in the top layer (a modal <dialog>, an open popover, the fullscreen
+  // element)? It is drawn above everything, positioned against the viewport:
+  // no ancestor clips or transforms it. A selector this engine does not know
+  // throws (an older WebKit has no :popover-open); that one does not apply.
+  var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
+  var topLayer = function (n) {
+    try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
+    if (typeof n.matches !== 'function') return false;
+    for (var i = 0; i < TOP_LAYER.length; i++) { try { if (n.matches(TOP_LAYER[i])) return true; } catch (e) {} }
+    return false;
+  };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
   // document's root, where filter and backdrop-filter (and will-change for
@@ -356,6 +367,7 @@ export const PAGE_HELPERS: string = `(() => {
     for (var n = p; n && n.nodeType !== 9; n = flatParent(n)) {
       var cs = null; try { cs = getComputedStyle(n); } catch (e) {}
       if (cs && transformable(n, cs)) L = mul(ownLinear(cs), L);
+      if (topLayer(n)) break;
     }
     var span = function (m) {
       var xs = [0, m[0] * w, m[2] * h, m[0] * w + m[2] * h], ys = [0, m[1] * w, m[3] * h, m[1] * w + m[3] * h];
@@ -429,11 +441,14 @@ export const PAGE_HELPERS: string = `(() => {
   // An ancestor clips el only if it contains el's containing block: walking up
   // the flat tree, a position:fixed box skips ancestors until one that
   // establishes a containing block for it (transform, filter, contain, ...), an
-  // absolute box until a positioned one or such an ancestor.
+  // absolute box until a positioned one or such an ancestor. The walk ends at
+  // a top-layer element: nothing above it clips it, and a fixed one stays put
+  // when the window scrolls, whatever its ancestors' transforms.
   var clippers = function (el) {
     var de = document.documentElement, out = [];
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
+    if (topLayer(el)) { out.fixed = mode === 'fixed'; return out; }
     // The root element's overflow always applies to the viewport (clipped above).
     // So does the body's, unless the root's own overflow is not visible: then the
     // body is a scroll container of its own and clips like any other.
@@ -447,11 +462,13 @@ export const PAGE_HELPERS: string = `(() => {
       var cs = getComputedStyle(p);
       if (mode === 'abs' && ((!!cs.position && cs.position !== 'static') || fixedContainer(cs))) mode = 'flow';
       else if (mode === 'fixed' && fixedContainer(cs)) mode = 'flow';
-      if (mode !== 'flow') continue;
-      var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
-      if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') out.push({ p: p, x: clipX, y: clipY });
-      if (cs.position === 'absolute') mode = 'abs';
-      else if (cs.position === 'fixed') mode = 'fixed';
+      if (mode === 'flow') {
+        var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
+        if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') out.push({ p: p, x: clipX, y: clipY });
+        if (cs.position === 'absolute') mode = 'abs';
+        else if (cs.position === 'fixed') mode = 'fixed';
+      }
+      if (topLayer(p)) { out.fixed = mode === 'fixed'; return out; }
     }
     // The walk stops at a body whose overflow belongs to the viewport, or at the
     // root: neither clips here, but either can still be the containing block of

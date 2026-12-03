@@ -440,6 +440,58 @@ Files rotatedScrollerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
+// A page whose <dialog> and popover sit inside #frame, a 60x20 box at the top
+// left with a transform and overflow:hidden: the containing block of an
+// ordinary fixed box, which would clip it to nothing. Opened, each is in the
+// top layer, drawn in the middle of the viewport, and the buttons inside get
+// their clicks. Each click records the button it landed on.
+Files topLayerPage()
+{
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd top layer fixture</title><style>"
+                              "html, body { margin: 0; padding: 0; overflow: hidden; }"
+                              "#frame { position: absolute; left: 0; top: 0; width: 60px; height: 20px;"
+                              " overflow: hidden; transform: translate(0, 0); }"
+                              "dialog, [popover] { margin: auto; width: 160px; height: 80px; padding: 0; border: 0; }"
+                              "button { width: 120px; height: 40px; margin: 20px; padding: 0; border: 0; }"
+                              "</style></head><body>"
+                              "<div id=\"frame\">"
+                              "<dialog id=\"dlg\"><button id=\"in-dialog\">in dialog</button></dialog>"
+                              "<div id=\"pop\" popover=\"manual\"><button id=\"in-popover\">in popover</button></div>"
+                              "</div>"
+                              "<script>window.clicks = [];"
+                              "for (const b of document.querySelectorAll('button'))"
+                              " b.addEventListener('click', () => clicks.push(b.id));\n"
+                              + pageGlobals + "</script></body></html>" } };
+}
+
+// Runs a client script (tests/hosted/*.mjs) on Node against page while this
+// thread pumps the message loop the bridge's evals run on, and returns the JSON
+// object it printed last.
+juce::var runClientScript (HostedPage& page, const char* nodePath, const char* scriptPath)
+{
+    const juce::File node (nodePath), script (scriptPath);
+    if (! node.existsAsFile())
+        FAIL (("node not found at " + node.getFullPathName()).toStdString());
+
+    juce::ChildProcess client;
+    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
+                                               page.discoveryFile().getFullPathName() },
+                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
+    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
+    if (! finished)
+        client.kill();
+    const auto output = client.readAllProcessOutput();
+    INFO ("client output: " << output);
+    REQUIRE (finished);
+    CHECK (client.getExitCode() == 0);
+
+    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
+    const auto result = juce::JSON::parse (line);
+    REQUIRE (result.isObject());
+    CHECK (result.getProperty ("error", {}).toString().isEmpty());
+    return result;
+}
+
 // A page that cannot open (no display, no WebView2 runtime, a setup failure)
 // fails the case with the reason.
 #define OPEN_PAGE(page)                                                                         \
@@ -746,31 +798,11 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
    #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_REVEAL_CLICK_SCRIPT)
     FAIL ("node was not found at configure time: the client half of this case runs on Node");
    #else
-    const juce::File node (WVD_NODE_EXECUTABLE), script (WVD_REVEAL_CLICK_SCRIPT);
-    if (! node.existsAsFile())
-        FAIL (("node not found at " + node.getFullPathName()).toStdString());
-
     HostedPage page (rotatedScrollerPage(), Evaluator::asConnected);
     OPEN_PAGE (page)
 
-    // The real client (tools/e2e.mjs) drives the page in a child process while
-    // this thread pumps the message loop the bridge's evals run on.
-    juce::ChildProcess client;
-    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
-                                               page.discoveryFile().getFullPathName() },
-                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
-    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
-    if (! finished)
-        client.kill();
-    const auto output = client.readAllProcessOutput();
-    INFO ("client output: " << output);
-    REQUIRE (finished);
-    CHECK (client.getExitCode() == 0);
-
-    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
-    const auto result = juce::JSON::parse (line);
-    REQUIRE (result.isObject());
-    CHECK (result.getProperty ("error", {}).toString().isEmpty());
+    // The real client (tools/e2e.mjs) drives the page in a child process.
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_REVEAL_CLICK_SCRIPT);
 
     // #corner: hit where its corner shows, without scrolling (a probe grid over
     // its box misses the triangle, and a reveal would scroll).
@@ -799,6 +831,29 @@ TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, an
     INFO ("scroll after the reveal: " << juce::JSON::toString (far.getProperty ("scroll", {}), true));
     CHECK ((double) scroll->getReference (1) > 0.0);
 
+    CHECK_FALSE (page.tookFocus());
+   #endif
+}
+
+TEST_CASE ("The client hits and clicks a modal dialog and a popover drawn in the top layer from inside a transformed, clipping box",
+           "[hosted][reveal][top-layer]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE) || ! defined (WVD_TOP_LAYER_CLICK_SCRIPT)
+    FAIL ("node was not found at configure time: the client half of this case runs on Node");
+   #else
+    HostedPage page (topLayerPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+
+    const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_TOP_LAYER_CLICK_SCRIPT);
+    INFO ("client result: " << juce::JSON::toString (result, true));
+    for (const auto* kind : { "dialog", "popover" })
+    {
+        INFO (kind);
+        const auto seen = result.getProperty (kind, {});
+        CHECK ((bool) seen.getProperty ("hit", false));
+        CHECK (juce::JSON::toString (seen.getProperty ("clicks", {}), true)
+               == (juce::String (kind) == "dialog" ? "[\"in-dialog\"]" : "[\"in-dialog\", \"in-popover\"]"));
+    }
     CHECK_FALSE (page.tookFocus());
    #endif
 }
