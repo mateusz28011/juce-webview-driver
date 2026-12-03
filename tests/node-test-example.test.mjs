@@ -10,7 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { EventEmitter } from 'node:events';
 
 const runner = fileURLToPath(new URL('../examples/node-test/run-live.mjs', import.meta.url));
 
@@ -130,10 +131,16 @@ test('the example rejects a malformed LIVE_WAIT_MS instead of waiting forever', 
   assert.match(r.out, /LIVE_WAIT_MS/);
 });
 
+/** Kill a fixture process if it is still alive (a supervision regression must
+ *  not leave it running past the test). */
+const reap = (pid) => { if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch {} };
+const readPid = (file) => { try { return Number(fs.readFileSync(file, 'utf8')) || 0; } catch { return 0; } };
+
 test('--timeout stops a hanging live file and leaves no worker behind', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  const pidFile = path.join(dir, 'worker.pid');
   try {
-    const hang = path.join(dir, 'hang.test.mjs'), pidFile = path.join(dir, 'worker.pid');
+    const hang = path.join(dir, 'hang.test.mjs');
     fs.writeFileSync(hang, `import { test } from 'node:test';
 import fs from 'node:fs';
 test('hangs', async () => {
@@ -146,20 +153,30 @@ test('hangs', async () => {
     const r = runLive([hang, '--timeout', '1500']);
     assert.equal(r.code, 1, r.out);
     assert.ok(Date.now() - t0 < 30000, 'the runner itself stopped the run');
-    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    const pid = readPid(pidFile);
     assert.ok(pid > 0);
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the node:test worker exited with the runner');
     const bad = runLive([hang, '--timeout', 'soon']);
     assert.equal(bad.code, 1);
     assert.match(bad.out, /--timeout/);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    reap(readPid(pidFile));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test('--timeout escalates to SIGKILL when a worker ignores SIGTERM, and verifies it exited', { skip: process.platform === 'win32' && 'Windows has no catchable SIGTERM: kill() always terminates' }, () => {
+// Every platform: the runner owns its workers' process tree and needs no
+// process listing to stop it. A `ps` that hangs comes first on PATH. Only the
+// SIGKILL escalation is POSIX: on Windows the first kill cannot be ignored.
+test('--timeout stops a worker that ignores SIGTERM, without relying on ps', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
-  let pid = 0;
+  const pidFile = path.join(dir, 'worker.pid');
   try {
-    const stubborn = path.join(dir, 'stubborn.test.mjs'), pidFile = path.join(dir, 'worker.pid');
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nsleep 600\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'ps.cmd'), '@ping -n 600 127.0.0.1 >nul\r\n');
+    const stubborn = path.join(dir, 'stubborn.test.mjs');
     fs.writeFileSync(stubborn, `import { test } from 'node:test';
 import fs from 'node:fs';
 process.on('SIGTERM', () => {});
@@ -170,17 +187,36 @@ test('ignores SIGTERM', async () => {
 });
 `);
     const t0 = Date.now();
-    const r = runLive([stubborn, '--timeout', '1500'], { LIVE_KILL_GRACE_MS: '500' });
-    pid = Number(fs.readFileSync(pidFile, 'utf8'));
-    assert.ok(pid > 0);
+    const r = runLive([stubborn, '--timeout', '1500'], { LIVE_KILL_GRACE_MS: '500', PATH: bin + path.delimiter + process.env.PATH });
+    const pid = readPid(pidFile);
+    assert.ok(pid > 0, r.out);
     assert.equal(r.code, 1, r.out);
     assert.ok(Date.now() - t0 < 30000, `the runner stopped on its own (${Date.now() - t0} ms)`);
-    assert.match(r.out, /SIGKILL/, 'the escalation is reported');
+    if (process.platform !== 'win32') assert.match(r.out, /SIGKILL/, 'the escalation is reported');
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the worker that ignored SIGTERM is gone');
   } finally {
-    if (pid) try { process.kill(pid, 'SIGKILL'); } catch {}
+    reap(readPid(pidFile));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('without a test:summary event a failed non-todo test fails the run', async () => {
+  const { tally } = await import(pathToFileURL(runner).href);
+  const file = '/live/a.test.mjs';
+  const leaf = (name, extra = {}) => ({ name, nesting: 0, file, details: { type: 'test' }, ...extra });
+  const feed = (events) => {
+    const stream = new EventEmitter();
+    const done = tally(stream, new Set([file]));
+    for (const [type, e] of events) stream.emit(type, e);
+    stream.emit('end');
+    return done;
+  };
+  assert.deepEqual(await feed([['test:pass', leaf('a')], ['test:fail', leaf('b', { details: { type: 'test', error: {} } })]]),
+    { executed: 2, success: false });
+  assert.deepEqual(await feed([['test:pass', leaf('a')], ['test:fail', leaf('t', { todo: true, details: { type: 'test', error: {} } })]]),
+    { executed: 1, success: true }, 'a todo failure neither counts nor fails it');
+  assert.deepEqual(await feed([['test:pass', leaf('a')], ['test:summary', { success: false }]]),
+    { executed: 1, success: false }, 'with a summary, node:test decides');
 });
 
 test('the exit status follows the node:test summary, and only leaf cases that ran count', () => {
