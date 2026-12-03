@@ -45,7 +45,6 @@ extern "C" int juce_gtkWebkitMain (int argc, const char* const* argv);
  #include <cstring>
  #include <ctime>
  #include <dirent.h>
- #include <map>
  #include <sys/prctl.h>
  #include <sys/wait.h>
  #include <unistd.h>
@@ -68,11 +67,13 @@ void pauseMs (long ms)
     nanosleep (&t, nullptr);
 }
 
-/** The processes below `root` that are not zombies, read from /proc. */
-std::vector<pid_t> liveDescendants (pid_t root)
+struct Child { pid_t pid; char state; };
+
+/** This process's own children, zombies included, read from /proc. Until this
+    process reaps one, its pid cannot be reused, so it is safe to signal. */
+std::vector<Child> ownChildren()
 {
-    std::multimap<pid_t, pid_t> children; // parent -> child
-    std::map<pid_t, char> states;
+    std::vector<Child> out;
     if (auto* dir = opendir ("/proc"))
     {
         while (auto* entry = readdir (dir))
@@ -90,28 +91,11 @@ std::vector<pid_t> liveDescendants (pid_t root)
                 char state = 0;
                 int ppid = 0;
                 if (const auto* close = std::strrchr (buf, ')'); close != nullptr
-                    && std::sscanf (close + 1, " %c %d", &state, &ppid) == 2)
-                {
-                    children.emplace ((pid_t) ppid, pid);
-                    states[pid] = state;
-                }
+                    && std::sscanf (close + 1, " %c %d", &state, &ppid) == 2 && ppid == (int) getpid())
+                    out.push_back ({ pid, state });
             }
         }
         closedir (dir);
-    }
-
-    std::vector<pid_t> out, todo { root };
-    while (! todo.empty())
-    {
-        const auto p = todo.back();
-        todo.pop_back();
-        auto [b, e] = children.equal_range (p);
-        for (auto it = b; it != e; ++it)
-        {
-            todo.push_back (it->second);
-            if (states[it->second] != 'Z')
-                out.push_back (it->second);
-        }
     }
     return out;
 }
@@ -164,14 +148,19 @@ int runAsSubreaper (int argc, char* argv[])
         result = stopRequested ? 125 : 121;
 
     // Kill and reap everything still below, the workload too if it is still running.
+    // Only this process's own unreaped children are signalled (their pids cannot be
+    // reused before it reaps them), then reaped; as a subreaper it then adopts their
+    // orphans, which the next round signals. A zombie with live threads (its main
+    // thread exited) is signalled too: that ends the rest of its threads.
     const auto killDeadline = nowMs() + 10000;
     for (;;)
     {
-        const auto left = liveDescendants (getpid());
-        if (! left.empty() && result == 0)
-            result = 122;
-        for (auto pid : left)
-            kill (pid, SIGKILL);
+        for (const auto& child : ownChildren())
+        {
+            if (child.state != 'Z' && result == 0)
+                result = 122;
+            kill (child.pid, SIGKILL);
+        }
 
         int status = 0;
         pid_t p;
