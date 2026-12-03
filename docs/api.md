@@ -366,7 +366,9 @@ enabled (not for `hover`), hit-testable, and its box held still across two polls
   under the point (often the clipping container) does not.
 - **Scrolling.** A clipped target is scrolled into view first (`nearest`, then
   `center`, with `behavior: 'instant'` so a smooth-scrolling container has
-  arrived before the re-check). Read-only calls never scroll.
+  arrived before the re-check). With a `position`, only that point counts: it is
+  scrolled into view in each clipping container and then the viewport, and an
+  element whose point is already visible is not scrolled. Read-only calls never scroll.
 - **Dispatch** happens at the point the hit-test reached, re-verified in the same
   evaluation. If the target stopped being hittable in between (a re-render, an
   overlay), the action waits and tries again until its timeout.
