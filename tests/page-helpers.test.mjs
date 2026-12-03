@@ -36,7 +36,7 @@ function el({ tag = 'DIV', text = '', attrs = {}, style = {}, rect = { x: 0, y: 
 // qsa: Map(selector -> element list); the fake querySelectorAll just serves it,
 // so these tests pin __wvd's own logic (parsing, filtering, dedup, geometry) —
 // not the browser's CSS engine.
-function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement } = {}) {
+function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {} } = {}) {
   const document = {
     querySelectorAll: (s) => qsa.get(s) || [],
     elementFromPoint,
@@ -46,7 +46,7 @@ function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId =
   };
   const win = { document, ...(viewport ? { innerWidth: viewport.w, innerHeight: viewport.h } : {}) };
   win.window = win;
-  const ctx = vm.createContext({ window: win, document, getComputedStyle: (n) => n._style });
+  const ctx = vm.createContext({ window: win, document, getComputedStyle: (n) => n._style, ...globals });
   assert.equal(vm.runInContext(PAGE_HELPERS, ctx, { filename: 'PAGE_HELPERS' }), 'ok');
   return win.__wvd;
 }
@@ -520,4 +520,31 @@ test('revealAt with a position leaves a partly clipped element alone when that p
   assert.equal(W.stateAt(s.row, { x: 20, y: 5 }).hit, true);
   assert.equal(W.revealAt(s.row, { x: 300, y: 5 }), true, 'a clipped point is still revealed');
   assert.equal(s.calls.length > 0, true);
+});
+
+test('leased async slots and transfer buffers expire on their own; polled ones survive', async () => {
+  // A client that disconnects never calls again, so expiry cannot wait for the
+  // next call: each lease has its own page-side timer.
+  const W = installHelpers({ globals: { setTimeout } });
+  W.asyncStart('abandoned', () => 'x'.repeat(1e6), 40);
+  W.asyncStart('polled', () => new Promise(() => {}), 40);
+  W.bigInit('abandonedBuf', 'y'.repeat(1000), 40);
+  W.bigInit('readBuf', 'zz', 40);
+  await settle();
+  assert.equal(W._async.abandoned.s, 1, 'settled within its lease');
+  const t0 = Date.now();
+  while (Date.now() - t0 < 200) {
+    assert.equal(W.asyncPoll('polled'), 0);
+    assert.equal(W.bigAt('readBuf', 0, 1), 'z');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal('abandoned' in W._async, false, 'an abandoned settled slot is dropped with no further call');
+  assert.equal(W.bigAt('abandonedBuf', 0, 1), null, 'an abandoned transfer buffer too');
+  assert.equal(W.asyncPoll('polled'), 0, 'a polled slot survives');
+  assert.equal(W.bigAt('readBuf', 1, 1), 'z', 'a buffer being read survives');
+  W.asyncFree('polled'); W.bigFree('readBuf');
+  // No lease (an older client): no timer, the buffer stays until freed.
+  W.bigInit('legacy', 'q');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(W.bigAt('legacy', 0, 1), 'q');
 });

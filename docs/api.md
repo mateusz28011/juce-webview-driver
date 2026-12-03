@@ -201,8 +201,8 @@ evaluate a promise-valued expression and wait for it to settle.
 - The page cannot cancel a promise: on timeout its slot is freed and a late result
   is dropped. The free is sent without waiting for its reply, so it does not
   extend the call. A slot nobody polls for 10 s (or four poll intervals, if longer)
-  is dropped page-side as well, so a client that disconnects mid-call does not
-  leave its result in the page.
+  is dropped page-side as well, by a page timer, so a client that disconnects
+  mid-call does not leave its result in the page.
 
 ```js
 const rows = await page.evaluateAsync(`(async () => {
@@ -241,7 +241,8 @@ large value as a string without WKWebView's ~100 KB eval stall. `undefined`/`nul
 op when advertised (one request), else client-side slices of `chunk` UTF-16 units.
 `timeoutMs` bounds the whole read, every slice and a helper re-injection included:
 no request is sent once it is spent, and the read rejects with `bridge request
-timeout`. The fallback buffer is freed without waiting for the reply.
+timeout`. The fallback buffer is freed without waiting for the reply, and the page
+drops one nobody reads for 10 s (a client that disconnected mid-read).
 
 ```js
 const state = JSON.parse(await page.readBig('JSON.stringify(window.store)'));

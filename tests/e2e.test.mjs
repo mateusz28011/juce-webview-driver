@@ -2025,7 +2025,7 @@ test('readBig (chunk fallback): successive chunks that use up the budget reject;
     const value = 'abcdefghij';
     const onEval = (code) => {
       if (code.includes('window.__wvd =')) return 'ok';
-      if (code.includes('__wvd.bigInit(')) return value.length;
+      if (code.includes('__wvd.bigInit(')) { seen.init = code; return value.length; }
       const m = code.match(/__wvd\.bigAt\("[^"]+", (\d+), (\d+)\)/);
       if (m) { seen.at++; clock.skew += 4; return value.slice(+m[1], +m[1] + +m[2]); }
       if (code.includes('__wvd.bigFree(')) { seen.free++; return 1; }
@@ -2036,6 +2036,7 @@ test('readBig (chunk fallback): successive chunks that use up the budget reject;
       const page = await openPage(port);
       await assert.rejects(() => page.readBig('window.big', { chunk: 2, timeoutMs: 10 }), /timeout/);
       assert.equal(seen.at, 3, 'no chunk is requested once the 10 ms are spent (3 x 4 ms)');
+      assert.match(seen.init, /\n\), 10000\)/, 'the buffer gets a lease, so a disconnected client cannot pin it');
       assert.ok(await until(() => seen.free === 1), 'the buffer is freed anyway');
     } finally { server.close(); }
   });
