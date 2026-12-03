@@ -487,8 +487,8 @@ export const PAGE_HELPERS = `(() => {
   // The generated action code calls hitAt/revealAt/stateAt: closures over this
   // bundle's own functions, so an older client that re-injects its bundle (and
   // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
-  // turn this client's positioned action into a centre one. The W.hitPoint/
-  // W.scrollIntoViewIfNeeded/W.state names stay for page-side callers.
+  // turn this client's positioned action into a centre one. W.hitPoint stays
+  // for page-side callers; W.scrollIntoViewIfNeeded and W.state are 0.8.1's (below).
   var hitAt = W.hitAt = W.hitPoint = function (el, pos) {
     try {
       var v = visibleRect(el), cl = clippers(el);
@@ -552,7 +552,7 @@ export const PAGE_HELPERS = `(() => {
   // scroll-behavior:smooth container has arrived before the re-check. Idempotent
   // once revealed; an occluded but unclipped element is left alone. pos: the
   // explicit action point, if any (see hitPoint): then only that point counts.
-  W.revealAt = W.scrollIntoViewIfNeeded = function (el, pos) {
+  W.revealAt = function (el, pos) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
@@ -591,13 +591,53 @@ export const PAGE_HELPERS = `(() => {
       return true;
     } catch (e) { return false; }
   };
-  W.stateAt = W.state = function (el, pos) {
+  W.stateAt = function (el, pos) {
     const cs = getComputedStyle(el), r = el.getBoundingClientRect();
     const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const tag = el.tagName;
     const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
     return { visible: visible, enabled: !disabled, editable: editable, hit: !!hitAt(el, pos),
+             box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
+             value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
+  };
+  // --- 0.8.1's scrollIntoViewIfNeeded and state, verbatim. A 0.8.x client on the
+  //     same page calls them by these names after this bundle loads, and must
+  //     get what its own bundle gave (centre scroll, five-point hit test). This
+  //     client calls revealAt/stateAt instead. Every other name a 0.8.1 bundle
+  //     defines is 0.8.1's text too (tests/e2e.test.mjs checks). ---
+  W.scrollIntoViewIfNeeded = function (el) {
+    try {
+      var de = document.documentElement;
+      var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
+      if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
+      var r = el.getBoundingClientRect();
+      if (r.x >= 0 && r.y >= 0 && r.x + r.width <= vw && r.y + r.height <= vh) return false;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      return true;
+    } catch (e) { return false; }
+  };
+  W.state = function (el) {
+    const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+    const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
+    const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
+    const tag = el.tagName;
+    const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
+    // Hit-test several points across the element box, not just the exact centre.
+    // In dense layouts (compact columns, a Radix indicator span, a focus ring) a
+    // thin occluder over the centre pixel would otherwise read as not-clickable
+    // even though the control is fully reachable. A real blocking overlay covers
+    // the whole box, so every probe point fails the same way — only a small
+    // centre-only occluder is bypassed, which is exactly the false negative to fix.
+    let hit = false;
+    try {
+      const pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      hit = pts.some(function (p) {
+        const top = document.elementFromPoint(r.x + r.width * p[0], r.y + r.height * p[1]);
+        return !!top && (top === el || el.contains(top) || top.contains(el));
+      });
+    } catch (e) {}
+    return { visible: visible, enabled: !disabled, editable: editable, hit: hit,
              box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
              value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
   };

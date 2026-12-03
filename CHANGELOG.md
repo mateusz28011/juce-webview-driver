@@ -51,11 +51,12 @@ together. What you may notice:
   nine for a statement script.
 - **Page helpers** (`window.__wvd`) carry a revision, `window.__wvd.v`. A client
   that finds no revision or an older one (a 0.8.x client injected its bundle
-  after a reload) injects its own again before using it. The 0.8.x names stay,
-  unchanged, so a 0.8.x client keeps working with the newer bundle; the
-  `readBig` fallback of a 0.9 client uses new names (`bufInit`, `bufAt`,
-  `bufFree`), so a 0.8.x client that injects its bundle mid-read cannot swap
-  them out.
+  after a reload) injects its own again before using it. Every name the 0.8.1
+  bundle defines keeps 0.8.1's code in the 0.9 bundle, so a 0.8.x client on
+  the same page acts as it did alone, whichever bundle installed last. A 0.9
+  client calls new names for what changed (`revealAt`, `stateAt`, `hitAt`, and
+  `bufInit`, `bufAt`, `bufFree` for the `readBig` fallback), so a 0.8.x client
+  that injects its bundle, even mid-read, cannot swap them out.
 - **`readBig({ timeoutMs })`** bounds the whole read, not each request.
 - **Discovery records and `instanceId`.** Records and `hello` carry an
   `instanceId` (random per bridge start); a record whose `instanceId` is empty

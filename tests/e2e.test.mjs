@@ -2259,3 +2259,129 @@ test('evaluate asks the host for undefined; a request without the field gets nul
     assert.equal(await page.evaluate('null'), 'ok');
   } finally { server.close(); }
 });
+
+// ---- a 0.8.1 client and this one on the same page ------------------------------
+// Both reuse window.__wvd and redefine their helpers on each injection. Whatever
+// a 0.8.1 client calls must keep 0.8.1's behaviour after this bundle installs,
+// and this client must keep working after a 0.8.1 bundle installs over it.
+
+// One page: a button partly left of an 800x600 viewport (x -80..20). The hit test
+// sees only what is inside the viewport; scrollIntoView moves the button the way
+// a browser would (centre, or the nearest edge).
+function mixedPage() {
+  const VW = 800, VH = 600;
+  const events = [];
+  let who = null;
+  const btn = {
+    tagName: 'BUTTON', textContent: 'Go', children: [], childNodes: [],
+    rect: null,
+    getAttribute: () => null,
+    getBoundingClientRect() { const r = this.rect; return { x: r.x, y: r.y, width: r.w, height: r.h, left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }; },
+    contains(o) { return o === btn; },
+    scrollIntoView(o = {}) {
+      const r = btn.rect;
+      if (o.inline === 'center') r.x = (VW - r.w) / 2; else if (r.x < 0) r.x = 0; else if (r.x + r.w > VW) r.x = VW - r.w;
+      if (o.block === 'center') r.y = (VH - r.h) / 2; else if (r.y < 0) r.y = 0; else if (r.y + r.h > VH) r.y = VH - r.h;
+    },
+    dispatchEvent(e) { events.push({ who, type: e.type, x: e.clientX, y: e.clientY }); return true; },
+  };
+  const reset = () => { btn.rect = { x: -80, y: 10, w: 100, h: 20 }; };
+  reset();
+  const style = { display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflow: 'visible', overflowX: 'visible', overflowY: 'visible', transform: 'none' };
+  const document = {
+    querySelectorAll: (s) => (s === '#go' ? [btn] : []),
+    elementFromPoint: (x, y) => {
+      if (x < 0 || y < 0 || x >= VW || y >= VH) return null;
+      const r = btn.rect;
+      return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h ? btn : null;
+    },
+    getElementById: () => null,
+  };
+  class Ev { constructor(type, init) { Object.assign(this, init); this.type = type; } }
+  const ctx = vm.createContext({ document, innerWidth: VW, innerHeight: VH, getComputedStyle: () => style, MouseEvent: Ev, PointerEvent: Ev });
+  ctx.window = ctx;
+  const onEval = (code) => vm.runInContext(code, ctx);
+  return { ctx, btn, events, reset, onEval, as: (w) => { who = w; } };
+}
+
+const CLIENT_081 = new URL('./reference/client-0.8.1/e2e.mjs', import.meta.url);
+const BUNDLE_081_FILE = new URL('./reference/page-helpers-0.8.1.js', import.meta.url);
+
+// Runs a 0.8.1 client's click, hover and a W.state read with the bundles loaded
+// in `order` ('081' alone, '081+09' or '09+081'); a 0.9 client clicks too when
+// it is connected. Returns what each one dispatched and saw.
+async function mixedRun(order) {
+  const { connect: connect081 } = await import(CLIENT_081.href);
+  const p = mixedPage();
+  const { server, port } = await startMock({ onEval: p.onEval });
+  const pages = [];
+  const open = async (v) => {
+    const pg = v === '081'
+      ? await connect081({ host: '127.0.0.1', port, token: 'T', timeout: 2000, interval: 10, log: () => {} })
+      : await openPage(port, { timeout: 2000, interval: 10 });
+    pages.push(pg);
+    return pg;
+  };
+  try {
+    const seq = order.split('+');
+    const byV = {};
+    for (const v of seq) byV[v] = await open(v);
+    const legacy = byV['081'];
+    const out = {};
+    p.reset();
+    out.stateBefore = JSON.parse(vm.runInContext('JSON.stringify(window.__wvd.state(document.querySelectorAll("#go")[0]))', p.ctx));
+    p.as('081'); p.reset();
+    await legacy.locator('#go').click();
+    out.click = p.events.filter((e) => e.who === '081' && e.type === 'click');
+    out.clickRect = { ...p.btn.rect };
+    p.reset();
+    const mark = p.events.length;
+    await legacy.locator('#go').hover();
+    out.hover = p.events.slice(mark).filter((e) => e.who === '081' && e.type === 'mouseover');
+    out.stateAfter = JSON.parse(vm.runInContext('JSON.stringify(window.__wvd.state(document.querySelectorAll("#go")[0]))', p.ctx));
+    if (byV['09']) {
+      p.as('09'); p.reset();
+      await byV['09'].locator('#go').click();
+      out.click09 = p.events.filter((e) => e.who === '09' && e.type === 'click');
+      out.rect09 = { ...p.btn.rect };
+    }
+    return out;
+  } finally {
+    for (const pg of pages) pg.close();
+    server.close();
+  }
+}
+
+test('a connected 0.8.1 client clicks, hovers and reads state as it did alone, with this bundle loaded before or after its own', async () => {
+  const alone = await mixedRun('081');
+  // 0.8.1 alone: the button is scrolled to the viewport centre and clicked there.
+  assert.deepEqual(alone.click.map((e) => [e.x, e.y]), [[400, 300]]);
+  assert.deepEqual(alone.hover.map((e) => [e.x, e.y]), [[400, 300]]);
+  for (const order of ['081+09', '09+081']) {
+    const mixed = await mixedRun(order);
+    assert.deepEqual(mixed.click, alone.click, `${order}: the 0.8.1 click lands where it did alone`);
+    assert.deepEqual(mixed.hover, alone.hover, `${order}: the 0.8.1 hover too`);
+    assert.deepEqual(mixed.stateBefore, alone.stateBefore, `${order}: W.state of a partly hidden button is 0.8.1's`);
+    assert.deepEqual(mixed.stateAfter, alone.stateAfter, `${order}: W.state after the scroll too`);
+    // This client still clicks the button, inside its box and the viewport.
+    assert.equal(mixed.click09.length, 1, `${order}: the 0.9 client clicked`);
+    const [c] = mixed.click09, r = mixed.rect09;
+    assert.ok(c.x >= Math.max(0, r.x) && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h, `${order}: the 0.9 click is on the visible button (${JSON.stringify({ c, r })})`);
+  }
+});
+
+test('every helper the 0.8.1 bundle defines has 0.8.1\'s code in this bundle', () => {
+  // A 0.8.1 client calls these names; the only way to keep its behaviour
+  // whichever bundle installed last is for both bundles to define them alike.
+  const text = fs.readFileSync(BUNDLE_081_FILE, 'utf8');
+  const load = (src) => {
+    const ctx = vm.createContext({ document: { querySelectorAll: () => [] }, getComputedStyle: () => ({}) });
+    ctx.window = ctx;
+    vm.runInContext(src, ctx);
+    return ctx.__wvd;
+  };
+  const old = load(text), cur = load(PAGE_HELPERS);
+  const names = Object.keys(old).filter((k) => typeof old[k] === 'function');
+  assert.ok(names.length >= 15, `found the 0.8.1 helpers (${names.join(', ')})`);
+  for (const k of names) assert.equal(String(cur[k]), String(old[k]), `W.${k} is 0.8.1's`);
+});

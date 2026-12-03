@@ -26,7 +26,7 @@ try {
   const clicks = () => page.evaluate('JSON.stringify(window.clicks)').then(JSON.parse);
   const probe = async (opener, sel) => {
     await page.evaluate(opener);
-    const hit = await page.evaluate(`window.__wvd.state(document.querySelector(${JSON.stringify(sel)})).hit`);
+    const hit = await page.evaluate(`window.__wvd.stateAt(document.querySelector(${JSON.stringify(sel)})).hit`);
     await page.locator(sel).click({ timeout: 5000 });
     return { hit, clicks: await clicks() };
   };
@@ -36,7 +36,7 @@ try {
   // ordinary box inside the clipping frame: it must not report a hit there.
   const popovers = await page.evaluate("typeof HTMLElement.prototype.showPopover === 'function'");
   if (popovers) out.popover = { supported: true, ...await probe("document.getElementById('pop').showPopover()", '#in-popover') };
-  else out.popover = { supported: false, hit: await page.evaluate("window.__wvd.state(document.querySelector('#in-popover')).hit") };
+  else out.popover = { supported: false, hit: await page.evaluate("window.__wvd.stateAt(document.querySelector('#in-popover')).hit") };
 } catch (e) {
   out.error = String(e && e.message || e);
 } finally {
