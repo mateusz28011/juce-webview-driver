@@ -193,12 +193,16 @@ evaluate a promise-valued expression and wait for it to settle.
   platform, WebView2 included; one it cannot encode (a BigInt, a cycle) rejects.
 - Rejects with `evaluateAsync: the promise rejected: <name>: <message>` when the
   page-side promise rejects; `evaluateAsync timed out after <ms>ms` when it has not
-  settled within `timeout` (default: the page timeout); `evaluateAsync lost: the
+  settled within `timeout` (default: the page timeout; it bounds the whole call,
+  helper re-injection and the value transfer included); `evaluateAsync lost: the
   page reloaded before the promise settled` on a reload; `bridge connection
   closed` on disconnect. A syntax error in `expr` rejects with `BridgeOpError`
   (`EVAL_ERROR`).
 - The page cannot cancel a promise: on timeout its slot is freed and a late result
-  is dropped.
+  is dropped. The free is sent without waiting for its reply, so it does not
+  extend the call. A slot nobody polls for 10 s (or four poll intervals, if longer)
+  is dropped page-side as well, so a client that disconnects mid-call does not
+  leave its result in the page.
 
 ```js
 const rows = await page.evaluateAsync(`(async () => {

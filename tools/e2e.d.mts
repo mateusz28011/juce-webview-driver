@@ -205,10 +205,11 @@ declare class Session {
     request(obj: ProtocolMessage, { timeoutMs }?: RequestOptions): Promise<ProtocolMessage>;
     evalRaw<T = unknown>(code: string, opts?: RequestOptions): Promise<T>;
     /** (Re-)inject the page-side helper bundle (window.__wvd). */
-    injectHelpers(): Promise<void>;
+    injectHelpers(opts?: RequestOptions): Promise<void>;
     /** Eval a snippet that needs window.__wvd. A page reload wipes the helpers, so
         when they are missing the snippet is not run; the bundle is re-injected and
-        the snippet retried once — no stale-helper failures after a navigation. */
+        the snippet retried once — no stale-helper failures after a navigation.
+        `opts.timeoutMs` bounds the whole exchange, re-injection and retry included. */
     evalWvd<T = unknown>(code: string, opts?: RequestOptions): Promise<T>;
     close(): void;
 }
@@ -282,7 +283,7 @@ export declare class Page {
         `chunk` (default 32000 UTF-16 units) sizes those slices and applies ONLY to
         that fallback — `eval_big` picks its own. A slice never splits a surrogate
         pair, so emoji survive either path intact. */
-    readBig(expr: string, { chunk, timeoutMs }?: {
+    readBig(expr: string, { chunk, timeoutMs: total }?: {
         chunk?: number;
         timeoutMs?: number;
     }): Promise<string>;

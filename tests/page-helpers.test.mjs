@@ -427,6 +427,37 @@ test('asyncFree drops the slot; a late settlement is ignored; a lost slot is rep
   assert.throws(() => W.asyncValue('k'), /lost/);
 });
 
+test('asyncStart with a lease: a slot nobody polls is dropped, a polled one survives', async () => {
+  // A client that disconnects mid-call never frees its slot. The lease bounds
+  // that: a slot not polled within it is dropped when it settles (so a large
+  // late result is not kept) or when any later call starts (a sweep).
+  const W = installHelpers();
+  let now = 1000;
+  W._now = () => now;
+  let resolveAbandoned;
+  W.asyncStart('abandoned', () => new Promise((r) => { resolveAbandoned = r; }), 5000);
+  let resolveOther;
+  W.asyncStart('other', () => new Promise((r) => { resolveOther = r; }), 5000);
+  W.asyncStart('stuck', () => new Promise(() => {}), 5000);
+  now += 4000;
+  assert.equal(W.asyncPoll('other'), 0, 'the live session keeps polling');
+  now += 2000; // 6 s since anyone polled "abandoned" or "stuck"; 2 s for "other"
+  resolveAbandoned('x'.repeat(1000));
+  await settle();
+  assert.equal(W.asyncPoll('abandoned'), -1, 'an overdue slot is dropped when it settles, value and all');
+  W.asyncStart('next', () => 1, 5000);
+  assert.equal(W.asyncPoll('stuck'), -1, 'a later call sweeps a never-settling overdue slot');
+  resolveOther('ok');
+  await settle();
+  assert.equal(W.asyncPoll('other'), 1, "another session's polled slot survives the sweep");
+  assert.equal(W.asyncValue('other'), '"ok"');
+  // Without a lease (an older client), slots keep the old behaviour.
+  W.asyncStart('legacy', () => new Promise(() => {}));
+  now += 60000;
+  W.asyncStart('sweeper', () => 1, 5000);
+  assert.equal(W.asyncPoll('legacy'), 0);
+});
+
 // ---- explicit action position ---------------------------------------------------
 
 test('hitPoint with a position tests exactly that point of the bounding box', () => {

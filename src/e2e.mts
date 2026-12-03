@@ -131,6 +131,10 @@ const RESOURCE_ROOTS: Record<string, string> = {
 /** Minimum per-probe request timeout, so the last probe before a deadline still
     gets a realistic round-trip instead of an instant self-inflicted timeout. */
 const PROBE_FLOOR_MS = 200;
+/** The shortest page-side lease of an evaluateAsync slot (see W.asyncStart). */
+const ASYNC_LEASE_MS = 10000;
+/** How long the fire-and-forget evaluateAsync slot cleanup may take. */
+const ASYNC_FREE_TIMEOUT_MS = 2000;
 // JSON-read a small page expression. Parenthesized so `a || b` / `a, b` stay one
 // operand (bare `a || b ?? null` is a SyntaxError); `?? 'null'` covers values
 // JSON.stringify drops (functions/undefined) — an undefined eval result hangs WKWebView.
@@ -438,12 +442,23 @@ export const PAGE_HELPERS: string = `(() => {
   //     returned promise), so a promise is parked in a keyed slot and polled.
   //     State: 0 pending, 1 resolved (value = JSON text, '' for undefined),
   //     2 rejected (value = message); a missing slot (-1) means a reload or a
-  //     free dropped it. A settlement after the slot was freed is ignored. ---
+  //     free dropped it. A settlement after the slot was freed is ignored.
+  //     A lease (ms) bounds a slot whose client went away without freeing it:
+  //     a slot not polled within its lease is dropped when it settles, and
+  //     swept when a later call starts. Without a lease a slot lives until freed. ---
   W._async = W._async || {};
-  W.asyncStart = function (key, thunk) {
-    var rec = { s: 0, v: '' }; W._async[key] = rec;
+  W._now = W._now || function () { return Date.now(); };
+  var asyncOverdue = function (rec) { return rec.lease > 0 && W._now() - rec.seen > rec.lease; };
+  var asyncTouch = function (key) { var r = W._async[key]; if (r) r.seen = W._now(); return r; };
+  W.asyncStart = function (key, thunk, lease) {
+    for (var k in W._async) if (asyncOverdue(W._async[k])) delete W._async[k];
+    var rec = { s: 0, v: '', seen: W._now(), lease: +lease || 0 }; W._async[key] = rec;
     var why = function (e) { return (e && typeof e === 'object' && 'message' in e) ? (e.name ? e.name + ': ' : '') + e.message : String(e); };
-    var settle = function (s, v) { if (W._async[key] === rec) { rec.s = s; rec.v = v; } };
+    var settle = function (s, v) {
+      if (W._async[key] !== rec) return;
+      if (asyncOverdue(rec)) { delete W._async[key]; return; }
+      rec.s = s; rec.v = v;
+    };
     try {
       Promise.resolve(thunk()).then(function (v) {
         var j;
@@ -453,10 +468,10 @@ export const PAGE_HELPERS: string = `(() => {
     } catch (e) { settle(2, why(e)); }
     return 1;
   };
-  W.asyncPoll = function (key) { var r = W._async[key]; return r ? r.s : -1; };
-  W.asyncError = function (key) { var r = W._async[key]; return r && r.s === 2 ? String(r.v) : ''; };
+  W.asyncPoll = function (key) { var r = asyncTouch(key); return r ? r.s : -1; };
+  W.asyncError = function (key) { var r = asyncTouch(key); return r && r.s === 2 ? String(r.v) : ''; };
   W.asyncValue = function (key) {
-    var r = W._async[key];
+    var r = asyncTouch(key);
     if (!r || r.s !== 1) throw new Error('evaluateAsync result lost (page reloaded?)');
     return r.v;
   };
@@ -818,8 +833,8 @@ class Session {
     return r.result as T;
   }
   /** (Re-)inject the page-side helper bundle (window.__wvd). */
-  async injectHelpers(): Promise<void> {
-    const injected = await this.request({ op: 'eval', code: PAGE_HELPERS });
+  async injectHelpers(opts?: RequestOptions): Promise<void> {
+    const injected = await this.request({ op: 'eval', code: PAGE_HELPERS }, opts);
     // An unchecked injection hands back a Page whose every locator then fails
     // cryptically; a failed auth also surfaces here rather than silently.
     if (!injected.ok) {
@@ -831,12 +846,15 @@ class Session {
   }
   /** Eval a snippet that needs window.__wvd. A page reload wipes the helpers, so
       when they are missing the snippet is not run; the bundle is re-injected and
-      the snippet retried once — no stale-helper failures after a navigation. */
+      the snippet retried once — no stale-helper failures after a navigation.
+      `opts.timeoutMs` bounds the whole exchange, re-injection and retry included. */
   async evalWvd<T = unknown>(code: string, opts?: RequestOptions): Promise<T> {
+    const end = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
+    const left = (): RequestOptions | undefined => (end === undefined ? opts : { ...opts, timeoutMs: Math.max(1, end - Date.now()) });
     const r = await this.evalRaw<T>(needWvd(code), opts);
     if (r !== WVD_MISSING) return r;
-    await this.injectHelpers();
-    return this.evalRaw<T>(needWvd(code), opts);
+    await this.injectHelpers(left());
+    return this.evalRaw<T>(needWvd(code), left());
   }
   close() {
     if (!this.closedError) this._failAll(new Error('bridge connection closed'));
@@ -974,32 +992,40 @@ export class Page {
     const deadline = Date.now() + ms;
     const key = JSON.stringify(`ea${Date.now().toString(36)}_${(++asyncSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
     const timedOut = (cause?: unknown) => new Error(`evaluateAsync timed out after ${ms}ms`, cause ? { cause } : undefined);
-    const req = () => ({ timeoutMs: Math.max(deadline - Date.now(), PROBE_FLOOR_MS) });
+    // One deadline for the whole call: every request gets what is left of it.
+    const req = () => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw timedOut();
+      return { timeoutMs: left };
+    };
+    // A slot nobody polls for this long is dropped page-side, so a client that
+    // disconnects mid-call cannot pin a (possibly large) late result.
+    const lease = Math.max(ASYNC_LEASE_MS, 4 * this.interval);
     this.log(`evaluateAsync ${expr.length > 80 ? expr.slice(0, 77) + '...' : expr}`);
     try {
-      try {
-        await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n))`, req());
-        for (;;) {
-          const s = await this.session.evalWvd<unknown>(`window.__wvd.asyncPoll(${key})`, req());
-          if (s === 1) break;
-          if (s === 2) {
-            const why = await this.session.evalWvd<unknown>(`window.__wvd.asyncError(${key})`, req());
-            throw new Error(`evaluateAsync: the promise rejected: ${String(why)}`);
-          }
-          if (s !== 0) throw new Error('evaluateAsync lost: the page reloaded before the promise settled');
-          const left = deadline - Date.now();
-          if (left <= 0) throw timedOut();
-          await sleep(Math.min(this.interval, left));
+      await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n), ${lease})`, req());
+      for (;;) {
+        const s = await this.session.evalWvd<unknown>(`window.__wvd.asyncPoll(${key})`, req());
+        if (s === 1) break;
+        if (s === 2) {
+          const why = await this.session.evalWvd<unknown>(`window.__wvd.asyncError(${key})`, req());
+          throw new Error(`evaluateAsync: the promise rejected: ${String(why)}`);
         }
-      } catch (e) {
-        if (e instanceof Error && e.message === 'bridge request timeout') throw timedOut(e);
-        throw e;
+        if (s !== 0) throw new Error('evaluateAsync lost: the page reloaded before the promise settled');
+        const left = deadline - Date.now();
+        if (left <= 0) throw timedOut();
+        await sleep(Math.min(this.interval, left));
       }
-      const raw = await this.readBig(`window.__wvd.asyncValue(${key})`);
+      const raw = await this.readBig(`window.__wvd.asyncValue(${key})`, req());
       return (raw === '' ? undefined : JSON.parse(raw)) as T;
+    } catch (e) {
+      if (e instanceof Error && e.message === 'bridge request timeout') throw timedOut(e);
+      throw e;
     } finally {
+      // Not awaited: the call's deadline does not stretch for the cleanup, which
+      // has its own bound (and the lease covers a cleanup that never lands).
       if (!this.session.closed)
-        await this.session.evalRaw(`(window.__wvd && window.__wvd.asyncFree ? window.__wvd.asyncFree(${key}) : 0)`).catch(() => {});
+        this.session.evalRaw(`(window.__wvd && window.__wvd.asyncFree ? window.__wvd.asyncFree(${key}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => {});
     }
   }
 
@@ -1052,11 +1078,14 @@ export class Page {
       `chunk` (default 32000 UTF-16 units) sizes those slices and applies ONLY to
       that fallback — `eval_big` picks its own. A slice never splits a surrogate
       pair, so emoji survive either path intact. */
-  async readBig(expr: string, { chunk = 32000, timeoutMs }: { chunk?: number; timeoutMs?: number } = {}): Promise<string> {
+  async readBig(expr: string, { chunk = 32000, timeoutMs: total }: { chunk?: number; timeoutMs?: number } = {}): Promise<string> {
+    // `timeoutMs` bounds the whole read: each request gets what is left of it.
+    const end = total !== undefined ? Date.now() + total : undefined;
+    const left = () => (end === undefined ? undefined : Math.max(1, end - Date.now()));
     if (this.caps?.ops.includes('eval_big')) {
-      const run = () => this.session.request({ op: 'eval_big', code: needWvd(`(\n${expr}\n)`) }, { timeoutMs });
+      const run = () => this.session.request({ op: 'eval_big', code: needWvd(`(\n${expr}\n)`) }, { timeoutMs: left() });
       let r = await run();
-      if (r.ok && r.result === WVD_MISSING) { await this.session.injectHelpers(); r = await run(); }
+      if (r.ok && r.result === WVD_MISSING) { await this.session.injectHelpers({ timeoutMs: left() }); r = await run(); }
       if (!r.ok) throw new BridgeOpError(r.error, 'eval_big failed');
       if (r.result == null) return ''; // older hosts reply with no result for an empty value
       if (typeof r.result !== 'string') throw new Error(`eval_big returned a ${typeof r.result}, expected a string`);
@@ -1064,12 +1093,12 @@ export class Page {
     }
     const size = Math.max(2, Math.floor(chunk)); // >= 2 so a surrogate pair always fits
     const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const len = await this.session.evalWvd<unknown>(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n))`, { timeoutMs });
+    const len = await this.session.evalWvd<unknown>(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n))`, { timeoutMs: left() });
     if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) throw new Error(`readBig: bad length ${safeJson(len)}`);
     try {
       let out = '';
       for (let off = 0; off < len;) {
-        const piece = await this.session.evalRaw<unknown>(`window.__wvd.bigAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs });
+        const piece = await this.session.evalRaw<unknown>(`window.__wvd.bigAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
         if (typeof piece !== 'string' || piece.length === 0)
           throw new Error(`readBig: buffer lost at offset ${off}/${len} (page reloaded?)`);
         out += piece;
@@ -1078,7 +1107,7 @@ export class Page {
       return out;
     } finally {
       if (!this.session.closed)
-        await this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs }).catch(() => {});
+        await this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: left() }).catch(() => {});
     }
   }
 
