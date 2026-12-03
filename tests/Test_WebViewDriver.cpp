@@ -992,6 +992,12 @@ TEST_CASE ("WebViewDriver hello reports protocol version + capabilities", "[webv
     // plugin built against a stale module pin. Must match the declaration.
     REQUIRE (r.getProperty ("moduleVersion", juce::var()).toString() == WEBVIEW_DRIVER_VERSION);
 
+    // The host process id, so a client that picked a discovery record can confirm
+    // it reached that process (port reuse) and target it (PID activation). Additive.
+    const int discPid = (int) juce::JSON::parse (disc.loadFileAsString()).getProperty ("pid", 0);
+    REQUIRE (discPid > 0);
+    REQUIRE ((int) r.getProperty ("pid", 0) == discPid);
+
     const auto ops = r.getProperty ("ops", juce::var());
     REQUIRE (ops.isArray());
     bool hasShot = false, hasEval = false, hasStream = false;
