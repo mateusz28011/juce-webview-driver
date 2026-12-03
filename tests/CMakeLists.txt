@@ -131,6 +131,7 @@ else()
 
     target_sources(webview_driver_hosted_tests PRIVATE
         HostedMain.cpp
+        ChildRun.cpp
         Test_HostedWebView.cpp)
 
     target_compile_features(webview_driver_hosted_tests PRIVATE cxx_std_17)
