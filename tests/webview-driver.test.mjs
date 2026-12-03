@@ -244,6 +244,17 @@ test('hello: prints the capabilities handshake', async () => {
   }
 });
 
+test('hello: prints the host pid, and says when an older host does not report it', async () => {
+  for (const [hello, want] of [[{ pid: 4242 }, /"pid": 4242/], [{}, /"pid": "\(not reported\)"/]]) {
+    const { server, port } = await startMockBridge({ hello });
+    try {
+      const { code, out } = await runClient(['hello'], { home: tempHomeWith({ port, token: 'T' }) });
+      assert.equal(code, 0);
+      assert.match(out, want);
+    } finally { server.close(); }
+  }
+});
+
 // ---- version-skew guards ---------------------------------------------------
 
 test('a newer protocol major is refused for ordinary commands', async () => {
