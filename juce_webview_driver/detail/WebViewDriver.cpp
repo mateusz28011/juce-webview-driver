@@ -971,6 +971,10 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         // BREAKING change, so it cannot tell a client whose plugin was built
         // against an older pin; this names that build outright. Additive field.
         r->setProperty ("moduleVersion", WEBVIEW_DRIVER_VERSION);
+        // The host process id (as in the discovery record): a client that selected
+        // a record confirms it reached that process, not a later owner of the
+        // port, and can target it (e.g. bring it to the front). Additive field.
+        r->setProperty ("pid", currentProcessId());
 
         const bool streamAvailable = isStreamAvailable();
         juce::Array<juce::var> ops;
