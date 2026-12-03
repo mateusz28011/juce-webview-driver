@@ -11,7 +11,9 @@ excluded), and exits 1 when the run is **required** and that count is zero. Only
 leaf cases count: a file with no tests, a group whose cases all skipped and a case
 cancelled by a failed setup hook do not. Whether the run failed comes from
 `node:test`'s own summary, so a failed hook or a file that fails to load fails it
-and an expected `todo` failure does not.
+and an expected `todo` failure does not. On a Node release that emits no
+`test:summary` event (an older 22.x), the runner instead fails the run on any
+failed test that is not `todo`.
 
 ## Run it
 
@@ -29,6 +31,11 @@ LIVE_LABEL="Synth A" LIVE_WAIT_MS=20000 node examples/node-test/run-live.mjs --r
 # stop the whole run after 2 minutes, test workers included (or LIVE_TIMEOUT_MS)
 node examples/node-test/run-live.mjs --require-live --timeout 120000
 ```
+
+On timeout the workers get SIGTERM. One still running after `LIVE_KILL_GRACE_MS`
+(default 5000) gets SIGKILL, and the runner checks that it exited; the run fails
+either way. On Windows a worker cannot ignore the first signal, so there is
+nothing to escalate.
 
 Pass your own files as arguments: `node examples/node-test/run-live.mjs test/live/*.test.mjs --require-live`.
 
