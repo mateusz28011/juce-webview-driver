@@ -186,7 +186,11 @@ what comes back for one depends on the platform and is never its value (use
 of `undefined` resolves to `undefined` everywhere when `code` is one expression
 statement (`void 0`, `f()`, `void 0; // done`); on Windows a script of several
 statements or a declaration still resolves to `null`, since WebView2 serialises a
-top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)). Values over ~100 KB stall WKWebView: use
+top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30));
+test such a result with `== null` to accept both. This is the host's doing: a
+host built with a 0.8.x module lets an `undefined` value time out on macOS and
+Linux, and answers `null` on Windows. On Windows an eval also fails after 30 s
+whatever its `timeoutMs` (see the known limits below). Values over ~100 KB stall WKWebView: use
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
 
@@ -197,9 +201,17 @@ expression statement; anything else keeps WebView2's `null`. Such a script runs
 inside a wrapper (and, if it ends with `;` and comments, cut before them), so
 line numbers in its stack traces count from the wrapper: the script's first
 line is not reported as line 1. A statement script (`f(); // done`) may take up
-to nine WebView2 requests to classify. For the same result on every platform,
-end the script with the expression whose value you need, or return JSON
-(`JSON.stringify(...)`).
+to nine WebView2 requests to classify (a plain expression one, two when it
+throws or its value serialises to `null`). For the same result on every
+platform, end the script with the expression whose value you need, or return
+JSON (`JSON.stringify(...)`); to accept either answer of an `undefined`, test
+it with `== null`.
+
+Evals run one at a time, in the order sent. A WebView2 request left unanswered
+for 30 s fails its eval and every eval queued behind it (those never ran), so
+on Windows an eval fails after at most about 30 s per request even when its
+`timeoutMs` is longer. A script whose request or `timeoutMs` ran out may still
+run in the page afterwards: the host cannot withdraw it from WebView2.
 
 ### `page.evaluateAsync(expr, options?)`
 
@@ -387,11 +399,19 @@ last match).
 Pointer actions (`click`, `dblclick`, `hover`) wait until the element is visible,
 enabled (not for `hover`), hit-testable, and its box held still across two polls.
 
-- **Hit-testing** probes up to five points (more when a rotated container hides
-  some of them) across the part of the element its scroll containers show: the viewport and the scrollport (padding box) of every
-  overflow container on its containing-block chain, so `position: fixed` and
-  `absolute` boxes skip the containers they escape, slotted content follows the
-  flat tree, and a `body` that is its own scroll container clips too. The
+- **Hit-testing** probes points across the part of the element its scroll
+  containers show, in order: the centre and four quarter points of that part,
+  a 5×5 grid over it when a container cuts into it, the centre and quarter
+  points of the whole box where they are visible, and the visible polygon's
+  centre with a point halfway to each of its vertices (15 points for an
+  element nothing clips, 40 or more when a container cuts into it); the first
+  that reaches the element wins. The part shown is bounded by the viewport and
+  the scrollport (padding box) of every overflow container on its
+  containing-block chain, so `position: fixed` and `absolute` boxes skip the
+  containers they escape, slotted content follows the flat tree, a `body` that
+  is its own scroll container clips too, and the chain ends at a top-layer
+  element (a modal `<dialog>`, an open popover, the fullscreen element), which
+  no ancestor clips. The
   element, one of its composed descendants or one of its composed ancestors
   counts as hit (so a `pointer-events: none` target, or one under its parent's
   `::after`, is hit through that ancestor, as in 0.8.x); anything else under

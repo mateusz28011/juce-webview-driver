@@ -25,15 +25,30 @@ together. What you may notice:
   when no probe reaches the element itself), so a `pointer-events: none` target
   is still clicked through its parent. A pointer action whose element was
   replaced between the check and the dispatch now retries until its timeout
-  instead of failing at once.
-- **`evaluate` of `undefined`** resolves to `undefined` instead of hanging.
-  On Windows this holds for a script that is one expression statement; any
-  other script still resolves to `null`, as the
-  [known limits](docs/api.md#known-limits-on-windows-webview2) describe.
-- **Windows evals** run one at a time, in the order sent, and a call WebView2
-  leaves unanswered for 30 s fails together with the evals queued behind it.
-  A plain expression costs one `ExecuteScript` call, a statement script up to
-  nine.
+  instead of failing at once. The window scrolls less: 0.8.x scrolled any
+  target not wholly inside the viewport to its centre; now a target that is
+  partly visible and hittable is not scrolled at all, and a clipped one is
+  scrolled with `nearest` first and `center` only when that is not enough.
+- **`evaluate` of `undefined`.** The change is in the host, so it reaches 0.8.x
+  clients too once the module is updated. On macOS and Linux an `undefined`
+  value used to time out and now resolves to `undefined`; a 0.9 client against
+  a 0.8.x macOS or Linux host still times out. On Windows it used to resolve to
+  `null` (WebView2 serialises `undefined` as `null`), and now resolves to
+  `undefined` when the script is one expression statement; any other script
+  still resolves to `null`, as the
+  [known limits](docs/api.md#known-limits-on-windows-webview2) describe. Code
+  that tested such a result with `=== null` should test `== null`, which holds
+  for both.
+- **Windows evals** run one at a time, in the order sent. A WebView2 call left
+  unanswered for 30 s fails together with the evals queued behind it (those
+  never ran), so on Windows an eval fails after 30 s even when its `timeoutMs`
+  is longer; a script whose call or `timeoutMs` ran out may still run later in
+  the page. A plain expression costs one `ExecuteScript` call (two when it
+  throws or its value serialises to `null`), a statement script up to nine.
+- **Page helpers** (`window.__wvd`) carry a revision, `window.__wvd.v`. A client
+  that finds no revision or an older one (a 0.8.x client injected its bundle
+  after a reload) injects its own again before using it; the 0.8.x names stay,
+  so a 0.8.x client keeps working with the newer bundle.
 - **`readBig({ timeoutMs })`** bounds the whole read, not each request.
 - **Discovery records and `instanceId`.** Records and `hello` carry an
   `instanceId` (random per bridge start); a record whose `instanceId` is empty
@@ -157,6 +172,17 @@ together. What you may notice:
   a decimal-comma C locale, and `startedAfter` accepts records from modules
   that wrote a comma.
 - Links from the shipped docs to files outside the npm package point at GitHub.
+- A modal `<dialog>`, an open popover or the fullscreen element inside a
+  transformed (or `contain`, `container-type`) box with `overflow` clipping is
+  hittable again, as in 0.8.1: it is drawn in the top layer, so no ancestor
+  clips it, and pointer actions no longer time out on it. Its own overflow
+  still clips its content.
+- A 0.9 client no longer calls helpers missing from a 0.8.x helper bundle that
+  another client injected after a reload: it injects its own first.
+- On Windows, a finished eval no longer keeps its callback and script (for
+  `eval_big`, the result read so far) alive until its 30 s deadline, and evals
+  in flight or queued when `connect()` replaces the evaluator, or the bridge
+  stops, fail with `evaluator replaced` instead of never being answered.
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
   ASCII-only `juce::String` assertion at launch: the capture script and the
@@ -188,7 +214,8 @@ together. What you may notice:
   `'unsafe-eval'`. A script of several statements or a
   declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
   host now runs evals one at a time: a plain expression takes one WebView2
-  `ExecuteScript` call, a statement script up to nine. A call unanswered for
+  `ExecuteScript` call (two when it throws or its value serialises to `null`),
+  a statement script up to nine. A call unanswered for
   30 s fails its eval and the evals queued behind it, and later evals run as
   usual. See [Known limits on Windows](docs/api.md#known-limits-on-windows-webview2).
 
