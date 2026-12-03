@@ -63,8 +63,9 @@ commit comparisons are available from the linked GitHub Releases.
 
 ### Changed
 
-- The module requires JUCE 9 (tested with 9.0.6); JUCE 8 is no longer
-  supported. The tests and the demo plugin fetch JUCE 9.0.6.
+- The tests and the demo plugin fetch JUCE 9.0.6 (was 9.0.4); the module is
+  verified with 9.0.6. JUCE 8 remains supported: CI builds and runs the unit
+  tests against 8.0.12.
 - A target with `pointer-events: none` (or inside a `pointer-events: none`
   wrapper) now fails actionability, since a real pointer would not reach it:
   locate its interactive ancestor, or pass `force: true`.
