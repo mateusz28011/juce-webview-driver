@@ -18,6 +18,7 @@
 
 #if WEBVIEW_DRIVER_ENABLED
 
+#include <juce_webview_driver/detail/EvalCompletion.h> // keepUndefined (WebView2 undefined vs null)
 #include <juce_webview_driver/detail/Screenshot.h> // computeCropPx (pure crop geometry)
 
 #include <catch2/catch_test_macros.hpp>
@@ -372,7 +373,10 @@ static std::string useDecimalCommaLocale()
     return {};
 }
 
-TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge]")
+// Needs a decimal-comma locale installed, so it is hidden from a default run (a host
+// that compiles this file into its own suite stays green without one). This repo's
+// ctest runs it explicitly: webview_driver_tests "[locale]".
+TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge][.locale]")
 {
     auto disc = tempDisc ("wvd_disc_locale.json");
     WebViewDriver bridge;
@@ -485,6 +489,63 @@ TEST_CASE ("WebViewDriver eval returns the evaluator result and surfaces its err
     bridge.stop();
 }
 
+// A WebView2 ExecuteScript whose callback never fires: the wrapped evaluator fails
+// that eval at its deadline (shortened here) and the bridge answers the next one.
+TEST_CASE ("WebViewDriver keeps answering evals after a WebView2 evaluation never completes",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_stuck.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (18966, disc);
+    REQUIRE (port != 0);
+
+    bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+        [] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            if (script.contains ("never()")) return; // the callback is lost
+            cb (true, juce::var (7), {});
+        },
+        [] { return juce::String ("N"); },
+        [] (int, std::function<void()> f) { juce::Timer::callAfterDelay (200, std::move (f)); }));
+
+    auto c = authedClient (port, tokenOf (disc));
+
+    REQUIRE (sendLine (*c, R"j({"id":30,"op":"eval","code":"never()"})j"));
+    REQUIRE (sendLine (*c, R"j({"id":31,"op":"eval","code":"queued()"})j"));
+    // Both replies are written at the deadline, often in one read: split them here
+    // (recvReply keeps only the first line of what it reads).
+    juce::String both;
+    const auto start = juce::Time::getMillisecondCounter();
+    while (both.indexOfChar ('\n') == both.lastIndexOfChar ('\n') && juce::Time::getMillisecondCounter() - start < 3000)
+    {
+        pumpMessages (5);
+        if (c->waitUntilReady (true, 5) > 0)
+        {
+            char buf[4096];
+            const int n = c->read (buf, sizeof (buf), false);
+            if (n <= 0) break;
+            both += juce::String::fromUTF8 (buf, n);
+        }
+    }
+    const auto lines = juce::StringArray::fromLines (both.trimEnd());
+    REQUIRE (lines.size() == 2);
+    const auto stuck  = juce::JSON::parse (lines[0]);
+    const auto queued = juce::JSON::parse (lines[1]);
+    REQUIRE ((int) stuck.getProperty ("id", -1) == 30);
+    REQUIRE_FALSE ((bool) stuck.getProperty ("ok", true));
+    REQUIRE (stuck.getProperty ("error", {}).getProperty ("code", {}).toString() == "EVAL_ERROR");
+    REQUIRE ((int) queued.getProperty ("id", -1) == 31);
+    REQUIRE_FALSE ((bool) queued.getProperty ("ok", true));
+
+    REQUIRE (sendLine (*c, R"j({"id":32,"op":"eval","code":"later()"})j"));
+    const auto later = recvReply (*c, 3000);
+    REQUIRE ((int) later.getProperty ("id", -1) == 32);
+    REQUIRE ((bool) later.getProperty ("ok", false));
+    REQUIRE ((int) later.getProperty ("result", -1) == 7);
+
+    bridge.stop();
+}
+
 // WKWebView reports a successful script whose value is `undefined` as a nil result,
 // which JUCE hands over as var::undefined(). Serialised as-is it would put a bare
 // `undefined` into the reply line -- not JSON, so the client never matches a reply
@@ -523,6 +584,240 @@ TEST_CASE ("WebViewDriver eval of a top-level undefined result replies without a
     REQUIRE (nul.getDynamicObject()->hasProperty ("result"));
 
     bridge.stop();
+}
+
+//==============================================================================
+// keepUndefined (detail/EvalCompletion.h): how the requests to a WebView2-style
+// evaluator follow each other. Whether the engine parses the scripts as intended
+// is checked against real WebViews in Test_HostedWebView.cpp.
+namespace
+{
+struct ScriptedEvaluator
+{
+    std::vector<juce::String> scripts;
+    std::vector<std::function<void (const WebViewDriver::EvalCallback&)>> answers;
+
+    WebViewDriver::EvalFn fn()
+    {
+        return [this] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            scripts.push_back (script);
+            REQUIRE (scripts.size() <= answers.size());
+            answers[scripts.size() - 1] (cb);
+        };
+    }
+};
+
+struct EvalOutcome { bool called = false, ok = false; juce::var value; juce::String error; };
+
+EvalOutcome evaluateKeepingUndefined (ScriptedEvaluator& page, const juce::String& code)
+{
+    EvalOutcome out;
+    webview_driver::detail::keepUndefined (page.fn(), [] { return juce::String ("N"); })
+        (code, [&out] (bool ok, juce::var value, juce::String error) { out = { true, ok, value, error }; });
+    return out;
+}
+
+auto answer (juce::var v)       { return [v] (const WebViewDriver::EvalCallback& cb) { cb (true, v, {}); }; }
+auto failWith (juce::String e)  { return [e] (const WebViewDriver::EvalCallback& cb) { cb (false, juce::var(), e); }; }
+} // namespace
+
+TEST_CASE ("keepUndefined reports the tagged undefined and null of an expression in one request",
+           "[webview_driver][eval_completion]")
+{
+    ScriptedEvaluator page;
+    page.answers = { answer ("N:u") };
+    auto undef = evaluateKeepingUndefined (page, "void 0");
+    REQUIRE (undef.called);
+    REQUIRE (undef.ok);
+    REQUIRE (undef.value.isUndefined());
+    REQUIRE (page.scripts.size() == 1);
+    // The code is the argument of a top-level call, not inside the helper's body.
+    REQUIRE (page.scripts[0].endsWith ("? \"N:n\" : v)((\nvoid 0\n))"));
+    // The probes append nothing after the code.
+    REQUIRE_FALSE (page.scripts[0].contains ("* 0"));
+
+    ScriptedEvaluator page2;
+    page2.answers = { answer ("N:n") };
+    auto nul = evaluateKeepingUndefined (page2, "null");
+    REQUIRE (nul.ok);
+    REQUIRE (nul.value.isVoid());
+    REQUIRE (page2.scripts.size() == 1);
+
+    ScriptedEvaluator page3;
+    page3.answers = { answer (42) };
+    auto value = evaluateKeepingUndefined (page3, "6 * 7");
+    REQUIRE (value.ok);
+    REQUIRE ((int) value.value == 42);
+    REQUIRE (page3.scripts.size() == 1);
+}
+
+TEST_CASE ("keepUndefined tries the expression before a final semicolon only once the parser accepts it",
+           "[webview_driver][eval_completion]")
+{
+    // `void 0; // c`: the whole script is no expression; the part before its last
+    // semicolon is, and what follows it is trivia, as a parse-only request confirms.
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ("N:p"), answer ("N:u") };
+    auto out = evaluateKeepingUndefined (page, "void 0; // c");
+    REQUIRE (out.ok);
+    REQUIRE (out.value.isUndefined());
+    REQUIRE (page.scripts.size() == 4);
+    REQUIRE (page.scripts[2].contains ("{\nvoid 0; // c\n}"));  // the original must parse as a script
+    REQUIRE (page.scripts[2].contains ("(a.\n // c\nb)"));     // and the rest must be trivia
+    REQUIRE (page.scripts[3].endsWith ("v)((\nvoid 0\n))"));
+}
+
+TEST_CASE ("keepUndefined runs a script that is no expression once, as written, after every request fails to parse",
+           "[webview_driver][eval_completion]")
+{
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ({}), answer ({}) };
+    const juce::String code = "var x = 1; void 0";
+    auto out = evaluateKeepingUndefined (page, code);
+    REQUIRE (out.ok);
+    REQUIRE (out.value.isVoid()); // WebView2's null for a statement script's undefined
+    REQUIRE (page.scripts.size() == 4);
+    REQUIRE (page.scripts[1] == "if (0) {\n" + page.scripts[0] + "\n} else \"N:p\"");
+    REQUIRE (page.scripts[3] == code);
+
+    // A script that starts with a block (or anything the leading-trivia scan does
+    // not know) is run as written straight away.
+    ScriptedEvaluator block;
+    block.answers = { answer (1) };
+    auto b = evaluateKeepingUndefined (block, "/* c */ {a: 1}");
+    REQUIRE ((int) b.value == 1);
+    REQUIRE (block.scripts.size() == 1);
+    REQUIRE (block.scripts[0] == "/* c */ {a: 1}");
+}
+
+TEST_CASE ("keepUndefined never runs the code again once the tagged script parsed",
+           "[webview_driver][eval_completion]")
+{
+    // The code ran in the first request but its value serialised to null (NaN, a
+    // toJSON that returns null) or it threw: the parse-only request confirms that.
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ("N:p") };
+    auto out = evaluateKeepingUndefined (page, "++calls");
+    REQUIRE (out.ok);
+    REQUIRE (out.value.isVoid());
+    REQUIRE (page.scripts.size() == 2);
+
+    // A failed first request that parsed keeps its error and is not retried.
+    ScriptedEvaluator failed;
+    failed.answers = { failWith ("gone"), answer ("N:p") };
+    auto err = evaluateKeepingUndefined (failed, "++calls");
+    REQUIRE_FALSE (err.ok);
+    REQUIRE (err.error == "gone");
+    REQUIRE (failed.scripts.size() == 2);
+
+    // If the parse-only request itself fails, nothing more is sent.
+    ScriptedEvaluator unknown;
+    unknown.answers = { answer ({}), failWith ("navigated") };
+    auto lost = evaluateKeepingUndefined (unknown, "++calls");
+    REQUIRE_FALSE (lost.ok);
+    REQUIRE (lost.error == "navigated");
+    REQUIRE (unknown.scripts.size() == 2);
+}
+
+TEST_CASE ("keepUndefined runs one evaluation at a time, in the order they arrive",
+           "[webview_driver][eval_completion]")
+{
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& s, WebViewDriver::EvalCallback cb)
+    {
+        sent.push_back (s);
+        waiting.push_back (std::move (cb));
+    }, [] { return juce::String ("N"); });
+
+    std::vector<juce::String> finished;
+    evaluate ("v = 1; void 0", [&] (bool, juce::var, juce::String) { finished.push_back ("first"); });
+    evaluate ("v = 2",         [&] (bool, juce::var, juce::String) { finished.push_back ("second"); });
+
+    // The statement script's fallback takes four requests; the second evaluation
+    // sends nothing until the first has finished.
+    for (int i = 0; i < 4; ++i)
+    {
+        REQUIRE (sent.size() == (size_t) i + 1);
+        auto cb = waiting.back();
+        cb (true, juce::var(), {});
+    }
+    REQUIRE (sent[3] == "v = 1; void 0");
+    REQUIRE (finished == std::vector<juce::String> { "first" });
+
+    REQUIRE (sent.size() == 5);
+    REQUIRE (sent[4].endsWith ("v)((\nv = 2\n))"));
+    waiting.back() (true, juce::var (2), {});
+    REQUIRE (finished == std::vector<juce::String> { "first", "second" });
+}
+
+TEST_CASE ("keepUndefined fails a stuck evaluation and the queue behind it at its deadline, then keeps working",
+           "[webview_driver][eval_completion]")
+{
+    // A WebView2 ExecuteScript whose callback never fires must not hold back every
+    // later evaluation, as the serial queue otherwise would.
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    std::vector<std::pair<int, std::function<void()>>> timers;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& s, WebViewDriver::EvalCallback cb)
+    {
+        sent.push_back (s);
+        waiting.push_back (std::move (cb));
+    },
+    [] { return juce::String ("N"); },
+    [&] (int ms, std::function<void()> f) { timers.emplace_back (ms, std::move (f)); });
+
+    std::vector<std::pair<bool, juce::String>> first, second, third;
+    evaluate ("stuck()", [&] (bool ok, juce::var, juce::String e) { first.emplace_back (ok, e); });
+    evaluate ("queued()", [&] (bool ok, juce::var, juce::String e) { second.emplace_back (ok, e); });
+    REQUIRE (sent.size() == 1);
+    REQUIRE (timers.size() == 1);
+    REQUIRE (timers[0].first == webview_driver::detail::kEvalDeadlineMs);
+
+    timers[0].second(); // the deadline passes; the callback never came
+    REQUIRE (first.size() == 1);
+    REQUIRE_FALSE (first[0].first);
+    REQUIRE (first[0].second.contains ("did not complete"));
+    REQUIRE (second.size() == 1);   // failed without being sent
+    REQUIRE_FALSE (second[0].first);
+    REQUIRE (sent.size() == 1);
+
+    waiting[0] (true, juce::var ("N:u"), {}); // a late callback is ignored
+    REQUIRE (first.size() == 1);
+    REQUIRE (sent.size() == 1);
+
+    // The next evaluation runs as usual, and its finished request's timer is a no-op.
+    evaluate ("6 * 7", [&] (bool ok, juce::var v, juce::String) { third.emplace_back (ok, v.toString()); });
+    REQUIRE (sent.size() == 2);
+    waiting[1] (true, juce::var (42), {});
+    REQUIRE (third.size() == 1);
+    REQUIRE (third[0] == std::pair<bool, juce::String> (true, "42"));
+    for (auto& t : timers)
+        t.second();
+    REQUIRE (third.size() == 1);
+    REQUIRE (first.size() == 1);
+}
+
+TEST_CASE ("keepUndefined finds the semicolons of a large statement script in linear time",
+           "[webview_driver][eval_completion]")
+{
+    // About 1 MB with one semicolon near the start: the scan for cut points walks
+    // the whole script. Indexing a UTF-8 String per position made it quadratic.
+    const juce::String code = "var big = 1;" + juce::String::repeatedString (" ", 1 << 20) + "big";
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ({}), answer (1) };
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    auto out = evaluateKeepingUndefined (page, code);
+    const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - start;
+
+    REQUIRE (out.ok);
+    REQUIRE ((int) out.value == 1);
+    REQUIRE (page.scripts.size() == 4);                        // tagged, parse-only, one cut, as written
+    REQUIRE (page.scripts[2].contains ("(a.\n" + code.substring (12, 40)));
+    REQUIRE (page.scripts[3] == code);
+    CHECK (elapsedMs < 5000.0);
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",

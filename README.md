@@ -100,8 +100,9 @@ inspection remains macOS-only. Linux real-app reports and fixes are very welcome
 
 ## Install
 
-**Requirements:** JUCE 8 or 9, C++17, a `juce::WebBrowserComponent`-based UI; the
-clients need Node ≥ 22 (zero runtime dependencies).
+**Requirements:** JUCE 8 or 9 (tested with 8.0.12 and 9.0.6), C++17, a
+`juce::WebBrowserComponent`-based UI; the clients need Node ≥ 22 (zero runtime
+dependencies).
 
 It's a standard JUCE module. Get the repo — as a submodule:
 
@@ -240,6 +241,11 @@ sink-frame format, and discovery details are in [docs/protocol.md](docs/protocol
   behind a user gesture (file pickers, some clipboard/fullscreen) are out of reach.
 - **eval errors** are only reported on WKWebView; on WebView2 a failed eval looks
   like a `null` result — rely on the console/error stream there.
+- **`undefined` on WebView2:** an eval of one expression statement (`void 0`,
+  `f()`, `void 0; // done`) returns `undefined` everywhere. A script of several statements or a declaration
+  (`var x = 1; void 0`) returns `null` on WebView2, whose `ExecuteScript`
+  serialises `undefined` as `null`; JUCE does not expose the `ICoreWebView2` that
+  a DevTools-protocol evaluation would need.
 
 ## Testing
 
@@ -265,7 +271,15 @@ cmake -S tests -B build/test -DWVD_JUCE_DIR=/path/to/JUCE
 ```
 
 The JS tests drive the real clients against a mock bridge; the C++ suite drives
-the real loopback server. Neither requires a host app.
+the real loopback server. Neither requires a host app. `ctest` also runs
+`webview_driver_hosted_tests`: a real WebView (WKWebView, WebView2, WebKitGTK)
+with the driver attached, in a click-through window placed beyond every display
+and never activated. On Linux run it under `xvfb-run` (it needs JUCE 9, the default
+fetch); on Windows it is built when the WebView2 SDK is found
+(`-DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir>` for a NuGet folder of your own).
+Without a display, WebView or SDK it is skipped with the reason printed;
+`-DWVD_HOSTED_TESTS_REQUIRED=ON` (what CI uses) turns each of those into a
+failure. `-DWVD_JUCE_TAG=8.0.12` fetches another JUCE release.
 
 ## Contributing
 

@@ -30,7 +30,9 @@ limits, screenshot/TCC setup) — this file is the working map.
   `onJsonLines` NDJSON framing, `DEFAULT_PORT`.
 - `tools/e2e.mjs` — generated Playwright-style client over the `eval` op (locators,
   auto-wait, expect, drag, readBig, backend, live sink events, render-perf probe).
-- `tests/` — both suites run WITHOUT any host app.
+- `tests/` — both suites run WITHOUT any host app. `Test_HostedWebView.cpp`
+  (target `webview_driver_hosted_tests`) hosts a real WebView in an off-display,
+  never-activated window.
 - `skills/juce-webview-driver/SKILL.md` — the skills.sh agent skill; must stay in lockstep
   with the clients' actual API.
 
@@ -40,7 +42,7 @@ limits, screenshot/TCC setup) — this file is the working map.
 npm test                                        # JS suites (node:test, zero deps)
 npm ci --ignore-scripts && npm run build        # maintainer: compile strict TypeScript + declarations
 npm run test:types                              # consumer-facing TypeScript API fixture
-cmake -S tests -B build/test                    # C++ suite; -DWVD_JUCE_DIR=<path> reuses a local JUCE
+cmake -S tests -B build/test                    # C++ suite (fetches JUCE 9.0.6); -DWVD_JUCE_DIR=<path> reuses a local JUCE
                                                 # (Linux: needs a decimal-comma locale, e.g. sudo locale-gen de_DE.UTF-8)
 cmake --build build/test && ctest --test-dir build/test --output-on-failure
 npm run release [patch|minor|major|X.Y.Z]       # recovery/local; normal releases use manual release.yml
@@ -138,8 +140,9 @@ Linux.
 
 - WKWebView `evaluateJavascript` stalls on >~100 KB returns — chunk via
   `readBig`. An `undefined` eval result comes back as a reply without `result`
-  (bare `undefined` in the reply line is not JSON and used to hang the request),
-  except on WebView2, whose `ExecuteScript` serialises it as `null`.
+  (bare `undefined` in the reply line is not JSON and used to hang the request).
+  WebView2's `ExecuteScript` serialises it as `null`; `detail/EvalCompletion.h`
+  recovers it for one-expression scripts (design and limits in its header).
 - A backgrounded host window makes the page report `document.hidden === true`
   (apps pause polling → stale reads). Use `connect({ activateHost: true })` (by the
   host pid from `hello`), or `connect({ activate: '<App Name>' })` for older hosts.

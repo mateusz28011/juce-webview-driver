@@ -70,10 +70,11 @@ things remain yours:
 
 `page.evaluate` returns JSON. An expression whose value is `undefined` (a braced
 arrow body without `return`, an assignment to an undefined property) resolves to
-`undefined` on macOS and Linux; a function or a symbol does too. On Windows,
-WebView2 serialises a top-level `undefined` as `null`, so the same eval resolves
-to `null` there ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)): do not tell "nothing" from `null` by the raw
-result. Return what you need explicitly:
+`undefined`; a function or a symbol does too. On Windows, where WebView2
+serialises a top-level `undefined` as `null`, that holds for a script of one
+expression statement; a script of several statements or a declaration resolves to
+`null` there ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)): do not tell "nothing" from `null` by the raw
+result of such a script. Return what you need explicitly:
 
 ```js
 const n = await page.evaluate(`(() => { const rows = document.querySelectorAll('.row'); return rows.length; })()`);
