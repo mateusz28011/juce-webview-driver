@@ -548,6 +548,148 @@ TEST_CASE ("WebViewDriver keeps answering evals after a WebView2 evaluation neve
     bridge.stop();
 }
 
+// Recovering `undefined` is opt-in: a request without "keepUndefined" (a 0.8.x
+// client) gets WebView2's `null`, as from a 0.8.x host, from one request with the
+// script as written; one that asks gets no result.
+TEST_CASE ("WebViewDriver recovers an undefined eval result on WebView2 only for a request that asks",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_optin.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19301, disc);
+    REQUIRE (port != 0);
+
+    std::vector<juce::String> sent;
+    bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+        [&sent] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            sent.push_back (script);
+            // WebView2: the tagged request answers its undefined tag, anything
+            // else that is undefined arrives as null.
+            cb (true, script == "void 0" ? juce::var() : juce::var ("N:u"), {});
+        },
+        [] { return juce::String ("N"); }));
+
+    auto c = authedClient (port, tokenOf (disc));
+
+    REQUIRE (sendLine (*c, R"j({"id":40,"op":"eval","code":"void 0"})j"));
+    const auto legacyLine = recvRawLine (*c, 3000);
+    INFO ("legacy reply: " << legacyLine);
+    const auto legacy = juce::JSON::parse (legacyLine);
+    REQUIRE ((int) legacy.getProperty ("id", -1) == 40);
+    REQUIRE ((bool) legacy.getProperty ("ok", false));
+    REQUIRE (legacy.getDynamicObject()->hasProperty ("result"));
+    CHECK (legacy.getProperty ("result", 1).isVoid());               // "result":null
+    CHECK (sent == std::vector<juce::String> { "void 0" });          // as written, once
+
+    REQUIRE (sendLine (*c, R"j({"id":41,"op":"eval","code":"void 0","keepUndefined":true})j"));
+    const auto optedIn = recvReply (*c, 3000);
+    REQUIRE ((int) optedIn.getProperty ("id", -1) == 41);
+    REQUIRE ((bool) optedIn.getProperty ("ok", false));
+    CHECK_FALSE (optedIn.getDynamicObject()->hasProperty ("result")); // undefined
+    REQUIRE (sent.size() == 2);
+    CHECK (sent[1] != "void 0");                                      // the tagged request
+
+    bridge.stop();
+}
+
+// connect() run again replaces the evaluator: what the old one owes (an eval_big
+// job stuck in WebView2, an eval queued behind it) fails at once, and the old
+// WebView2's late answer dispatches nothing more.
+TEST_CASE ("WebViewDriver fails the evals a replaced evaluator owes and ignores its late answers",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_replaced.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19311, disc);
+    REQUIRE (port != 0);
+
+    std::vector<juce::String> oldSent;
+    std::vector<WebViewDriver::EvalCallback> oldWaiting;
+    bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+        [&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            oldSent.push_back (script);
+            oldWaiting.push_back (std::move (cb)); // WebView2 never answers in time
+        },
+        [] { return juce::String ("N"); },
+        [] (int, std::function<void()>) {})); // no deadline: only the replacement ends them
+
+    auto c = authedClient (port, tokenOf (disc));
+    REQUIRE (sendLine (*c, R"j({"id":50,"op":"eval_big","code":"'x'.repeat(10)"})j"));
+    REQUIRE (sendLine (*c, R"j({"id":51,"op":"eval","code":"queued()","keepUndefined":true})j"));
+    const auto start = juce::Time::getMillisecondCounter();
+    while (oldSent.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+        pumpMessages (5);
+    pumpMessages (50); // the eval reaches the queue behind the eval_big
+    REQUIRE (oldSent.size() == 1); // eval_big's init in flight, the eval queued
+
+    bridge.setEvalFunction ([] (const juce::String&, WebViewDriver::EvalCallback cb) { cb (true, juce::var (1), {}); });
+
+    const auto lines = recvLines (*c, 2, 3000);
+    REQUIRE (lines.size() == 2);
+    std::map<int, juce::var> byId;
+    for (const auto& l : lines)
+        byId[(int) l.getProperty ("id", -1)] = l;
+    for (const int id : { 50, 51 })
+    {
+        INFO ("id " << id << ": " << juce::JSON::toString (byId[id], true));
+        CHECK_FALSE ((bool) byId[id].getProperty ("ok", true));
+        CHECK (byId[id].getProperty ("error", {}).getProperty ("message", {}).toString().contains ("evaluator replaced"));
+    }
+    CHECK (oldSent.size() == 1); // the eval_big cleanup was not sent to the old WebView
+
+    // The old WebView2 answers late: nothing more is sent or replied.
+    for (auto& cb : oldWaiting)
+        cb (true, juce::var (10), {});
+    CHECK (oldSent.size() == 1);
+    CHECK (recvRawLine (*c, 200).isEmpty());
+
+    // The new evaluator answers.
+    REQUIRE (sendLine (*c, R"j({"id":52,"op":"eval","code":"1"})j"));
+    const auto later = recvReply (*c, 3000);
+    CHECK ((int) later.getProperty ("result", -1) == 1);
+
+    bridge.stop();
+}
+
+// stop() closes the connections first, so nobody hears the evaluator's errors; it
+// still lets go of what the evaluator owes, and a late answer does nothing.
+TEST_CASE ("WebViewDriver stop lets go of a stuck evaluation, and a late answer sends nothing",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_stopped.json");
+    auto bridge = std::make_unique<WebViewDriver>();
+    const int port = bridge->start (19321, disc);
+    REQUIRE (port != 0);
+
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    bridge->setEvalFunction (webview_driver::detail::keepUndefined (
+        [&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            sent.push_back (script);
+            waiting.push_back (std::move (cb));
+        },
+        [] { return juce::String ("N"); },
+        [] (int, std::function<void()>) {}));
+
+    auto c = authedClient (port, tokenOf (disc));
+    REQUIRE (sendLine (*c, R"j({"id":60,"op":"eval_big","code":"'x'"})j"));
+    const auto start = juce::Time::getMillisecondCounter();
+    while (sent.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+        pumpMessages (5);
+    REQUIRE (sent.size() == 1);
+
+    bridge->stop();
+    pumpMessages (20);
+    for (auto& cb : waiting)
+        cb (true, juce::var (1), {}); // init answered after the stop
+    pumpMessages (20);
+    CHECK (sent.size() == 1);         // no chunk read went out
+    bridge.reset();
+}
+
 // WKWebView reports a successful script whose value is `undefined` as a nil result,
 // which JUCE hands over as var::undefined(). Serialised as-is it would put a bare
 // `undefined` into the reply line -- not JSON, so the client never matches a reply

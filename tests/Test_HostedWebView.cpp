@@ -44,6 +44,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 #if JUCE_LINUX || JUCE_BSD
  #include <csignal>
@@ -340,7 +341,13 @@ public:
         return juce::JSON::toString (result, true);
     }
 
-    juce::String describe (const juce::String& code) { return describeReply (request ("eval", { { "code", code } })); }
+    /** Evaluates `code` as a 0.9 client does (asking for `undefined`), or as a 0.8.x
+        client does (`keepUndefined` false: the field is left out). */
+    juce::String describe (const juce::String& code, bool keepUndefined = true)
+    {
+        return describeReply (keepUndefined ? request ("eval", { { "code", code }, { "keepUndefined", true } })
+                                            : request ("eval", { { "code", code } }));
+    }
 
     /** The requests keepUndefined sent, with Evaluator::webView2Style. */
     std::vector<juce::String> sentScripts;
@@ -477,11 +484,20 @@ juce::var runClientScript (HostedPage& page, const char* nodePath, const char* s
     REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
                                                page.discoveryFile().getFullPathName() },
                            juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
+    // Drain the pipe while the client runs (a full pipe would stall it); the read
+    // ends at EOF, once the client has exited or been killed.
+    juce::String output;
+    std::thread drain ([&] { output = client.readAllProcessOutput(); });
     const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
+    bool terminated = finished;
     if (! finished)
+    {
         client.kill();
-    const auto output = client.readAllProcessOutput();
+        terminated = client.waitForProcessToFinish (10000); // reaps it
+    }
+    drain.join(); // the killed client's end of the pipe is closed: EOF
     INFO ("client output: " << output);
+    REQUIRE (terminated);
     REQUIRE (finished);
     CHECK (client.getExitCode() == 0);
 
@@ -580,6 +596,35 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
     CHECK (sink.isObject());
 
     CHECK_FALSE (page.tookFocus());
+}
+
+TEST_CASE ("A hosted WebView answers a request that does not ask for undefined as a 0.8.x host did",
+           "[hosted][webview2_serialisation]")
+{
+    // keepUndefined over a WebView2-style evaluator: the script runs once, as
+    // written, and its undefined arrives as null.
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+    for (const auto* code : { "void 0", "void 0; // done", "++calls, void 0" })
+    {
+        INFO (code);
+        const auto first = page.sentScripts.size();
+        CHECK (page.describe (code, false) == "null");
+        REQUIRE (page.sentScripts.size() == first + 1);
+        CHECK (page.sentScripts[first] == code);
+    }
+    CHECK (page.describe ("calls", false) == "1");
+
+    // The WebView as connect() wires it: WebView2 gives null, as 0.8.x did; WKWebView
+    // and WebKitGTK give undefined (a 0.8.x host's reply there was not JSON at all).
+    HostedPage connected (plainPage(), Evaluator::asConnected);
+    OPEN_PAGE (connected)
+   #if JUCE_WINDOWS
+    CHECK (connected.describe ("void 0", false) == "null");
+   #else
+    CHECK (connected.describe ("void 0", false) == "undefined");
+   #endif
+    CHECK (connected.describe ("void 0") == "undefined");
 }
 
 TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each script once",
@@ -747,12 +792,15 @@ TEST_CASE ("A hosted WebView runs pipelined evals in the order they were sent",
     OPEN_PAGE (page)
 
     // The first is a statement script, whose fallback takes several requests; the
-    // second must still run after it.
-    const int first  = page.send ("eval", { { "code", "v = 1; void 0" } });
-    const int second = page.send ("eval", { { "code", "v = 2" } });
+    // second (a 0.8.x client's request, run as written) and the third must still
+    // run after it.
+    const int first  = page.send ("eval", { { "code", "v = 1; void 0" }, { "keepUndefined", true } });
+    const int second = page.send ("eval", { { "code", "v = v * 10" } });
+    const int third  = page.send ("eval", { { "code", "v = v + 2" }, { "keepUndefined", true } });
     CHECK (HostedPage::describeReply (page.reply (first)) == "null");
-    CHECK (HostedPage::describeReply (page.reply (second)) == "2");
-    CHECK (page.describe ("v") == "2");
+    CHECK (HostedPage::describeReply (page.reply (second)) == "10");
+    CHECK (HostedPage::describeReply (page.reply (third)) == "12");
+    CHECK (page.describe ("v") == "12");
 
     CHECK_FALSE (page.tookFocus());
 }
@@ -846,13 +894,23 @@ TEST_CASE ("The client hits and clicks a modal dialog and a popover drawn in the
 
     const auto result = runClientScript (page, WVD_NODE_EXECUTABLE, WVD_TOP_LAYER_CLICK_SCRIPT);
     INFO ("client result: " << juce::JSON::toString (result, true));
-    for (const auto* kind : { "dialog", "popover" })
+    // The modal dialog: every engine the fixture runs on has showModal().
+    const auto dialog = result.getProperty ("dialog", {});
+    CHECK ((bool) dialog.getProperty ("hit", false));
+    CHECK (juce::JSON::toString (dialog.getProperty ("clicks", {}), true) == "[\"in-dialog\"]");
+
+    // The popover: in the top layer where the engine has the Popover API, else an
+    // ordinary box that the frame clips away.
+    const auto popover = result.getProperty ("popover", {});
+    INFO ("Popover API: " << (bool) popover.getProperty ("supported", false));
+    if ((bool) popover.getProperty ("supported", false))
     {
-        INFO (kind);
-        const auto seen = result.getProperty (kind, {});
-        CHECK ((bool) seen.getProperty ("hit", false));
-        CHECK (juce::JSON::toString (seen.getProperty ("clicks", {}), true)
-               == (juce::String (kind) == "dialog" ? "[\"in-dialog\"]" : "[\"in-dialog\", \"in-popover\"]"));
+        CHECK ((bool) popover.getProperty ("hit", false));
+        CHECK (juce::JSON::toString (popover.getProperty ("clicks", {}), true) == "[\"in-dialog\", \"in-popover\"]");
+    }
+    else
+    {
+        CHECK_FALSE ((bool) popover.getProperty ("hit", true));
     }
     CHECK_FALSE (page.tookFocus());
    #endif

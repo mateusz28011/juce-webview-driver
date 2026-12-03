@@ -8,7 +8,7 @@
  * real client (tools/e2e.mjs, or the module named by WVD_E2E_MODULE), and
  * prints one JSON line of what it saw:
  *
- *   { dialog: { hit, clicks }, popover: { hit, clicks }, error? }
+ *   { dialog: { hit, clicks }, popover: { supported, hit, clicks? }, error? }
  *
  *   node tests/hosted/top-layer-click.mjs <discovery.json>
  */
@@ -32,7 +32,11 @@ try {
   };
   out.dialog = await probe("document.getElementById('dlg').showModal()", '#in-dialog');
   await page.evaluate("document.getElementById('dlg').close()");
-  out.popover = await probe("document.getElementById('pop').showPopover()", '#in-popover');
+  // An engine without the Popover API (WebKit before 17) draws the popover as an
+  // ordinary box inside the clipping frame: it must not report a hit there.
+  const popovers = await page.evaluate("typeof HTMLElement.prototype.showPopover === 'function'");
+  if (popovers) out.popover = { supported: true, ...await probe("document.getElementById('pop').showPopover()", '#in-popover') };
+  else out.popover = { supported: false, hit: await page.evaluate("window.__wvd.state(document.querySelector('#in-popover')).hit") };
 } catch (e) {
   out.error = String(e && e.message || e);
 } finally {
