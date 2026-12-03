@@ -94,9 +94,10 @@ add_test(NAME webview_driver_locale_tests COMMAND webview_driver_tests "[locale]
 # SDK comes from NuGet (pass -DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir> if it is not
 # in the default NuGet folder).
 #
-# On by default: a missing SDK fails the configure step, and a missing display or
-# WebView fails the test, so a run never passes without it. -DWVD_HOSTED_TESTS=OFF
-# leaves it out, for a machine without a display and for the JUCE 8 cell in CI.
+# On by default: a missing SDK or Node (the [reveal] case runs the Node client)
+# fails the configure step, and a missing display or WebView fails the test, so a
+# run never passes without it. -DWVD_HOSTED_TESTS=OFF leaves it out, for a
+# machine without a display and for the JUCE 8 cell in CI.
 option(WVD_HOSTED_TESTS "Build and run the hosted WebView fixture (fails when it cannot run)" ON)
 
 set(wvd_hosted_args "")
@@ -140,6 +141,17 @@ else()
         JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
         WEBVIEW_DRIVER_ENABLED=1
         JUCE_MODAL_LOOPS_PERMITTED=1)
+
+    # The [reveal] case drives the page with the real Node client.
+    find_program(WVD_NODE_EXECUTABLE node)
+    if(NOT WVD_NODE_EXECUTABLE)
+        message(FATAL_ERROR "juce_webview_driver tests: the hosted WebView fixture cannot be built: node was not found "
+                            "(its [reveal] case runs the Node client). "
+                            "Pass -DWVD_HOSTED_TESTS=OFF to build the unit tests only.")
+    endif()
+    target_compile_definitions(webview_driver_hosted_tests PRIVATE
+        WVD_NODE_EXECUTABLE="${WVD_NODE_EXECUTABLE}"
+        WVD_REVEAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/reveal-click.mjs")
 
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver

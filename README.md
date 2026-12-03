@@ -280,8 +280,9 @@ with the driver attached, in a click-through window placed beyond every display
 and never activated. On Linux run it under `xvfb-run` (it needs JUCE 9, the default
 fetch); on Windows it needs the WebView2 SDK from NuGet
 (`-DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir>` for a NuGet folder of your own).
-It is never skipped: a missing SDK fails the configure step, and a missing
-display or WebView fails the test with the reason printed.
+It is never skipped: a missing SDK or `node` (one case runs the Node client)
+fails the configure step, and a missing display or WebView fails the test with
+the reason printed.
 `-DWVD_HOSTED_TESTS=OFF` leaves it out, so a machine without a display still
 runs the unit tests; in a build that has it, `ctest -E hosted` runs the unit
 tests alone. `-DWVD_JUCE_TAG=8.0.12` fetches another JUCE release (on Linux

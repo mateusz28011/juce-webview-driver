@@ -48,7 +48,7 @@ const otherLivePid = process.ppid;
 /** A scripted bridge: `token` is required by auth, `pid` goes into hello (omit it
  *  to play a module older than the pid field). Records every auth token and how
  *  many sockets were opened and closed. */
-function startBridge({ pid, token = null, instanceId } = {}) {
+function startBridge({ pid, token = null, instanceId, hello = {} } = {}) {
   const state = { tokens: [], sockets: 0, closed: 0 };
   const server = net.createServer((sock) => {
     state.sockets++;
@@ -70,7 +70,7 @@ function startBridge({ pid, token = null, instanceId } = {}) {
           authed = true; reply({}); continue;
         }
         if (!authed) { refuse(); continue; }
-        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: token !== null, ...(pid ? { pid } : {}), ...(instanceId ? { instanceId } : {}) });
+        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: token !== null, ...(pid ? { pid } : {}), ...(instanceId ? { instanceId } : {}), ...hello });
         else if (m.op === 'eval') reply({ result: 'ok' });
         else reply({});
       }
@@ -82,8 +82,8 @@ function startBridge({ pid, token = null, instanceId } = {}) {
 }
 
 /** Start a bridge and publish a matching discovery record for it. */
-async function live({ token = 'T', pid = process.pid, ...fields } = {}) {
-  const b = await startBridge({ pid, token, instanceId: fields.instanceId });
+async function live({ token = 'T', pid = process.pid, hello, ...fields } = {}) {
+  const b = await startBridge({ pid: hello ? undefined : pid, token, instanceId: fields.instanceId, hello });
   register({ port: b.port, token, pid, ...fields });
   return b;
 }
@@ -247,7 +247,7 @@ test('connect({ instance }) fails when the port now belongs to another process (
 test('connect({ instance }) requires a confirmed pid and an accepted token', async () => {
   const old = await startBridge({ token: 'T' }); // no pid in hello
   await assert.rejects(() => connect({ instance: { port: old.port, token: 'T', pid: process.pid }, log: () => {} }),
-    /does not report its pid/);
+    /older than this client: its hello reports no pid/);
   const b = await startBridge({ pid: process.pid, token: 'RIGHT' });
   await assert.rejects(() => connect({ instance: { port: b.port, token: 'WRONG', pid: process.pid }, log: () => {} }),
     /rejected the instance's token/);
@@ -344,8 +344,8 @@ test('page.activate() sends the hello pid to osascript (macOS) and needs a pid',
   const old = await startBridge({ token: 'T' });
   const legacy = await connect({ port: old.port, token: 'T', log: () => {} });
   try {
-    if (process.platform === 'darwin') await assert.rejects(() => legacy.activate(), /needs the host pid/);
-    else assert.equal(await legacy.activate(), false, 'a documented no-op off macOS, pid or not');
+    assert.equal(await legacy.activate(), false, 'without a host pid nothing is activated, on any platform');
+    assert.deepEqual(calls().filter((c) => c[3] !== "Application(4242).activate(); 'ok'"), [], 'and no osascript runs');
   } finally { legacy.close(); }
 });
 
@@ -366,12 +366,46 @@ test('connect({ activateHost }) activates the confirmed host, and closes the soc
   const page = await connect({ instance: { label: 'a' }, activateHost: true, log: () => {} });
   page.close();
   if (process.platform === 'darwin') assert.deepEqual(calls().map((c) => c[3]), [`Application(${process.pid}).activate(); 'ok'`]);
-  // Activation is a no-op off macOS, so a host without a pid only fails there.
-  if (process.platform !== 'darwin') return;
-  const old = await startBridge({ token: 'T' });
-  await assert.rejects(() => connect({ port: old.port, token: 'T', activateHost: true, log: () => {} }), /needs the host pid/);
-  await settled(old.state);
-  assert.equal(old.state.closed, old.state.sockets, 'the socket is closed on that failure');
+});
+
+// A host built with the 0.8.1 module: its hello has moduleVersion 0.8.1 and no
+// pid or instanceId; its discovery record has a pid.
+const hello081 = { moduleVersion: '0.8.1', platform: 'mac', screenshotAvailable: false };
+
+test('against a 0.8.1 host, page.activate() and connect({ activateHost }) skip activation with a warning, never fail', async () => {
+  const calls = fakeOsascript();
+  const old = await startBridge({ token: 'T', hello: hello081 });
+  const warnings = [];
+  const onWarning = (w) => warnings.push(w);
+  process.on('warning', onWarning);
+  try {
+    const page = await connect({ port: old.port, token: 'T', activateHost: true, log: () => {} });
+    try {
+      assert.equal(await page.evaluate('1'), 'ok', 'the connection works');
+      assert.equal(await page.activate(), false, 'nothing to activate by');
+    } finally { page.close(); }
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls(), [], 'no osascript runs');
+    if (process.platform === 'darwin') {
+      assert.ok(warnings.length >= 1, 'a warning says activation was skipped');
+      assert.match(warnings[0].message, /0\.8\.1.*no pid|no pid.*0\.8\.1/s);
+      assert.match(warnings[0].message, /upgrade the module/i);
+      assert.equal(warnings[0].code, 'WVD_HOST_PID_UNKNOWN');
+    }
+  } finally { process.off('warning', onWarning); }
+});
+
+test('against a 0.8.1 host, connect({ instance }) and waitForInstance say the host module is older and must be upgraded', async () => {
+  const old = await live({ token: 'T', pid: process.pid, label: 'old', hello: hello081 });
+  await assert.rejects(() => connect({ instance: { port: old.port, token: 'T', pid: process.pid }, log: () => {} }),
+    /module 0\.8\.1\b.*older than this client.*upgrade the module/is);
+  await assert.rejects(() => waitForInstance({ label: 'old' }, { timeout: 200 }), (e) => {
+    assert.ok(e instanceof InstanceSelectionError);
+    assert.equal(e.code, 'INSTANCE_NOT_FOUND');
+    assert.match(e.message, new RegExp(`port ${old.port} runs juce_webview_driver module 0\\.8\\.1.*older.*upgrade the module`, 'is'));
+    return true;
+  });
+  await assert.rejects(() => waitForInstance({}, { timeout: 0 }), /older.*upgrade the module/is, 'an empty selector says so too');
 });
 
 /** A listener that accepts connections and never answers (a hung or foreign service). */
