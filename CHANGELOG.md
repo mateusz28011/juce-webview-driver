@@ -9,20 +9,28 @@ commit comparisons are available from the linked GitHub Releases.
 
 - `waitForInstance(selector, { timeout, signal })` in `./shared` resolves one
   running bridge by `pid`, `label`, `processName`, `startedAt` or
-  `startedAfter`, waiting for it to appear; an explicit selector that matches
-  several instances is rejected with the list. `connect({ instance })` takes a
-  selector (with `instanceTimeout`) or a selected record, uses that record's port
-  and token together, and fails when the host on that port has a different pid.
+  `startedAfter`, waiting for it to appear. A record counts only once the bridge
+  on its port accepts its token and reports its pid in `hello`. Failures are an
+  `InstanceSelectionError` with code `INSTANCE_NOT_FOUND` or `INSTANCE_AMBIGUOUS`
+  (an explicit selector that matches several, listed). `connect({ instance })`
+  takes a selector (with `instanceTimeout`) or a selected record, uses that
+  record's port and token together, and fails when the token is refused or the
+  host on that port does not report the record's pid. `connect()` without
+  `instance` is unchanged.
 - The `hello` reply carries the host process id (`pid`; `page.caps.pid`).
 - `page.activate()` and `connect({ activateHost: true })` bring the host to the
   front by that pid on macOS, so the right copy of an app that runs twice is
-  raised. `activateApp(name)` and `connect({ activate })` are unchanged.
+  raised. `$WEBVIEW_DRIVER_OSASCRIPT` swaps the `osascript` binary it runs, for
+  tests. `activateApp(name)` and `connect({ activate })` are unchanged.
 - `page.evaluateAsync(expr, { timeout })` awaits a promise-valued expression:
-  bounded wait, a rejection surfaces as an error, and a reload, timeout or
-  disconnect drops the pending page-side slot. `page.evaluate` is unchanged.
+  one deadline covers the whole call, a rejection surfaces as an error, and a
+  timeout or reload drops the pending page-side slot; a slot whose client
+  disconnected is dropped once nobody polls it for 10 s. `page.evaluate` is
+  unchanged.
 - `page.fetchResource(path, { as, baseUrl })` reads text, JSON or bytes with the
   page's `fetch`, by default from the JUCE ResourceProvider root
-  (`juce://juce.backend/` on macOS and Linux, `https://juce.backend/` on Windows).
+  (`juce://juce.backend/` on macOS and Linux, `https://juce.backend/` on Windows);
+  an absolute URL needs no root.
 - `locator.click({ button: 'right', position })` and
   `locator.dblclick({ position })`. A position is in CSS px from the top-left of
   the element's bounding client rect; actionability hit-tests that exact point
@@ -32,7 +40,10 @@ commit comparisons are available from the linked GitHub Releases.
   `docs/testing-guide.md`, recipes and pitfalls for testing a JUCE WebView
   plugin. Both ship in the npm package.
 - `examples/node-test`: a `node:test` live run that fails when a required run
-  executed no test.
+  executed no test, with a `--timeout` that also stops its workers.
+- Pointer actions start over within their timeout when the element was replaced
+  between the actionability check and the dispatch, as they already did for a
+  covered hit point.
 
 ### Fixed
 
