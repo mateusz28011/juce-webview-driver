@@ -5,6 +5,8 @@ commit comparisons are available from the linked GitHub Releases.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-03
+
 ### Upgrading from 0.8.x
 
 Nothing has to change. No export, public C++ header, CMake option of the module
@@ -552,7 +554,8 @@ There are no package API changes in this release.
 - Zero-dependency CLI, Playwright-shaped E2E client, agent skill, and standalone
   JavaScript and C++ test suites.
 
-[Unreleased]: https://github.com/mateusz28011/juce-webview-driver/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/mateusz28011/juce-webview-driver/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/mateusz28011/juce-webview-driver/releases/tag/v0.9.0
 [0.8.1]: https://github.com/mateusz28011/juce-webview-driver/releases/tag/v0.8.1
 [0.8.0]: https://github.com/mateusz28011/juce-webview-driver/releases/tag/v0.8.0
 [0.7.0]: https://github.com/mateusz28011/juce-webview-driver/releases/tag/v0.7.0
