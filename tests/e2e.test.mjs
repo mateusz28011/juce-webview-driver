@@ -105,6 +105,7 @@ function startMock({ onEval, onEvalBig, onShot, onShotStream, onLayerTree, hello
           // a surrogate pair, advancing by each slice's actual length.
           try {
             const v = onEvalBig ? onEvalBig(m.code, state) : onEval ? onEval(m.code, state, { big: true }) : undefined;
+            if (v === HANG) continue;
             const str = hostString(v);
             let out = '';
             for (let off = 0; off < str.length;) { const piece = hostSlice(str, off, bigChunk); out += piece; off += piece.length; }
@@ -1614,6 +1615,14 @@ test('getByTestId quotes the id as a CSS string; press derives KeyboardEvent.cod
 // The mock plays the page side of the async slot: asyncStart registers the
 // promise, asyncPoll reports 0 pending / 1 resolved / 2 rejected / -1 gone, and the
 // value comes back through eval_big (asyncValue: '' for undefined, else JSON text).
+/** Wait (briefly) for a condition the client reaches without awaiting it,
+ *  such as the fire-and-forget slot cleanup. */
+async function until(cond, ms = 1000) {
+  const t0 = Date.now();
+  while (!cond()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 5)); }
+  return true;
+}
+
 function asyncMock({ polls = [1], value = '""', error = 'Error: boom', onPoll } = {}) {
   const seen = { starts: [], polls: 0, frees: 0, errors: 0 };
   const onEval = (code, state) => {
@@ -1639,7 +1648,8 @@ test('evaluateAsync waits for the promise and returns its JSON value', async () 
     assert.deepEqual(await page.evaluateAsync('fetch("x").then((r) => r.json())'), { a: [1, 2] });
     assert.equal(m.seen.polls, 3, 'polled until settled');
     assert.ok(m.seen.starts[0].includes('() => (\nfetch("x").then((r) => r.json())\n)'), 'expression wrapped verbatim in a thunk');
-    assert.equal(m.seen.frees, 1, 'the page-side slot is freed');
+    assert.match(m.seen.starts[0], /\n\), 10000\)\n/, 'the slot gets a lease, so a disconnected client cannot pin it');
+    assert.ok(await until(() => m.seen.frees === 1), 'the page-side slot is freed');
   } finally { server.close(); }
 });
 
@@ -1658,7 +1668,7 @@ test('evaluateAsync rejects with the page-side rejection', async () => {
   try {
     const page = await openPage(port);
     await assert.rejects(() => page.evaluateAsync('Promise.reject(new TypeError("nope"))'), /promise rejected: TypeError: nope/);
-    assert.equal(m.seen.frees, 1);
+    assert.ok(await until(() => m.seen.frees === 1));
   } finally { server.close(); }
 });
 
@@ -1670,7 +1680,51 @@ test('evaluateAsync is bounded by its timeout and frees the slot', async () => {
     const t0 = Date.now();
     await assert.rejects(() => page.evaluateAsync('new Promise(() => {})', { timeout: 150 }), /timed out after 150ms/);
     assert.ok(Date.now() - t0 < 1000, 'gave up near the timeout');
-    assert.equal(m.seen.frees, 1);
+    assert.ok(await until(() => m.seen.frees === 1));
+  } finally { server.close(); }
+});
+
+// One deadline covers every stage of the call: a stalled reply anywhere must
+// not stretch it (no per-request floor, no unbounded re-injection, transfer or
+// cleanup). SLACK absorbs scheduling, not a stage's own timeout.
+const SLACK = 120;
+for (const [stage, hang] of [
+  ['a poll', (code) => code.includes('__wvd.asyncPoll(')],
+  ['the helper re-injection', (code, n) => code.includes('window.__wvd =') && n.injections > 1],
+  ['the value transfer', null],
+]) {
+  test(`evaluateAsync keeps its deadline when ${stage} stalls`, async () => {
+    const m = asyncMock({ polls: [1], value: '"v"' });
+    const n = { injections: 0 };
+    const onEval = (code, state) => {
+      if (code.includes('window.__wvd =')) n.injections++;
+      if (hang && hang(code, n)) return HANG;
+      // re-injection stage: the start finds the helpers missing (a reload)
+      if (stage === 'the helper re-injection' && code.includes('__wvd.asyncStart(')) return '__wvd_helpers_missing__';
+      return m.onEval(code, state);
+    };
+    const onEvalBig = (code) => (stage === 'the value transfer' ? HANG : m.onEvalBig(code));
+    const { server, port } = await startMock({ onEval, onEvalBig });
+    try {
+      const page = await openPage(port);
+      const t0 = Date.now();
+      await assert.rejects(() => page.evaluateAsync('x()', { timeout: 40 }), /timed out after 40ms/);
+      const took = Date.now() - t0;
+      assert.ok(took < 40 + SLACK, `took ${took}ms`);
+    } finally { server.close(); }
+  });
+}
+
+test('evaluateAsync returns without waiting for a stalled slot cleanup', async () => {
+  const m = asyncMock({ polls: [1], value: '"v"' });
+  const onEval = (code, state) => (code.includes('__wvd.asyncFree(') ? (m.seen.frees++, HANG) : m.onEval(code, state));
+  const { server, port } = await startMock({ onEval, onEvalBig: m.onEvalBig });
+  try {
+    const page = await openPage(port);
+    const t0 = Date.now();
+    assert.equal(await page.evaluateAsync('x()', { timeout: 60 }), 'v');
+    assert.ok(Date.now() - t0 < 60 + SLACK, `took ${Date.now() - t0}ms`);
+    assert.ok(await until(() => m.seen.frees === 1), 'the cleanup was still sent');
   } finally { server.close(); }
 });
 
