@@ -28,11 +28,15 @@
  #include <cerrno>
  #include <csignal>
  #include <fcntl.h>
+ #include <map>
  #include <poll.h>
  #include <spawn.h>
  #include <sys/types.h>
  #include <sys/wait.h>
  #include <unistd.h>
+ #if defined (__APPLE__)
+  #include <sys/sysctl.h>
+ #endif
 extern char** environ;
 #endif
 
@@ -107,6 +111,85 @@ DWORD activeProcesses (HANDLE job)
         return 1;
     return info.ActiveProcesses;
 }
+#elif defined (__APPLE__)
+struct Proc { pid_t pid, ppid; long long started; bool zombie; };
+
+// Every process (pid, parent, start time in microseconds), from the kernel's table.
+std::vector<Proc> allProcesses()
+{
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        size_t size = 0;
+        if (sysctl (mib, 4, nullptr, &size, nullptr, 0) != 0)
+            return {};
+        std::vector<kinfo_proc> procs (size / sizeof (kinfo_proc) + 64);
+        size = procs.size() * sizeof (kinfo_proc);
+        if (sysctl (mib, 4, procs.data(), &size, nullptr, 0) != 0)
+        {
+            if (errno == ENOMEM)
+                continue; // the table grew meanwhile
+            return {};
+        }
+        std::vector<Proc> out;
+        for (size_t i = 0; i < size / sizeof (kinfo_proc); ++i)
+        {
+            const auto& p = procs[i];
+            out.push_back ({ p.kp_proc.p_pid, p.kp_eproc.e_ppid,
+                             (long long) p.kp_proc.p_starttime.tv_sec * 1000000 + p.kp_proc.p_starttime.tv_usec,
+                             p.kp_proc.p_stat == SZOMB });
+        }
+        return out;
+    }
+    return {};
+}
+
+// macOS has no subreaper: the child's descendants are found by their parent
+// pids, at every poll while the child runs and once more before the kill, and
+// remembered with their start times (a reused pid is never signalled). One
+// that a dying parent orphans before any poll saw it is not found.
+struct Descendants
+{
+    std::map<pid_t, long long> known; // pid -> start time
+
+    void track (pid_t root)
+    {
+        const auto procs = allProcesses();
+        std::multimap<pid_t, const Proc*> byParent;
+        std::map<pid_t, const Proc*> byPid;
+        for (const auto& p : procs)
+        {
+            byParent.emplace (p.ppid, &p);
+            byPid.emplace (p.pid, &p);
+        }
+        std::vector<pid_t> todo;
+        if (root > 0)
+            todo.push_back (root);
+        for (const auto& [pid, started] : known)
+            if (auto it = byPid.find (pid); it != byPid.end() && it->second->started == started)
+                todo.push_back (pid);
+        while (! todo.empty())
+        {
+            const auto parent = todo.back();
+            todo.pop_back();
+            for (auto [it, end] = byParent.equal_range (parent); it != end; ++it)
+                if (known.emplace (it->second->pid, it->second->started).second)
+                    todo.push_back (it->second->pid);
+        }
+    }
+
+    // The known ones still running (a zombie has ended).
+    std::vector<pid_t> alive() const
+    {
+        std::vector<pid_t> out;
+        if (known.empty())
+            return out;
+        for (const auto& p : allProcesses())
+            if (auto it = known.find (p.pid); it != known.end() && it->second == p.started && ! p.zombie)
+                out.push_back (p.pid);
+        return out;
+    }
+};
 #endif
 } // namespace
 
@@ -214,12 +297,22 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
     posix_spawnattr_setflags (&attrs, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup (&attrs, 0); // a group of its own, led by the child
 
+   #if defined (__linux__)
+    // This binary as a child subreaper (HostedMain.cpp) that runs args: every
+    // process below it stays below it however its parent dies, and it kills them
+    // all when the child ends or it is told to stop. Its own deadline comes
+    // after this runner's.
+    std::vector<std::string> spawned { "/proc/self/exe", "--wvd-subreaper", std::to_string (timeoutMs + 60000), "--exec" };
+    spawned.insert (spawned.end(), args.begin(), args.end());
+   #else
+    const auto& spawned = args;
+   #endif
     std::vector<char*> argv;
-    for (const auto& a : args)
+    for (const auto& a : spawned)
         argv.push_back (const_cast<char*> (a.c_str()));
     argv.push_back (nullptr);
     pid_t pid = 0;
-    run.started = posix_spawn (&pid, args[0].c_str(), &actions, &attrs, argv.data(), environ) == 0;
+    run.started = posix_spawn (&pid, spawned[0].c_str(), &actions, &attrs, argv.data(), environ) == 0;
     posix_spawn_file_actions_destroy (&actions);
     posix_spawnattr_destroy (&attrs);
     close (fds[1]);
@@ -248,24 +341,70 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
 
     int status = 0;
     auto reaped = [&] { return waitpid (pid, &status, WNOHANG) == pid; };
+    auto groupGone = [pid] { return kill (-pid, 0) != 0 && errno == ESRCH; };
+   #if defined (__APPLE__)
+    Descendants tree;
+   #endif
     const auto deadline = after (timeoutMs);
     bool childEnded = false;
     while (! (childEnded = reaped()) && Clock::now() < deadline)
+    {
         wait();
-    run.finished = childEnded;
+       #if defined (__APPLE__)
+        tree.track (pid);
+       #endif
+    }
+    const auto treeDeadline = after (2 * kChildKillWaitMs);
 
-    // The whole group, finished or not: nothing the child started outlives the run.
-    kill (-pid, SIGKILL);
-    const auto childDeadline = after (kChildKillWaitMs);
-    while (! childEnded && ! (childEnded = reaped()) && Clock::now() < childDeadline)
+   #if defined (__linux__)
+    // The subreaper ends everything below it, on its own once the child ends
+    // or when told to stop; its exit code says how (HostedMain.cpp).
+    if (! childEnded)
+        kill (pid, SIGTERM);
+    while (! childEnded && ! (childEnded = reaped()) && Clock::now() < treeDeadline)
         nap (2);
-    auto groupGone = [pid] { return kill (-pid, 0) != 0 && errno == ESRCH; };
-    const auto treeDeadline = after (kChildKillWaitMs);
+    if (! childEnded)
+    {
+        kill (-pid, SIGKILL); // a last resort: it did not end
+        while (! (childEnded = reaped()) && Clock::now() < treeDeadline)
+            nap (2);
+    }
+    const int code = childEnded && WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+    if (code == 123)
+        run.started = false; // the subreaper could not start the child
+    run.finished = (code >= 0 && code <= 120) || code == 122;
+    if (run.finished)
+        run.exitCode = code == 122 ? 0 : code == 120 ? 128 : code; // 120: it died of a signal
     while (! groupGone() && Clock::now() < treeDeadline)
         nap (5);
-    run.terminated = childEnded && groupGone();
+    run.terminated = code >= 0 && code != 123 && code != 124 && groupGone();
+   #else
+    run.finished = childEnded;
+    // The whole group and every descendant seen, finished or not: nothing the
+    // child started outlives the run.
+   #if defined (__APPLE__)
+    if (! childEnded)
+        tree.track (pid);
+    for (auto descendant : tree.alive()) // only a pid that still names the process seen
+        kill (descendant, SIGKILL);
+   #endif
+    kill (-pid, SIGKILL);
+    while (! childEnded && ! (childEnded = reaped()) && Clock::now() < treeDeadline)
+        nap (2);
+    auto treeGone = [&]
+    {
+       #if defined (__APPLE__)
+        if (! tree.alive().empty())
+            return false;
+       #endif
+        return groupGone();
+    };
+    while (! treeGone() && Clock::now() < treeDeadline)
+        nap (5);
+    run.terminated = childEnded && treeGone();
     if (run.finished)
         run.exitCode = WIFEXITED (status) ? WEXITSTATUS (status) : 128 + (WIFSIGNALED (status) ? WTERMSIG (status) : 0);
+   #endif
 
     finishReading (out, reader, run);
     close (fds[0]);

@@ -1007,8 +1007,10 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
 
 // The runner of the client scripts owns the child's process tree: at its timeout
 // it kills the child and everything the child started, even a process started
-// just before the kill that never got to say so, checks that they all ended,
-// and returns within a bound with the output read to EOF.
+// just before the kill that never got to say so, or one that left the child's
+// process group and session with stdio of its own (detached), checks that they
+// all ended, and returns within a bound with the output read to EOF. A child
+// that ends on its own leaves nothing running behind it either.
 TEST_CASE ("The hosted test runner kills a child's whole process tree at its timeout and returns within a bound",
            "[hosted][runner]")
 {
@@ -1018,41 +1020,51 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
     const juce::String node (WVD_NODE_EXECUTABLE);
 
     // A child that never ends; one whose grandchild holds the output pipe for 30 s;
-    // one that starts such a grandchild and then never prints its pid.
+    // one that starts such a grandchild and then never prints its pid; one that
+    // starts a detached grandchild with its own stdio and runs on; and one that
+    // starts such a grandchild and ends (after 300 ms, so that it is seen).
     const juce::String spawn = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],"
                                " { stdio: ['ignore', 'inherit', 'inherit'] });";
-    const juce::String hangs  = "process.stdout.write('started\\n'); setInterval(() => {}, 1000);";
-    const juce::String holds  = spawn + " process.stdout.write('started ' + c.pid + '\\n'); setInterval(() => {}, 1000);";
-    const juce::String silent = spawn + " require('fs').writeFileSync(process.argv[1], String(c.pid)); setInterval(() => {}, 1000);";
-    const auto pidFile = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("wvd_runner_grandchild.pid");
-    for (const auto& code : { hangs, holds, silent })
+    const juce::String detach = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],"
+                                " { detached: true, stdio: 'ignore' }); c.unref();";
+    const juce::String writePid = " require('fs').writeFileSync(process.argv[1], String(c.pid));";
+    struct Case { juce::String code; bool pidFile, finishes; };
+    const std::vector<Case> cases {
+        { "process.stdout.write('started\\n'); setInterval(() => {}, 1000);", false, false },
+        { spawn + " process.stdout.write('started ' + c.pid + '\\n'); setInterval(() => {}, 1000);", false, false },
+        { spawn + writePid + " setInterval(() => {}, 1000);", true, false },
+        { detach + writePid + " setInterval(() => {}, 1000);", true, false },
+        { detach + writePid + " setTimeout(() => process.exit(0), 300);", true, true },
+    };
+    for (const auto& c : cases)
     {
-        INFO (code);
-        pidFile.deleteFile();
+        INFO (c.code);
+        const juce::TemporaryFile pidFile (".pid"); // unique: runs of this case may overlap
         const auto t0 = juce::Time::getMillisecondCounter();
-        const auto run = code == silent ? runChild ({ node, "-e", code, pidFile.getFullPathName() }, 2000)
-                                        : runChild ({ node, "-e", code }, 2000);
+        const auto run = c.pidFile ? runChild ({ node, "-e", c.code, pidFile.getFile().getFullPathName() }, 2000)
+                                   : runChild ({ node, "-e", c.code }, 2000);
         const auto elapsed = juce::Time::getMillisecondCounter() - t0;
         const auto output = juce::String::fromUTF8 (run.output.data(), (int) run.output.size());
 
         INFO ("output: " << output << ", " << (int) elapsed << " ms");
         CHECK (run.started);
-        CHECK_FALSE (run.finished);
+        CHECK (run.finished == c.finishes);
+        if (c.finishes)
+            CHECK (run.exitCode == 0);
         CHECK (run.terminated); // the child and everything it started have ended
         CHECK (run.collected);  // so the pipe reached EOF and the reader was joined
         CHECK (elapsed < 15000);
-        if (code != silent)
+        if (! c.pidFile)
             CHECK (output.startsWith ("started"));
 
-        const auto grandchild = code == silent ? pidFile.loadFileAsString().getIntValue()
-                                               : output.fromFirstOccurrenceOf ("started ", false, false).getIntValue();
-        if (code != hangs)
+        const auto grandchild = c.pidFile ? pidFile.getFile().loadFileAsString().getIntValue()
+                                          : output.fromFirstOccurrenceOf ("started ", false, false).getIntValue();
+        if (c.pidFile || output.startsWith ("started "))
         {
             REQUIRE (grandchild > 0);
             CHECK (wvd_tests::processGone (grandchild, 2000));
         }
     }
-    pidFile.deleteFile();
    #endif
 }
 

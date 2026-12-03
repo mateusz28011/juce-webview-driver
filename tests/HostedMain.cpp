@@ -11,7 +11,9 @@
 
     On Linux, `--wvd-subreaper <deadline ms> <catch2 arguments...>` makes this
     process a child subreaper that runs the tests named by the arguments in a
-    fresh copy of the binary (the workload). Every process the workload starts
+    fresh copy of the binary (the workload); with `--exec <path> <arguments...>`
+    in place of the catch2 arguments, the workload is that program (the hosted
+    test runner, ChildRun.cpp, runs its client scripts this way). Every process the workload starts
     stays below the subreaper however its parent dies, and on every way out (the
     workload exits, crashes or overruns the deadline, the subreaper is told to
     stop or its parent dies) the subreaper kills and reaps all of them, within a
@@ -104,6 +106,9 @@ int runAsSubreaper (int argc, char* argv[])
 {
     if (argc < 4)
         return 123;
+    const bool exec = std::strcmp (argv[3], "--exec") == 0;
+    if (exec && argc < 5)
+        return 123;
     const long long deadline = nowMs() + std::atoll (argv[2]);
 
     struct sigaction stop {};
@@ -129,7 +134,10 @@ int runAsSubreaper (int argc, char* argv[])
         signal (SIGINT, SIG_DFL);
         signal (SIGHUP, SIG_DFL);
         prctl (PR_SET_PDEATHSIG, 0);
-        execv ("/proc/self/exe", workloadArgs.data());
+        if (exec)
+            execv (argv[4], argv + 4);
+        else
+            execv ("/proc/self/exe", workloadArgs.data());
         _exit (127);
     }
 

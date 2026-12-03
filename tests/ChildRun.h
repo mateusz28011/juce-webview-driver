@@ -4,11 +4,15 @@
     ChildRun.h  (juce_webview_driver tests)
 
     Runs a child process for the hosted fixture's client scripts, owning its
-    whole process tree: on POSIX the child leads a process group of its own, on
-    Windows it runs in a job object. Whatever the child starts is in that tree,
-    so a timeout, or the end of the run, kills all of it, whether or not it
-    printed anything, and the output pipe then reaches EOF. Every wait is
+    whole process tree, including processes that leave its process group or
+    session (detached): on Windows the child runs in a job object; on Linux under
+    a child subreaper (this binary's --wvd-subreaper mode, HostedMain.cpp); on
+    macOS it leads a process group of its own and its descendants are tracked by
+    their parent pids while it runs (one orphaned before a poll sees it is
+    missed). A timeout, or the end of the run, kills all of it, whether or not
+    it printed anything, and the output pipe then reaches EOF. Every wait is
     bounded, and the output reader is always joined before runChildTree returns.
+    On Linux, runChildTree works only in the hosted test binary.
 
   ==============================================================================
 */
