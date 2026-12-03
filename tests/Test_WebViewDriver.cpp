@@ -229,7 +229,7 @@ struct FakeBigPage
         {
             initScripts.push_back (js);
             const auto key  = js.fromFirstOccurrenceOf ("init ", false, false).upToFirstOccurrenceOf ("*/", false, false);
-            const auto expr = js.fromFirstOccurrenceOf ("var v=(\n", false, false).upToFirstOccurrenceOf ("\n);", false, false);
+            const auto expr = js.fromFirstOccurrenceOf ("})((\n", false, false).upToLastOccurrenceOf ("\n))", false, false);
             const auto v    = valueOf (expr);
             if (! dropValue) store[key] = v;
             cb (true, juce::var ((int) v.size()), {});
@@ -628,7 +628,15 @@ TEST_CASE ("WebViewDriver fails the evals a replaced evaluator owes and ignores 
     REQUIRE (oldSent.size() == 3); // eval_big's init, the opted-in eval and the legacy one in flight
     CHECK (oldSent[2] == "legacy()");
 
-    bridge.setEvalFunction ([] (const juce::String&, WebViewDriver::EvalCallback cb) { cb (true, juce::var (1), {}); });
+    std::vector<juce::String> newSent;
+    bridge.setEvalFunction ([&newSent] (const juce::String& script, WebViewDriver::EvalCallback cb)
+    {
+        newSent.push_back (script);
+        cb (true, juce::var (1), {});
+    });
+    // The eval_big job's cleanup goes to the new evaluator: the same page, as a rule.
+    REQUIRE (newSent.size() == 1);
+    CHECK (newSent[0].startsWith ("/*eval_big:free k"));
 
     const auto lines = recvLines (*c, 3, 3000);
     REQUIRE (lines.size() == 3);
@@ -1473,7 +1481,8 @@ TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",
     REQUIRE (result == juce::String::repeatedString ("X", 150000));
     REQUIRE (*calls == 4);               // 1 init + 3 chunk reads (60000 + 60000 + 30000)
     REQUIRE (page->store.empty());       // the page copy is deleted after the last chunk
-    REQUIRE (page->initScripts[0].contains ("var v=(\nwindow.bigState // the whole state\n);"));
+    // The expression is the helper's argument, evaluated in the page's scope.
+    REQUIRE (page->initScripts[0].endsWith ("})((\nwindow.bigState // the whole state\n))"));
 
     // An empty value is ok with an empty result, and its page copy is cleaned up.
     REQUIRE (sendLine (*c, R"({"id":81,"op":"eval_big","code":"window.empty"})"));
