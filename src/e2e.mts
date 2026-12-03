@@ -368,14 +368,20 @@ export const PAGE_HELPERS: string = `(() => {
   // header). scrollIntoView scrolls every scrollable ancestor; 'instant' so a
   // scroll-behavior:smooth container has arrived before the re-check. Idempotent
   // once revealed; an occluded but unclipped element is left alone. pos: the
-  // explicit action point, if any (see hitPoint).
+  // explicit action point, if any (see hitPoint): then only that point counts.
   W.revealAt = W.scrollIntoViewIfNeeded = function (el, pos) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
       if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
+      // With pos, only that point has to be visible: scrolling a partly clipped
+      // element whose point is already in view would move the point away.
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
+        if (pos) {
+          var px = r.left + pos.x, py = r.top + pos.y;
+          return !(px >= v.l && px < v.r && py >= v.t && py < v.b);
+        }
         return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
       };
       if (!clipped()) return false;

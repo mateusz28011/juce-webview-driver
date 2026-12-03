@@ -508,3 +508,16 @@ test('hitAt/stateAt/revealAt keep the exact point when an older client re-inject
   assert.equal(W.stateAt(target, { x: 130, y: 5 }).hit, false, 'a point outside the box is not hittable');
   assert.equal(W.revealAt(target, { x: 30, y: 5 }), false, 'unclipped: nothing to scroll');
 });
+
+test('revealAt with a position leaves a partly clipped element alone when that point is visible', () => {
+  // A row wider than its scroll container: the box is clipped, the requested
+  // point is not. Scrolling (nearest or centre) would move the point away.
+  const s = nestedScroller({ rowY: 40 });
+  s.rowRect.w = 400; // container is 200 wide
+  const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.equal(W.revealAt(s.row, { x: 20, y: 5 }), false);
+  assert.equal(s.calls.length, 0, 'no scroll for a visible point');
+  assert.equal(W.stateAt(s.row, { x: 20, y: 5 }).hit, true);
+  assert.equal(W.revealAt(s.row, { x: 300, y: 5 }), true, 'a clipped point is still revealed');
+  assert.equal(s.calls.length > 0, true);
+});
