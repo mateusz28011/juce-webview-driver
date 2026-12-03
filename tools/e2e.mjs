@@ -44,7 +44,7 @@ const RESOURCE_ROOTS = {
 /** Minimum per-probe request timeout, so the last probe before a deadline still
     gets a realistic round-trip instead of an instant self-inflicted timeout. */
 const PROBE_FLOOR_MS = 200;
-/** The shortest page-side lease of an evaluateAsync slot (see W.asyncStart). */
+/** The shortest page-side lease of an evaluateAsync slot or readBig buffer (see expireLater). */
 const ASYNC_LEASE_MS = 10000;
 /** How long a fire-and-forget page-side cleanup (async slot, readBig buffer) may take. */
 const ASYNC_FREE_TIMEOUT_MS = 2000;
@@ -358,34 +358,56 @@ export const PAGE_HELPERS = `(() => {
   //     other. Same value/boundary contract as the host's eval_big op:
   //     undefined/null -> ''; string as-is; else JSON.stringify (undefined -> '');
   //     a slice never ends on a high surrogate (the pair stays whole).
+  // Leases: a client that disconnects mid-read never frees its buffer or slot,
+  // and never calls again, so each leased entry has its own timer. It drops the
+  // entry once nobody has touched it (read a slice, polled) for \`lease\` ms.
+  W._now = W._now || function () { return Date.now(); };
+  var overdue = function (rec) { return rec.lease > 0 && W._now() - rec.seen > rec.lease; };
+  var expireLater = function (store, key, rec, drop) {
+    if (!(rec.lease > 0) || typeof setTimeout !== 'function') return;
+    var check = function () {
+      if (store[key] !== rec) return; // freed or replaced
+      if (overdue(rec)) { drop(); return; }
+      setTimeout(check, rec.lease - (W._now() - rec.seen) + 1);
+    };
+    setTimeout(check, rec.lease + 1);
+  };
   W._big = W._big || {};
-  W.bigInit = function (key, v) {
+  W._bigLease = W._bigLease || {};
+  W.bigInit = function (key, v, lease) {
     var s = (v == null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
     if (s === undefined) s = '';
-    W._big[key] = s; return s.length;
+    W._big[key] = s;
+    var rec = { seen: W._now(), lease: +lease || 0 };
+    if (rec.lease > 0) {
+      W._bigLease[key] = rec;
+      expireLater(W._bigLease, key, rec, function () { delete W._big[key]; delete W._bigLease[key]; });
+    } else delete W._bigLease[key];
+    return s.length;
   };
   W.bigAt = function (key, off, n) {
     var s = W._big[key]; if (typeof s !== 'string') return null;
+    var rec = W._bigLease[key]; if (rec) rec.seen = W._now();
     var end = Math.min(off + n, s.length);
     if (end < s.length && end - off > 1) { var c = s.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
     return s.slice(off, end);
   };
-  W.bigFree = function (key) { delete W._big[key]; return 1; };
+  W.bigFree = function (key) { delete W._big[key]; delete W._bigLease[key]; return 1; };
   // --- evaluateAsync slots: eval is synchronous (WKWebView does not await a
   //     returned promise), so a promise is parked in a keyed slot and polled.
   //     State: 0 pending, 1 resolved (value = JSON text, '' for undefined),
   //     2 rejected (value = message); a missing slot (-1) means a reload or a
   //     free dropped it. A settlement after the slot was freed is ignored.
-  //     A lease (ms) bounds a slot whose client went away without freeing it:
-  //     a slot not polled within its lease is dropped when it settles, and
-  //     swept when a later call starts. Without a lease a slot lives until freed. ---
+  //     With a lease (see above) a slot nobody polls is dropped by its timer,
+  //     when it settles, or when a later call starts. Without a lease a slot
+  //     lives until freed. ---
   W._async = W._async || {};
-  W._now = W._now || function () { return Date.now(); };
-  var asyncOverdue = function (rec) { return rec.lease > 0 && W._now() - rec.seen > rec.lease; };
+  var asyncOverdue = overdue;
   var asyncTouch = function (key) { var r = W._async[key]; if (r) r.seen = W._now(); return r; };
   W.asyncStart = function (key, thunk, lease) {
     for (var k in W._async) if (asyncOverdue(W._async[k])) delete W._async[k];
     var rec = { s: 0, v: '', seen: W._now(), lease: +lease || 0 }; W._async[key] = rec;
+    expireLater(W._async, key, rec, function () { delete W._async[key]; });
     var why = function (e) { return (e && typeof e === 'object' && 'message' in e) ? (e.name ? e.name + ': ' : '') + e.message : String(e); };
     var settle = function (s, v) {
       if (W._async[key] !== rec) return;
@@ -1059,7 +1081,7 @@ export class Page {
         }
         const size = Math.max(2, Math.floor(chunk)); // >= 2 so a surrogate pair always fits
         const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n))`, { timeoutMs: left() });
+        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, 4 * this.interval)})`, { timeoutMs: left() });
         if (typeof len !== 'number' || !Number.isFinite(len) || len < 0)
             throw new Error(`readBig: bad length ${safeJson(len)}`);
         try {
