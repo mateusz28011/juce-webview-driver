@@ -117,7 +117,7 @@ or with CMake `FetchContent` (after JUCE has been added, so
 include(FetchContent)
 FetchContent_Declare(juce_webview_driver
     GIT_REPOSITORY https://github.com/mateusz28011/juce-webview-driver.git
-    GIT_TAG        v0.8.1)
+    GIT_TAG        v0.9.0)
 FetchContent_MakeAvailable(juce_webview_driver)
 ```
 
