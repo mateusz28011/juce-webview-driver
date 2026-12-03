@@ -48,7 +48,7 @@ rule above). A client that sends its requests and then half-closes its side (e.g
 | Request | Reply |
 |---|---|
 | `{"op":"auth","token":"…"}` | `{"op":"auth","ok":bool,"error"?}` |
-| `{"id","op":"eval","code":"…"}` | `{"id","op":"eval","ok":bool,"result"?,"error"?}` |
+| `{"id","op":"eval","code":"…"}` | `{"id","op":"eval","ok":bool,"result"?,"error"?}` — a successful eval whose value is `undefined` carries no `result` (clients read it as `undefined`); every other value, `null` included, is in `result`. |
 | `{"id","op":"eval_big","code":"…"}` | `{"id","op":"eval_big","ok",result?,"error"?}` — like `eval` but for large results: the host stringifies the value into a page global and reassembles it from sub-threshold slices, so a >~100KB result doesn't stall WKWebView. One request instead of a client chunk-poll loop. `code` must be an **expression** (its value is what gets captured), not a statement or a block. The captured value is converted before being reassembled: `undefined`/`null` become `''`; a `string` is used as-is; anything else is `JSON.stringify`'d. |
 | `{"id","op":"shot","path"?,"rect"?}` | `{"id","op":"shot","ok",path,"error"?}` (PNG written by the host; `rect`={x,y,w,h} CSS px crops to a region) |
 | `{"id","op":"shot_stream","dir"?,"fps"?,"durationMs"?,"rect"?}` | `{"id","op":"shot_stream","ok",dir,count,"warning"?,"error"?}` — frame-rate capture: writes one PNG per frame into `dir` for `durationMs` at ~`fps`, streaming each as a `frame` sink event; the reply carries the final `count`. Persistent SCStream, **macOS 14+ only** — on other platforms the op is not advertised in `hello.ops` and a request for it replies `SCREENSHOT_UNAVAILABLE`. `rect` crops like `shot`. |

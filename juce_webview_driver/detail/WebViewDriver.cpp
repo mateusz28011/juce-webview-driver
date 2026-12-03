@@ -118,7 +118,11 @@ juce::var makeEvalReply (const juce::var& id, bool ok, const juce::var& result,
                          const juce::String& errorCode, const juce::String& errorMessage)
 {
     auto r = makeReply (id, "eval", ok);
-    if (ok)                                                r->setProperty ("result", result);
+    // A script whose value is `undefined` reaches us as var::undefined() (WKWebView
+    // reports it as a nil result), which JSON::toString writes as a bare `undefined`:
+    // not JSON, so the client could never parse the reply. `result` is optional, so
+    // leave it out; a client reads the missing field as `undefined`.
+    if (ok && ! result.isUndefined())                      r->setProperty ("result", result);
     if (errorCode.isNotEmpty() || errorMessage.isNotEmpty()) r->setProperty ("error", makeError (errorCode, errorMessage));
     return juce::var (r.get());
 }

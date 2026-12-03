@@ -70,8 +70,8 @@ void pumpMessages (int ms)
 }
 
 // Pump the message loop (so callAsync-marshalled eval/bounds replies fire) while
-// waiting for one newline-delimited JSON reply. Returns a void var on timeout.
-juce::var recvReply (juce::StreamingSocket& s, int timeoutMs)
+// waiting for one newline-delimited reply line, returned unparsed (empty on timeout).
+juce::String recvRawLine (juce::StreamingSocket& s, int timeoutMs)
 {
     juce::String acc;
     const auto   start = juce::Time::getMillisecondCounter();
@@ -86,10 +86,16 @@ juce::var recvReply (juce::StreamingSocket& s, int timeoutMs)
             acc += juce::String::fromUTF8 (buf, n);
             const int nl = acc.indexOfChar ('\n');
             if (nl >= 0)
-                return juce::JSON::parse (acc.substring (0, nl));
+                return acc.substring (0, nl);
         }
     }
     return {};
+}
+
+// recvRawLine, parsed as JSON. Returns a void var on timeout.
+juce::var recvReply (juce::StreamingSocket& s, int timeoutMs)
+{
+    return juce::JSON::parse (recvRawLine (s, timeoutMs));
 }
 
 // Like recvReply, but for a reply larger than the socket send buffer: the bridge
@@ -392,6 +398,46 @@ TEST_CASE ("WebViewDriver eval returns the evaluator result and surfaces its err
     const auto badErr = bad.getProperty ("error", juce::var());
     REQUIRE (badErr.getProperty ("code", juce::var()).toString() == "EVAL_ERROR");
     REQUIRE (badErr.getProperty ("message", juce::var()).toString() == "kaboom");
+
+    bridge.stop();
+}
+
+// WKWebView reports a successful script whose value is `undefined` as a nil result,
+// which JUCE hands over as var::undefined(). Serialised as-is it would put a bare
+// `undefined` into the reply line -- not JSON, so the client never matches a reply
+// and the request hangs until its timeout. The reply omits `result` instead.
+TEST_CASE ("WebViewDriver eval of a top-level undefined result replies without a result",
+           "[webview_driver][bridge]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_undefined.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (18962, disc);
+    REQUIRE (port != 0);
+
+    bridge.setEvalFunction ([] (const juce::String& code, WebViewDriver::EvalCallback cb)
+    {
+        if (code == "undef") cb (true, juce::var::undefined(), {});
+        else                 cb (true, juce::var(), {}); // a null result stays null
+    });
+
+    auto c = authedClient (port, tokenOf (disc));
+
+    REQUIRE (sendLine (*c, R"({"id":20,"op":"eval","code":"undef"})"));
+    const auto line = recvRawLine (*c, 3000);
+    INFO ("reply line: " << line);
+    REQUIRE_FALSE (line.contains ("undefined"));
+    const auto undef = juce::JSON::parse (line);
+    REQUIRE (undef.isObject());
+    REQUIRE ((int) undef.getProperty ("id", -1) == 20);
+    REQUIRE ((bool) undef.getProperty ("ok", false));
+    REQUIRE_FALSE (undef.getDynamicObject()->hasProperty ("result"));
+    REQUIRE_FALSE (undef.getDynamicObject()->hasProperty ("error"));
+
+    REQUIRE (sendLine (*c, R"({"id":21,"op":"eval","code":"null"})"));
+    const auto nul = recvReply (*c, 3000);
+    REQUIRE ((int) nul.getProperty ("id", -1) == 21);
+    REQUIRE ((bool) nul.getProperty ("ok", false));
+    REQUIRE (nul.getDynamicObject()->hasProperty ("result"));
 
     bridge.stop();
 }
