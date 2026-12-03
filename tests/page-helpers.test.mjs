@@ -340,10 +340,14 @@ test('the body clips like a scroll container when the root element does not prop
   assert.equal(W2.state(row).hit, true, 'the viewport, not the body, clips');
 });
 
-test('hitPoint: only the target or its composed descendants count, never an ancestor', () => {
+test('hitPoint: the target, its composed descendants and its ancestors count, an unrelated element does not', () => {
   const s = nestedScroller({ rowY: 40 });
+  // An ancestor under a visible point (0.8.1's rule): the pointer reaches the
+  // row through it. A clipped row is never probed (see the clipped-row test).
   const W = installHelpers({ elementFromPoint: () => s.scroller, viewport: { w: 800, h: 600 } });
-  assert.equal(W.hitPoint(s.row), null, 'the container under the point is not the row');
+  assert.equal(W.hitPoint(s.row).top, s.scroller, 'the container under a visible point of the row');
+  assert.equal(installHelpers({ elementFromPoint: () => el(), viewport: { w: 800, h: 600 } }).hitPoint(s.row), null,
+    'an unrelated element over the row');
   // A node inside the row's own shadow root (retargeting aside) is the row's.
   const inner = { parentNode: { nodeType: 11, host: s.row } };
   assert.ok(installHelpers({ elementFromPoint: () => inner, viewport: { w: 800, h: 600 } }).hitPoint(s.row));
@@ -473,7 +477,9 @@ test('hitPoint with a position tests exactly that point of the bounding box', ()
   top = child;
   assert.ok(W.hitPoint(target, { x: 5, y: 15 }), 'a descendant under the point counts');
   top = parent;
-  assert.equal(W.hitPoint(target, { x: 5, y: 15 }), null, 'an ancestor under an explicit point does not');
+  assert.ok(W.hitPoint(target, { x: 5, y: 15 }), 'an ancestor under an explicit point counts, as at an unpositioned one');
+  top = el();
+  assert.equal(W.hitPoint(target, { x: 5, y: 15 }), null, 'an unrelated element under the point does not');
   top = target;
   assert.equal(W.hitPoint(target, { x: 40, y: 5 }), null, 'x == width is outside the box');
   assert.equal(W.hitPoint(target, { x: 5, y: -1 }), null);
@@ -787,4 +793,141 @@ test('getBoxQuads is used only when its quad spans the whole bounding rect', () 
       ? 'a quad that matches the box is accepted: the scroller is mirrored'
       : 'a fragment quad is ignored: the unmirrored fallback applies');
   }
+});
+
+test('revealAt scrolls the window for a fixed target whose containing block is a transformed <html> or <body>', () => {
+  // A transform on the root or the body makes it the fixed box's containing
+  // block: the box then scrolls with the document, so scrolling the window
+  // reveals it. Without such a transform the viewport is the containing block
+  // and the window is left alone.
+  for (const where of ['html', 'body', null]) {
+    let scrollY = 0;
+    const scrolls = [];
+    const windowProps = { scrollX: 0, get scrollY() { return scrollY; },
+      scrollBy: (o) => { scrolls.push(o.top); scrollY += o.top; },
+      scrollTo: (x, y) => { scrolls.push(['to', y]); scrollY = y; } };
+    const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 }, style: where === 'html' ? { transform: 'matrix(1, 0, 0, 1, 0, 0)' } : {} });
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html,
+      style: where === 'body' ? { transform: 'translateZ(0)' } : {} });
+    const r = { x: 10, y: 700, w: 50, h: 20 };
+    const fixed = el({ tag: 'BUTTON', rect: r, parentNode: body, style: { position: 'fixed' } });
+    // A fixed box in a transformed root moves with the document; one in the
+    // viewport does not.
+    fixed.getBoundingClientRect = () => {
+      const y = where ? r.y - scrollY : r.y;
+      return { x: r.x, y, width: r.w, height: r.h, left: r.x, top: y };
+    };
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html,
+      elementFromPoint: (x, y) => { const b = fixed.getBoundingClientRect(); return inRect({ x: b.x, y: b.y, w: b.width, h: b.height }, x, y) ? fixed : body; } });
+    assert.equal(W.hitAt(fixed, { x: 5, y: 5 }), null, `${where}: clipped by the viewport before`);
+    assert.equal(W.revealAt(fixed, { x: 5, y: 5 }), true);
+    if (where) {
+      assert.ok(scrolls.length > 0 && scrollY > 0, `${where}: the window was scrolled (${JSON.stringify(scrolls)})`);
+      assert.ok(W.hitAt(fixed, { x: 5, y: 5 }), `${where}: the point is actionable after the reveal`);
+    } else assert.deepEqual(scrolls, [], 'untransformed: the viewport is the containing block, the window is not scrolled');
+  }
+});
+
+test('an unpositioned hit finds a small visible corner of a target in a 45deg scrollport', () => {
+  // The 45deg diamond again (its upper-left edge is x + y = 70.7). A 38 px
+  // target at the top-left shows only a right triangle with 5.3 px legs at
+  // its bottom-right corner, between every probe of a uniform grid.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const r = { x: 0, y: 0, w: 38, h: 38 };
+  const target = s.child(r);
+  const probes = [];
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => { probes.push([x, y]); return inDiamond(x, y) ? (inRect(r, x, y) ? target : s.scroller) : s.body; } });
+  assert.ok(W.hitAt(target, { x: 36, y: 36 }), 'the positioned hit at the visible corner succeeds');
+  probes.length = 0;
+  const hit = W.hitAt(target);
+  assert.ok(hit, 'so does the unpositioned one');
+  assert.ok(inDiamond(hit.x, hit.y) && inRect(r, hit.x, hit.y), `the hit point ${hit.x},${hit.y} is on the visible corner`);
+  // Before it, every probe of the bounds alone (centre, quarter points, grid)
+  // that lies in the diamond, in that order: those reach whatever they reached before.
+  const bounds = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+  for (let gx = 0.1; gx < 1; gx += 0.2) for (let gy = 0.1; gy < 1; gy += 0.2) bounds.push([gx, gy]);
+  const first = bounds.map(([fx, fy]) => [38 * fx, 38 * fy]).filter(([x, y]) => inDiamond(x, y));
+  assert.deepEqual(probes.slice(0, first.length), first, 'the probes of the bounds come first');
+  assert.equal(probes.length, first.length + 1, 'then the polygon probes, the first of which hits');
+  assert.equal(W.stateAt(target).hit, true);
+  // A target wholly outside the diamond is still not hittable.
+  const out = s.child({ x: 0, y: 0, w: 30, h: 30 });
+  assert.equal(installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => out }).hitAt(out), null);
+});
+
+test('an unpositioned hit in a 45deg scrollport still probes the centre and quarter points first', () => {
+  // A 100x60 target at the top-left of the diamond is cut by its upper-left
+  // edge. An occluder covers all of it but a 1 px square at the (0.75, 0.25)
+  // quarter point of its visible bounds, (75, 15), which lies inside the
+  // diamond: the first probes find it there, before any polygon or grid point.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const target = s.child({ x: 0, y: 0, w: 100, h: 60 });
+  const occluder = el();
+  const probes = [];
+  const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: (x, y) => {
+    probes.push([x, y]);
+    return !inDiamond(x, y) ? s.body : inRect({ x: 74.5, y: 14.5, w: 1, h: 1 }, x, y) ? target : occluder;
+  } });
+  const hit = W.hitAt(target);
+  assert.ok(hit, `the exposed quarter point is hit (probed ${JSON.stringify(probes)})`);
+  assert.deepEqual([hit.x, hit.y], [75, 15]);
+  const quarter = [[50, 30], [25, 15], [75, 15], [25, 45], [75, 45]].filter(([x, y]) => inDiamond(x, y));
+  assert.deepEqual(probes.slice(0, probes.length), quarter.slice(0, probes.length), 'the centre and quarter points come first, in order');
+});
+
+test('an ancestor under the point counts as a hit, as in 0.8.1: a pointer-events:none target, a target under its parent', () => {
+  // A pointer-events:none target is never what elementFromPoint returns: its
+  // parent is, there. Likewise a target under its parent's ::after overlay.
+  // Both were clickable in 0.8.1 and the events go to that parent, as with a
+  // real pointer.
+  for (const style of [{ pointerEvents: 'none' }, {}]) {
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+    const parent = el({ tag: 'LABEL', rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: body });
+    const target = el({ tag: 'SPAN', rect: { x: 10, y: 10, w: 50, h: 20 }, parentNode: parent, style });
+    parent.contains = (o) => o === parent || o === target;
+    body.contains = (o) => o === body || o === parent || o === target;
+    const W = installHelpers({ body, viewport: { w: 800, h: 600 }, elementFromPoint: () => parent });
+    const hit = W.hitAt(target);
+    assert.ok(hit, JSON.stringify(style));
+    assert.equal(hit.top, parent, 'the events go to the element under the point');
+    assert.deepEqual([hit.x, hit.y], [35, 20], 'at the centre, as before');
+    assert.equal(W.stateAt(target).hit, true);
+    assert.ok(W.hitAt(target, { x: 5, y: 5 }), 'a positioned hit too');
+    assert.equal(W.revealAt(target), false, 'nothing to reveal');
+    // An unrelated element over it still blocks it.
+    assert.equal(installHelpers({ body, viewport: { w: 800, h: 600 }, elementFromPoint: () => el() }).hitAt(target), null);
+  }
+});
+
+test('a filter on <html> does not contain a fixed target: revealAt leaves the window alone', () => {
+  // Filter Effects: filter and backdrop-filter on the root element do not
+  // establish a containing block (and so neither does will-change for them).
+  // The fixed target stays fixed to the viewport, so no window scroll can
+  // reveal it, and none may be tried.
+  for (const style of [{ filter: 'brightness(0.8)' }, { backdropFilter: 'blur(2px)' }, { webkitBackdropFilter: 'blur(2px)' }, { willChange: 'filter' }]) {
+    const scrolls = [];
+    const windowProps = { scrollX: 0, scrollY: 0,
+      scrollBy: (o) => scrolls.push(['by', o.left, o.top]), scrollTo: (x, y) => scrolls.push(['to', x, y]) };
+    const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 }, style });
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html });
+    const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, parentNode: body, style: { position: 'fixed' } });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html, elementFromPoint: () => body });
+    W.revealAt(fixed, { x: 5, y: 5 });
+    assert.deepEqual(scrolls, [], `${JSON.stringify(style)}: no window scroll`);
+  }
+  // On <body> a filter does contain it (the body is not the root).
+  const scrolls = [];
+  const windowProps = { scrollX: 0, scrollY: 0, scrollBy: (o) => scrolls.push(o.top), scrollTo: () => {} };
+  const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 } });
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html, style: { filter: 'brightness(0.8)' } });
+  const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, parentNode: body, style: { position: 'fixed' } });
+  installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html, elementFromPoint: () => body }).revealAt(fixed, { x: 5, y: 5 });
+  assert.ok(scrolls.length > 0, 'a filtered body contains it: the window is scrolled');
 });

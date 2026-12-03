@@ -189,13 +189,22 @@ export const PAGE_HELPERS = `(() => {
     for (var x = n; x; x = x.parentNode || x.host) if (x === el) return true;
     return false;
   };
+  // Does a pointer at a point where n is topmost reach el? n is el, one of its
+  // composed descendants, or one of its composed ancestors (as in 0.8.1): a
+  // pointer-events:none target, or one under its parent's own hit area (a
+  // ::before/::after overlay), gets the events through that ancestor, as a
+  // real pointer's would. Points outside the part of el its containers show
+  // are never probed, so a clipping container under a clipped row is no hit.
+  var reaches = function (el, n) { return owns(el, n) || owns(n, el); };
   // Does this style make the element a containing block for position:fixed (and
-  // therefore also position:absolute) descendants?
-  var fixedContainer = function (cs) {
+  // therefore also position:absolute) descendants? root: the element is the
+  // document's root, where filter and backdrop-filter (and will-change for
+  // them) do not (Filter Effects); a transform there does.
+  var fixedContainer = function (cs, root) {
     var set = function (v) { return !!v && v !== 'none'; };
     return set(cs.transform) || set(cs.translate) || set(cs.rotate) || set(cs.scale) || set(cs.perspective)
-      || set(cs.filter) || set(cs.backdropFilter) || set(cs.webkitBackdropFilter)
-      || /paint|layout|strict|content/.test(cs.contain || '') || /transform|perspective|filter/.test(cs.willChange || '')
+      || (!root && (set(cs.filter) || set(cs.backdropFilter) || set(cs.webkitBackdropFilter)))
+      || /paint|layout|strict|content/.test(cs.contain || '') || (root ? /transform|perspective/ : /transform|perspective|filter/).test(cs.willChange || '')
       || (!!cs.containerType && cs.containerType !== 'normal');
   };
   // The 2x2 linear part [a, b, c, d] (as in matrix(a, b, c, d, e, f)) of one
@@ -304,6 +313,32 @@ export const PAGE_HELPERS = `(() => {
     }
     return true;
   };
+  // The part of the viewport rect v inside every clipper's scrollport, on its
+  // clipped axes: a convex polygon [[x, y], ...], exact under any 2D transform
+  // (visibleRect only bounds a rotated or skewed scrollport). Each scrollport
+  // edge is a half-plane, affine in viewport coordinates, cut off in turn.
+  // poly.cut: whether any clipper cut into v. Empty for a degenerate frame.
+  var clipPolygon = function (v, cl) {
+    var poly = [[v.l, v.t], [v.r, v.t], [v.r, v.b], [v.l, v.b]], cut = false;
+    var keep = function (f) {
+      var out = [];
+      for (var i = 0; i < poly.length; i++) {
+        var a = poly[i], b = poly[(i + 1) % poly.length], fa = f(a), fb = f(b);
+        if (fa >= 0) out.push(a); else cut = true;
+        if ((fa >= 0) !== (fb >= 0)) { var k = fa / (fa - fb); out.push([a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]); }
+      }
+      poly = out;
+    };
+    for (var i = 0; i < cl.length && poly.length; i++) {
+      var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
+      if (!toLocal(m, 0, 0)) return [];
+      var lx = function (pt) { return toLocal(m, pt[0], pt[1]).x; }, ly = function (pt) { return toLocal(m, pt[0], pt[1]).y; };
+      if (cl[i].x) { keep(function (pt) { return lx(pt) - bx.l; }); keep(function (pt) { return bx.r - lx(pt); }); }
+      if (cl[i].y) { keep(function (pt) { return ly(pt) - bx.t; }); keep(function (pt) { return bx.b - ly(pt); }); }
+    }
+    poly.cut = cut;
+    return poly;
+  };
   // The overflow ancestors that clip el, innermost first, and on which axes.
   // An ancestor clips el only if it contains el's containing block: walking up
   // the flat tree, a position:fixed box skips ancestors until one that
@@ -332,6 +367,10 @@ export const PAGE_HELPERS = `(() => {
       if (cs.position === 'absolute') mode = 'abs';
       else if (cs.position === 'fixed') mode = 'fixed';
     }
+    // The walk stops at a body whose overflow belongs to the viewport, or at the
+    // root: neither clips here, but either can still be the containing block of
+    // a fixed box (a transform on it), which then scrolls with the document.
+    for (; mode === 'fixed' && p; p = p === de ? null : flatParent(p)) if (fixedContainer(getComputedStyle(p), p === de)) mode = 'flow';
     // Still fixed at the root: the viewport is its containing block, so
     // scrolling the window does not move it.
     out.fixed = mode === 'fixed';
@@ -404,15 +443,14 @@ export const PAGE_HELPERS = `(() => {
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
   // focus ring) a thin occluder over the centre pixel would otherwise read as
   // not-clickable even though the control is fully reachable. A real blocking
-  // overlay covers the whole box, so every probe point fails the same way. Only
-  // the element itself or one of its composed descendants counts as a hit: an
-  // ancestor under the point (often the clipping container) means the pointer
-  // would land somewhere else.
+  // overlay covers the whole box, so every probe point fails the same way. The
+  // element, a composed descendant or a composed ancestor counts as a hit (see
+  // reaches; without a position, an ancestor only when no probe reaches el
+  // itself); anything else under the point means the pointer would land there.
   // Returns the first reachable point and the element under it, or null.
   // With pos ({x, y}: CSS px from the top-left of el's bounding client rect, i.e.
   // after transforms) ONLY that point is tested: it must lie in the visible part
-  // of the box and el (or a composed descendant) must be topmost there; under a
-  // rotation the box corners lie outside el itself and so are not actionable.
+  // of the box, and what is topmost there must reach el (see reaches).
   // The generated action code calls hitAt/revealAt/stateAt: closures over this
   // bundle's own functions, so an older client that re-injects its bundle (and
   // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
@@ -427,23 +465,49 @@ export const PAGE_HELPERS = `(() => {
         var px = b.left + pos.x, py = b.top + pos.y;
         if (!(px >= v.l && px < v.r && py >= v.t && py < v.b && inClips(cl, px, py))) return null;
         var at = document.elementFromPoint(px, py);
-        return at && owns(el, at) ? { x: px, y: py, top: at } : null;
+        return at && reaches(el, at) ? { x: px, y: py, top: at } : null;
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
-      // A rotated or skewed scroll container shows a quad, not a rect: a probe
-      // point outside it is skipped, and when one was, a finer grid follows.
-      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]], skipped = false;
-      for (var i = 0; i < pts.length; i++) {
-        var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
-        if (!inClips(cl, x, y)) {
-          if (!skipped) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([gx, gy]);
-          skipped = true;
-          continue;
-        }
-        var top = document.elementFromPoint(x, y);
-        if (top && owns(el, top)) return { x: x, y: y, top: top };
+      // The centre and the quarter points of the visible bounds first, in this
+      // order. A rotated or skewed scroll container shows a polygon, not a
+      // rect: a probe outside it is skipped, and when one was (or a clipper cut
+      // into the rect), a grid over the bounds follows. Then the centre and
+      // quarter points of the whole box (0.8.x probed those) where they are
+      // visible. Last, the visible polygon's centre and the points halfway from
+      // there to each vertex, so even a small visible corner between the grid
+      // points is probed.
+      // The first probe where el or a descendant is topmost wins: every point
+      // the visible-bounds probes alone would reach comes first, in the same
+      // order. An ancestor on top (see reaches) is kept only as a fallback, for
+      // when no probe reaches el itself: an ancestor's overlay over part of a
+      // button must not take the click from the button.
+      var quarters = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      var pts = quarters.map(function (f) { return [v.l + w * f[0], v.t + h * f[1]]; });
+      var skipped = pts.some(function (p) { return !inClips(cl, p[0], p[1]); });
+      var poly = clipPolygon(v, cl), n = poly.length;
+      if (skipped || poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
+      var bb = el.getBoundingClientRect();
+      quarters.forEach(function (f) {
+        var bx = bb.left + bb.width * f[0], by = bb.top + bb.height * f[1];
+        if (bx >= v.l && bx < v.r && by >= v.t && by < v.b) pts.push([bx, by]);
+      });
+      if (n >= 3) {
+        var cx = 0, cy = 0;
+        for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
+        pts.push([cx, cy]);
+        for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
       }
+      var fallback = null;
+      for (var i = 0; i < pts.length; i++) {
+        var x = pts[i][0], y = pts[i][1];
+        if (!inClips(cl, x, y)) continue;
+        var top = document.elementFromPoint(x, y);
+        if (!top) continue;
+        if (owns(el, top)) return { x: x, y: y, top: top };
+        if (!fallback && owns(top, el)) fallback = { x: x, y: y, top: top };
+      }
+      return fallback;
     } catch (e) {}
     return null;
   };
@@ -1100,8 +1164,9 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
             if (typeof selected.pid !== 'number')
                 throw new Error(`the selected instance record has no pid, so port ${resolvedPort} cannot be confirmed as that instance`);
             if (caps?.pid === undefined)
-                throw new Error(`the bridge on port ${resolvedPort} does not report its pid (its juce_webview_driver module predates it), `
-                    + 'so it cannot be confirmed as the selected instance; update the module or connect by port');
+                throw new Error(`the bridge on port ${resolvedPort} runs juce_webview_driver module ${caps?.moduleVersion ?? 'of unknown version'}, `
+                    + 'which is older than this client: its hello reports no pid, so it cannot be confirmed as the selected instance. '
+                    + 'Upgrade the module in the host, or connect by port');
             if (caps.pid !== selected.pid)
                 throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
                     + '(the instance exited and its port was reused); select the instance again');
@@ -1617,15 +1682,21 @@ export class Page {
         an app running, the one this page drives is the one raised (activateApp(name)
         cannot tell them apart). macOS only: resolves false on other platforms
         (before any pid check), and when the app could not be activated. On macOS,
-        throws when the host does not report its pid (a module older than this feature). connect({ activateHost: true })
-        calls it right after the handshake. */
+        a host whose module is older than this feature reports no pid: then nothing
+        is activated, it resolves false and emits a process warning
+        (`WVD_HOST_PID_UNKNOWN`), so connect({ activateHost: true }), which calls it
+        right after the handshake, still connects. */
     async activate() {
         if (process.platform !== 'darwin')
             return false; // a documented no-op elsewhere
         const pid = this.caps?.pid;
-        if (typeof pid !== 'number')
-            throw new Error('page.activate() needs the host pid from the hello handshake, which this host does not report '
-                + '(its juce_webview_driver module predates it); use activateApp(name) or update the module');
+        if (typeof pid !== 'number') {
+            const msg = `page.activate(): the host's juce_webview_driver module (${this.caps?.moduleVersion ?? 'version not reported'}) `
+                + 'reports no pid in its hello reply, so activation is skipped. Upgrade the module in the host, or call activateApp(name)';
+            this.log(msg);
+            process.emitWarning(msg, { code: 'WVD_HOST_PID_UNKNOWN' });
+            return false;
+        }
         this.log(`activate pid ${pid}`);
         return activatePid(pid);
     }

@@ -69,9 +69,6 @@ commit comparisons are available from the linked GitHub Releases.
 - The tests and the demo plugin fetch JUCE 9.0.6 (was 9.0.4); the module is
   verified with 9.0.6. JUCE 8 remains supported: CI builds and runs the unit
   tests against 8.0.12.
-- A target with `pointer-events: none` (or inside a `pointer-events: none`
-  wrapper) now fails actionability, since a real pointer would not reach it:
-  locate its interactive ancestor, or pass `force: true`.
 - `readBig({ timeoutMs })` now bounds the whole read, every slice and helper
   re-injection included, and the chunked fallback buffer has a lease, so a
   client that disconnects mid-read does not leave it in the page. The lease is
@@ -90,14 +87,29 @@ commit comparisons are available from the linked GitHub Releases.
 - A pointer action no longer scrolls containers for a target that is already
   hittable though partly clipped, no longer scrolls the window for a fixed
   target, and undoes a window scroll that did not move a stuck sticky target.
+  A fixed target whose containing block is a transformed `<html>` or `<body>`
+  scrolls with the document, so a positioned action does scroll the window to
+  reveal it.
+- An action without a position finds a small visible corner of a target in a
+  rotated or skewed scrollport (a few pixels in a 45deg one): after its
+  earlier probes (centre, quarter points, grid), which keep their order, the
+  hit-test probes the visible polygon's centre and the points halfway to each
+  vertex.
+- `examples/node-test`: when the inner runner crashes or is killed, its
+  workers are stopped on POSIX with the same bounded shutdown as a timeout
+  before its exit status is passed on (on Windows they can outlive it).
 - A locator wait that times out after a retried dispatch reports the timeout it
   was given, not the time that was left.
 - `evaluateAsync` and `fetchResource` no longer lose a live call when the page
   is busy for longer than 10 s between polls or the expression blocks
   synchronously; a lost slot reports `slot lost: page reloaded, or not polled
   within the lease`.
-- `page.activate()` and `connect({ activateHost: true })` are a no-op off macOS
-  even when the host does not report its pid.
+- `page.activate()` and `connect({ activateHost: true })` no longer fail
+  against a host whose module is older than this client (0.8.x reports no pid
+  in `hello`): activation is skipped with a process warning
+  (`WVD_HOST_PID_UNKNOWN`) and `connect()` succeeds. `connect({ instance })`
+  and `waitForInstance` still cannot confirm such a host, and now say that its
+  module is older and must be upgraded.
 - `startedAt` in the discovery record uses a `.` before the milliseconds under
   a decimal-comma C locale, and `startedAfter` accepts records from modules
   that wrote a comma.
@@ -112,12 +124,14 @@ commit comparisons are available from the linked GitHub Releases.
   dispatch the events at a point the hit-test reached instead of the element's
   centre. The hit-test only probes the part of the element that its scroll
   containers show (their scrollports, following the containing-block chain of
-  fixed and absolute elements and slotted content), and only the element or its
-  descendants count as hit, so a clipped row no longer counts as clickable
-  because its container sits under the point. If the target stops being
-  hittable between the check and the dispatch, the action waits and retries;
-  `force` still dispatches on the element directly. Read-only calls never
-  scroll.
+  fixed and absolute elements and slotted content), so a clipped row no longer
+  counts as clickable because its container sits under the point. As before,
+  the element, a descendant or an ancestor under a probed point counts as hit
+  (a `pointer-events: none` target is hit through its parent); an ancestor
+  only when no probe reaches the element itself. If the target
+  stops being hittable between the check and the dispatch, the action waits
+  and retries; `force` still dispatches on the element directly. Read-only
+  calls never scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the
   request times out: the host omits `result` from the reply, so
   `page.evaluate` resolves to `undefined`. On Windows, where WebView2

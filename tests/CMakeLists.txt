@@ -135,6 +135,16 @@ else()
         JUCE_MODAL_LOOPS_PERMITTED=1
         WVD_HOSTED_REQUIRED=$<BOOL:${WVD_HOSTED_TESTS_REQUIRED}>)
 
+    # The [reveal] case drives the page with the real Node client.
+    find_program(WVD_NODE_EXECUTABLE node)
+    if(WVD_NODE_EXECUTABLE)
+        target_compile_definitions(webview_driver_hosted_tests PRIVATE
+            WVD_NODE_EXECUTABLE="${WVD_NODE_EXECUTABLE}"
+            WVD_REVEAL_CLICK_SCRIPT="${CMAKE_CURRENT_LIST_DIR}/hosted/reveal-click.mjs")
+    else()
+        message(STATUS "juce_webview_driver tests: node not found; the hosted [reveal] case will not run")
+    endif()
+
     target_link_libraries(webview_driver_hosted_tests PRIVATE
         juce_webview_driver
         Catch2::Catch2

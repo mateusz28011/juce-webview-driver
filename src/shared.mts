@@ -158,17 +158,22 @@ const recordInstanceId = (r: Discovery): string | null =>
 
 /** Confirm a record against the bridge listening on its port: authenticate with
  *  the record's token (when it has one) and require the `hello` reply to report
- *  the record's pid, and its `instanceId` when the record has one. Resolves false on any failure: refused connection, rejected
- *  token, a host too old to report its pid, or another process on the port.
- *  An abort ends it at once, closing its socket. */
-function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSignal, host = '127.0.0.1'): Promise<boolean> {
+ *  the record's pid, and its `instanceId` when the record has one. Resolves
+ *  `{ ok: true }` when confirmed; else `{ ok: false }` on any failure (refused
+ *  connection, rejected token, another process on the port), with `old` set to
+ *  the host's module version when its `hello` reports no pid (a module older
+ *  than this client, which can never be confirmed). An abort ends it at once,
+ *  closing its socket. */
+type Probe = { ok: boolean; old?: string };
+function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSignal, host = '127.0.0.1'): Promise<Probe> {
   return new Promise((resolve) => {
-    if (signal?.aborted) return resolve(false);
+    if (signal?.aborted) return resolve({ ok: false });
     const sock = net.connect({ host, port: r.port });
     let done = false;
-    const finish = (ok: boolean) => {
+    const finish = (ok: boolean, old?: string) => {
       if (done) return;
-      done = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); sock.destroy(); resolve(ok);
+      done = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); sock.destroy();
+      resolve(old === undefined ? { ok } : { ok, old });
     };
     const onAbort = () => finish(false);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -182,6 +187,7 @@ function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSigna
         sock.write(JSON.stringify({ id: 2, op: 'hello' }) + '\n');
       } else if (m.id === 2) {
         const caps = parseHello(m), id = recordInstanceId(r);
+        if (caps && caps.pid === undefined) return finish(false, caps.moduleVersion ?? 'of unknown version');
         finish(!!caps && caps.pid === r.pid && (id === null || caps.instanceId === id));
       }
     });
@@ -238,15 +244,22 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
     return true;
   };
   const deadline = Date.now() + timeout;
+  // Ports whose host module is too old to be confirmed, and its version.
+  const old = new Map<number, string>();
+  const probe = async (r: InstanceRecord): Promise<boolean> => {
+    const p = await probeInstance(r, budget(), signal);
+    if (p.old !== undefined) old.set(r.port, p.old);
+    return p.ok;
+  };
+  // Each probe gets what is left of the wait (see PROBE_MIN_MS) and stops on abort.
+  const budget = () => Math.min(PROBE_TIMEOUT_MS, Math.max(PROBE_MIN_MS, deadline - Date.now()));
   for (;;) {
     signal?.throwIfAborted();
     const all = listInstances();
     const candidates = all.filter((r) => wellFormed(r) && match(r));
-    // Each probe gets what is left of the wait (see PROBE_MIN_MS) and stops on abort.
-    const budget = () => Math.min(PROBE_TIMEOUT_MS, Math.max(PROBE_MIN_MS, deadline - Date.now()));
     let hits: InstanceRecord[];
     if (explicit) {
-      const ok = await Promise.all(candidates.map((r) => probeInstance(r, budget(), signal)));
+      const ok = await Promise.all(candidates.map(probe));
       hits = candidates.filter((_r, i) => ok[i]);
     } else {
       hits = [];
@@ -255,7 +268,7 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
       // Each probe is bounded (see budget), so a spent wait still ends soon.
       for (const r of candidates) {
         if (signal?.aborted) break;
-        if (await probeInstance(r, budget(), signal)) { hits.push(r); break; }
+        if (await probe(r)) { hits.push(r); break; }
       }
     }
     signal?.throwIfAborted();
@@ -268,7 +281,9 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
     const left = deadline - Date.now();
     if (left <= 0) {
       throw new InstanceSelectionError('INSTANCE_NOT_FOUND', `no running instance matches ${describeSelector(selector)} within ${timeout}ms; `
-        + (all.length ? `registered (a match must also be confirmed on its port):\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running'));
+        + (all.length ? `registered (a match must also be confirmed on its port):\n${all.map((h) => `  ${describeInstance(h)}`).join('\n')}` : 'no instance is running')
+        + [...old].map(([port, v]) => `\nport ${port} runs juce_webview_driver module ${v}, which is older than this client: its hello `
+          + 'reports no pid, so it is never confirmed. Upgrade the module in that host, or connect() to it by port').join(''));
     }
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, Math.min(interval, left));

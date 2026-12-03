@@ -26,7 +26,11 @@
  * (LIVE_KILL_GRACE_MS, default 5000) it gets SIGKILL, and the run fails if the
  * group has not emptied 5 s later. On Windows `taskkill /T /F` ends the tree,
  * which no process can ignore. Only these timers bound the shutdown: it waits
- * neither for the test stream nor for a process listing.
+ * neither for the test stream nor for a process listing. When the child itself
+ * crashes or is killed, its workers stay behind in its group: on POSIX that
+ * group gets the same bounded shutdown before the child's exit status is
+ * passed on. Windows has no such group, and taskkill cannot find the tree of a
+ * process that is gone, so there a crashed child can leave workers running.
  */
 import { run } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
@@ -106,6 +110,9 @@ async function runFiles({ required, files }) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** POSIX: is any process left in the child's process group? */
+const groupAlive = (child) => { try { process.kill(-child.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
 /** End the child's whole process tree. Resolves true once it is gone. */
 async function stopTree(child, graceMs) {
   if (process.platform === 'win32') {
@@ -135,7 +142,7 @@ async function supervise({ timeoutMs, graceMs }) {
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
     stdio: ['ignore', 'inherit', 'inherit'], detached: process.platform !== 'win32', env: { ...process.env, [INNER]: '1' } });
   const exited = new Promise((resolve) => {
-    child.once('exit', (code) => resolve({ code: code ?? 1 }));
+    child.once('exit', (code, signal) => resolve({ code: code ?? 1, signal }));
     child.once('error', (e) => { console.error(`run-live: could not start the run: ${e.message}`); resolve({ code: 1 }); });
   });
   let timer = null;
@@ -145,7 +152,16 @@ async function supervise({ timeoutMs, graceMs }) {
   });
   const first = await Promise.race([exited, stop.then((reason) => ({ reason }))]);
   clearTimeout(timer);
-  if (first.reason === undefined) process.exit(first.code);
+  if (first.reason === undefined) {
+    // A run that ends on its own has stopped its workers. One that crashed or was
+    // killed may not have: they outlive it in its process group, so stop that
+    // (bounded, as on timeout) before passing its exit status on.
+    if (process.platform !== 'win32' && groupAlive(child)) {
+      console.error(`\nrun-live: the test run ended (${first.signal ?? `exit code ${first.code}`}) with test processes still running`);
+      if (!await stopTree(child, graceMs)) console.error('\nrun-live: test processes may still be running');
+    }
+    process.exit(first.code);
+  }
   console.error(`\nrun-live: ${first.reason}`);
   const stopped = await stopTree(child, graceMs);
   console.error(`\nrun-live: the run failed${stopped ? '' : '; test processes may still be running'}`);

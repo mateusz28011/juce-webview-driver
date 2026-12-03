@@ -404,8 +404,10 @@ export declare class Page {
         an app running, the one this page drives is the one raised (activateApp(name)
         cannot tell them apart). macOS only: resolves false on other platforms
         (before any pid check), and when the app could not be activated. On macOS,
-        throws when the host does not report its pid (a module older than this feature). connect({ activateHost: true })
-        calls it right after the handshake. */
+        a host whose module is older than this feature reports no pid: then nothing
+        is activated, it resolves false and emits a process warning
+        (`WVD_HOST_PID_UNKNOWN`), so connect({ activateHost: true }), which calls it
+        right after the handshake, still connects. */
     activate(): Promise<boolean>;
     close(): void;
 }
