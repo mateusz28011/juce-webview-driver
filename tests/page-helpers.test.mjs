@@ -575,3 +575,33 @@ test('revealAt with a position scrolls that point into view, not the whole eleme
   assert.equal(hit.x, rowRect.x + 380);
   assert.deepEqual(intoView, [], 'the element itself was not scrolled into view');
 });
+
+// SVG elements are not HTML elements: no offsetWidth/offsetHeight, and a nested
+// <svg> can report clientWidth/clientHeight 0. With display:block the UA's
+// svg:not(:root) { overflow: hidden } makes them clip, to their own box.
+function svgScene({ svgRect, client, circleRect }) {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const svg = el({ tag: 'svg', rect: svgRect, style: { overflowX: 'hidden', overflowY: 'hidden' },
+    clientWidth: client.w, clientHeight: client.h, clientLeft: 0, clientTop: 0 });
+  const circle = el({ tag: 'circle', rect: circleRect, parentNode: svg });
+  svg.parentNode = body;
+  svg.contains = (o) => o === svg || o === circle;
+  const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+  const W = installHelpers({ body, viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inside(circleRect, x, y) ? circle : inside(svgRect, x, y) ? svg : body) });
+  return { W, circle };
+}
+
+test('an inline <svg> reporting a 0x0 client box does not hide its children', () => {
+  const { W, circle } = svgScene({ svgRect: { x: 10, y: 10, w: 100, h: 100 }, client: { w: 0, h: 0 }, circleRect: { x: 40, y: 40, w: 20, h: 20 } });
+  assert.equal(W.stateAt(circle).hit, true);
+  assert.ok(W.hitAt(circle, { x: 5, y: 5 }));
+});
+
+test('a scaled <svg> clips to its scaled box, not its unscaled client size', () => {
+  // 100x50 svg under transform:scale(2): bounding rect 200x100, client box 100x50.
+  const { W, circle } = svgScene({ svgRect: { x: 0, y: 0, w: 200, h: 100 }, client: { w: 100, h: 50 }, circleRect: { x: 150, y: 70, w: 20, h: 20 } });
+  assert.equal(W.stateAt(circle).hit, true, 'a circle in the scaled outer part is visible');
+  const v = W.visibleRect(circle);
+  assert.deepEqual([v.l, v.t, v.r, v.b], [150, 70, 170, 90]);
+});
