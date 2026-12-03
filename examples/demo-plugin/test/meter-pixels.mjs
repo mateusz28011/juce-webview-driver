@@ -79,26 +79,21 @@ export async function readMeterRows(page, pngPath) {
     for (let i = 0; i < b64.length; i += 30000)
       await page.evaluate(`(window.__meterPng += ${JSON.stringify(b64.slice(i, i + 30000))}, true)`);
 
-    await page.evaluate(`(() => {
-      window.__meterPx = null;
+    // Decoding is asynchronous; evaluateAsync awaits the promise page-side and
+    // reads the (large) result back in slices.
+    return await page.evaluateAsync(`(async () => {
       const bytes = Uint8Array.from(atob(window.__meterPng), (c) => c.charCodeAt(0));
-      createImageBitmap(new Blob([bytes], { type: 'image/png' })).then((bmp) => {
-        const c = document.createElement('canvas');
-        c.width = bmp.width; c.height = bmp.height;
-        const ctx = c.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(bmp, 0, 0);
-        const rows = ${JSON.stringify(ROWS)}.map((f) =>
-          Array.from(ctx.getImageData(0, Math.floor(bmp.height * f), bmp.width, 1).data));
-        window.__meterPx = JSON.stringify({ width: bmp.width, height: bmp.height, rows });
-        bmp.close();
-      }).catch((e) => { window.__meterPx = JSON.stringify({ error: String(e) }); });
-      return true;
-    })()`);
-    await page.waitForFunction(`window.__meterPx !== null`);
-    const result = JSON.parse(await page.readBig(`window.__meterPx`));
-    if (result.error) throw new Error(`the page could not decode ${pngPath}: ${result.error}`);
-    return result;
+      const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      const c = document.createElement('canvas');
+      c.width = bmp.width; c.height = bmp.height;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0);
+      const rows = ${JSON.stringify(ROWS)}.map((f) =>
+        Array.from(ctx.getImageData(0, Math.floor(bmp.height * f), bmp.width, 1).data));
+      bmp.close();
+      return { width: c.width, height: c.height, rows };
+    })()`, { timeout: 10000 }).catch((e) => { throw new Error(`the page could not decode ${pngPath}: ${e.message}`, { cause: e }); });
   } finally {
-    await page.evaluate(`(delete window.__meterPng, delete window.__meterPx, true)`).catch(() => {});
+    await page.evaluate(`(delete window.__meterPng, true)`).catch(() => {});
   }
 }
