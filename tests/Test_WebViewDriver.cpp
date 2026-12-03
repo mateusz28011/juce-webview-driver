@@ -250,10 +250,10 @@ struct FakeBigPage
             if (e >= s.size()) store.erase (it);
             cb (true, juce::var (fromU16 (r)), {});
         }
-        else if (js.contains ("delete g['"))
+        else if (js.startsWith ("/*eval_big:free "))
         {
             ++cleanups;
-            store.erase (js.fromFirstOccurrenceOf ("delete g['", false, false).upToFirstOccurrenceOf ("']", false, false));
+            store.erase (js.fromFirstOccurrenceOf ("free ", false, false).upToFirstOccurrenceOf ("*/", false, false));
             cb (true, juce::var (0), {});
         }
         else

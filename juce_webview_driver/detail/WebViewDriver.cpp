@@ -76,6 +76,7 @@ constexpr size_t kMaxOutboundBytes    = 256 * 1024 * 1024; // a connection this 
 constexpr int    kStopCaptureWaitMs   = 3000;              // stop() waits this long for in-flight captures
 constexpr int    kHalfCloseDrainMs    = 30000;             // after client EOF, wait this long for outstanding replies
 constexpr int    kEvalBigChunk        = 60000;             // UTF-16 units per eval_big read (< ~100KB WKWebView stall)
+constexpr int    kEvalBigLeaseMs      = 60000;             // an eval_big page slot nobody reads for this long is freed
 constexpr double kMaxCropCoord        = 1.0e6;             // client crop rects are clamped to this (logical px)
 
 juce::String makeLine (const juce::var& obj)
@@ -1164,6 +1165,11 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //   * stored at window.__webviewDriverBig[key] (key unique per request, so
     //     concurrent eval_big calls never interfere); deleted after the last chunk
     //     and on any error.
+    //   * the slot has a lease: a page timer (its id at
+    //     window.__webviewDriverBigLease[key]) frees it kEvalBigLeaseMs after the
+    //     init or the latest chunk read, which renews it. The cleanup cannot reach
+    //     the page once the evaluator is retired (connect() again mid-read), so
+    //     without the lease the value would stay until the page navigates.
     //   * chunks are at most kEvalBigChunk UTF-16 units, one shorter when a chunk
     //     would end on a high surrogate (never split a pair); the host advances by
     //     the length actually returned and fails with EVAL_ERROR — never a
@@ -1188,28 +1194,40 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         int                       total = 0; // UTF-16 units
         int                       off   = 0; // UTF-16 units consumed
 
+        // Page-side helpers for the slot's lease, inside each script's function:
+        // `l(g)` (re)arms the lease timer, `u()` clears it. A timer frees the
+        // slot only while it is still the slot's current one.
+        juce::String leaseHelpers() const
+        {
+            return "var K='" + key + "',t=window.__webviewDriverBigLease;"
+                   "if(!t||typeof t!=='object')t=window.__webviewDriverBigLease={};"
+                   "function u(){if(t[K]!==undefined){if(typeof clearTimeout==='function')clearTimeout(t[K]);delete t[K];}}"
+                   "function l(g){u();if(typeof setTimeout!=='function')return;"
+                   "var i=setTimeout(function(){if(t[K]!==i)return;delete t[K];delete g[K];}," + juce::String (kEvalBigLeaseMs) + ");t[K]=i;}";
+        }
+
         juce::String initScript (const juce::String& code) const
         {
             return "/*eval_big:init " + key + "*/(function(){var v=(\n" + code + "\n);"
                    "var s=(v===undefined||v===null)?'':(typeof v==='string'?v:JSON.stringify(v));"
-                   "if(s===undefined)s='';"
+                   "if(s===undefined)s='';" + leaseHelpers() +
                    "var g=window.__webviewDriverBig;if(!g||typeof g!=='object')g=window.__webviewDriverBig={};"
-                   "g['" + key + "']=s;return s.length;})()";
+                   "g[K]=s;l(g);return s.length;})()";
         }
 
         juce::String chunkScript() const
         {
-            return "/*eval_big:chunk " + key + " " + juce::String (off) + "*/(function(){"
-                   "var g=window.__webviewDriverBig,s=g&&typeof g==='object'?g['" + key + "']:undefined;"
+            return "/*eval_big:chunk " + key + " " + juce::String (off) + "*/(function(){" + leaseHelpers() +
+                   "var g=window.__webviewDriverBig,s=g&&typeof g==='object'?g[K]:undefined;"
                    "if(typeof s!=='string')return null;"
                    "var o=" + juce::String (off) + ",e=Math.min(o+" + juce::String (kEvalBigChunk) + ",s.length);"
                    "if(e<s.length&&e-o>1){var c=s.charCodeAt(e-1);if(c>=0xD800&&c<=0xDBFF)e--;}"
-                   "var r=s.slice(o,e);if(e>=s.length)delete g['" + key + "'];return r;})()";
+                   "var r=s.slice(o,e);if(e>=s.length){delete g[K];u();}else l(g);return r;})()";
         }
 
         juce::String cleanupScript() const
         {
-            return "(function(){var g=window.__webviewDriverBig;if(g&&typeof g==='object')delete g['" + key + "'];return 0;})()";
+            return "/*eval_big:free " + key + "*/(function(){" + leaseHelpers() + "var g=window.__webviewDriverBig;if(g&&typeof g==='object')delete g[K];u();return 0;})()";
         }
 
         void start (const juce::String& code)

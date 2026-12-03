@@ -210,18 +210,7 @@ public:
 
         webview_driver::connect (*bridge, *browser, holder);
         if (evaluator != Evaluator::asConnected)
-        {
-            // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
-            // as connect() wires it), with every request it sends recorded.
-            WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
-            {
-                sentScripts.push_back (script);
-                inner (script, std::move (cb));
-            };
-            bridge->setEvalFunction (evaluator == Evaluator::webView2Style
-                                         ? webview_driver::detail::keepUndefined (std::move (recorded))
-                                         : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
-        }
+            installEvaluator (evaluator);
 
         discovery = juce::File::getSpecialLocation (juce::File::tempDirectory)
                         .getChildFile ("wvd_hosted_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)) + ".json");
@@ -352,7 +341,33 @@ public:
     /** The requests keepUndefined sent, with Evaluator::webView2Style. */
     std::vector<juce::String> sentScripts;
 
+    /** With Evaluator::webView2Style: a request it returns true for is recorded but
+        never reaches the WebView (it stays unanswered), its callback kept in `held`. */
+    std::function<bool (const juce::String&)> hold;
+    std::vector<WebViewDriver::EvalCallback> held;
+
+    /** connect() run again on the same live WebView: a new keepUndefined evaluator
+        replaces the bridge's one. */
+    void reconnect() { installEvaluator (Evaluator::webView2Style); }
+
 private:
+    // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
+    // as connect() wires it), with every request it sends recorded.
+    void installEvaluator (Evaluator evaluator)
+    {
+        WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
+        {
+            sentScripts.push_back (script);
+            if (hold != nullptr && hold (script))
+                held.push_back (std::move (cb));
+            else
+                inner (script, std::move (cb));
+        };
+        bridge->setEvalFunction (evaluator == Evaluator::webView2Style
+                                     ? webview_driver::detail::keepUndefined (std::move (recorded))
+                                     : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
+    }
+
     void globalFocusChanged (juce::Component* focused) override
     {
         if (focused != nullptr && (focused == &holder || holder.isParentOf (focused)))
@@ -596,6 +611,53 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
     CHECK (sink.isObject());
 
     CHECK_FALSE (page.tookFocus());
+}
+
+// eval_big keeps the value in a page slot between chunk reads. Each slot has a
+// lease (a page timer) that every chunk read renews; the last read frees the slot
+// and its timer. When connect() runs again on the same live WebView mid-read, the
+// cleanup cannot go through the retired evaluator, so the lease frees the slot.
+TEST_CASE ("A hosted WebView frees an eval_big page slot by its lease after the evaluator is replaced",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+
+    // Record every timer the page arms (they still run as usual).
+    REQUIRE (page.describe ("(function () { window.armed = []; var st = window.setTimeout;"
+                            " window.setTimeout = function (f, ms) { var id = st.apply(window, arguments);"
+                            " armed.push({ f: f, ms: ms, id: id }); return id; }; return 1 })()") == "1");
+    const juce::String slots = "Object.keys(window.__webviewDriverBig || {}).length";
+
+    // A whole read: 250000 units are 5 chunks; init arms the lease, each chunk read
+    // but the last renews it, and the last frees the slot and clears its timer.
+    const auto whole = page.request ("eval_big", { { "code", "'x'.repeat(250000)" } });
+    REQUIRE ((bool) whole.getProperty ("ok", false));
+    CHECK (whole.getProperty ("result", {}).toString().length() == 250000);
+    CHECK (page.describe (slots) == "0");
+    CHECK (page.describe ("Object.keys(window.__webviewDriverBigLease || {}).length") == "0");
+    CHECK (page.describe ("armed.length") == "5");
+    CHECK (page.describe ("armed.every(function (t) { return t.ms > 0 && t.ms <= 120000 })") == "true");
+
+    // A read the replacement interrupts after the value is in the page.
+    page.describe ("armed.length = 0");
+    page.hold = [] (const juce::String& script) { return script.startsWith ("/*eval_big:chunk"); };
+    const int id = page.send ("eval_big", { { "code", "'y'.repeat(250000)" } });
+    const auto deadline = juce::Time::getMillisecondCounter() + 10000;
+    while (page.held.empty() && juce::Time::getMillisecondCounter() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+    REQUIRE (page.held.size() == 1); // the first chunk read, never answered
+    page.hold = nullptr;
+    page.reconnect();
+
+    const auto interrupted = page.reply (id);
+    CHECK_FALSE ((bool) interrupted.getProperty ("ok", true));
+    CHECK (page.describe (slots) == "1"); // the cleanup went nowhere: the slot is still there
+    REQUIRE (page.describe ("armed.length") == "1");
+
+    // Its lease ends (the timer fires early here): the slot is gone.
+    CHECK (page.describe ("armed[0].f(), " + slots) == "0");
+    CHECK (page.describe ("Object.keys(window.__webviewDriverBigLease || {}).length") == "0");
 }
 
 TEST_CASE ("A hosted WebView answers a request that does not ask for undefined as a 0.8.x host did",
