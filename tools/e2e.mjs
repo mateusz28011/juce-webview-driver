@@ -237,9 +237,21 @@ export const PAGE_HELPERS = `(() => {
   // ancestor under the point (often the clipping container) means the pointer
   // would land somewhere else.
   // Returns the first reachable point and the element under it, or null.
-  W.hitPoint = function (el) {
+  // With pos ({x, y}: CSS px from the top-left of el's bounding client rect, i.e.
+  // after transforms) ONLY that point is tested: it must lie in the visible part
+  // of the box and el (or a composed descendant) must be topmost there; under a
+  // rotation the box corners lie outside el itself and so are not actionable.
+  W.hitPoint = function (el, pos) {
     try {
       var v = W.visibleRect(el);
+      if (pos) {
+        var b = el.getBoundingClientRect();
+        if (!(pos.x >= 0 && pos.y >= 0 && pos.x < b.width && pos.y < b.height)) return null;
+        var px = b.left + pos.x, py = b.top + pos.y;
+        if (!(px >= v.l && px < v.r && py >= v.t && py < v.b)) return null;
+        var at = document.elementFromPoint(px, py);
+        return at && W.owns(el, at) ? { x: px, y: py, top: at } : null;
+      }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
       var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
@@ -257,8 +269,9 @@ export const PAGE_HELPERS = `(() => {
   // 'center' when that still leaves it clipped or unreachable (e.g. under a sticky
   // header). scrollIntoView scrolls every scrollable ancestor; 'instant' so a
   // scroll-behavior:smooth container has arrived before the re-check. Idempotent
-  // once revealed; an occluded but unclipped element is left alone.
-  W.scrollIntoViewIfNeeded = function (el) {
+  // once revealed; an occluded but unclipped element is left alone. pos: the
+  // explicit action point, if any (see hitPoint).
+  W.scrollIntoViewIfNeeded = function (el, pos) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
@@ -269,18 +282,18 @@ export const PAGE_HELPERS = `(() => {
       };
       if (!clipped()) return false;
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-      if (!clipped() && W.hitPoint(el)) return true;
+      if (!clipped() && W.hitPoint(el, pos)) return true;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       return true;
     } catch (e) { return false; }
   };
-  W.state = function (el) {
+  W.state = function (el, pos) {
     const cs = getComputedStyle(el), r = el.getBoundingClientRect();
     const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const tag = el.tagName;
     const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
-    return { visible: visible, enabled: !disabled, editable: editable, hit: !!W.hitPoint(el),
+    return { visible: visible, enabled: !disabled, editable: editable, hit: !!W.hitPoint(el, pos),
              box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
              value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
   };
@@ -411,11 +424,13 @@ export const PAGE_HELPERS = `(() => {
   return 'ok';
 })()`;
 const idxArg = (idx) => (idx == null ? 'null' : String(idx));
-const probeCode = (sel, idx, scroll = false) => `JSON.stringify((() => {
+const posArg = (pos) => (pos ? JSON.stringify({ x: pos.x, y: pos.y }) : 'null');
+const probeCode = (sel, idx, scroll = false, pos = null) => `JSON.stringify((() => {
   const a = window.__wvd.resolveAll(${JSON.stringify(sel)});
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
-  ${scroll ? 'if (el) window.__wvd.scrollIntoViewIfNeeded(el);' : ''}
-  return { n: a.length, state: el ? window.__wvd.state(el) : null };
+  const pos = ${posArg(pos)};
+  ${scroll ? 'if (el) window.__wvd.scrollIntoViewIfNeeded(el, pos);' : ''}
+  return { n: a.length, state: el ? window.__wvd.state(el, pos) : null };
 })())`;
 /** Returned (instead of evaluating the snippet) when window.__wvd is gone — a page
     reload wipes it. The session re-injects PAGE_HELPERS and retries once. */
@@ -450,28 +465,45 @@ function keyToCode(key) {
 // user-gesture-gated APIs remain out of reach — this only makes ordinary
 // interactions faithful for pointer-driven UIs (Radix, headless menus) that a
 // bare el.click() silently misses.
-// onEl (force): dispatch on the element itself at its centre, bypassing any
-// overlay; otherwise hit the topmost element at the verified point like a real cursor.
-const pointerPreamble = (sel, idx, onEl) => `
+// onEl (force): dispatch on the element itself at its centre (or at pos),
+// bypassing any overlay; otherwise hit the topmost element at the verified point
+// like a real cursor. pos: an explicit point (see W.hitPoint); the probe verified
+// that same point, and it is re-verified here.
+// ptr(type, buttons, button) / mse(type, buttons, detail, button): button defaults
+// to 0 (primary).
+const pointerPreamble = (sel, idx, onEl, pos = null) => `
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
   if (!el) return 'gone';
-  window.__wvd.scrollIntoViewIfNeeded(el);
+  const pos = ${posArg(pos)};
+  window.__wvd.scrollIntoViewIfNeeded(el, pos);
   ${onEl
     ? `const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const cx = r.left + (pos ? pos.x : r.width / 2), cy = r.top + (pos ? pos.y : r.height / 2);
   const target = el;`
-    : `const hp = window.__wvd.hitPoint(el);
+    : `const hp = window.__wvd.hitPoint(el, pos);
   if (!hp) return 'not-hittable';
   const cx = hp.x, cy = hp.y, target = hp.top;`}
   const PE = window.PointerEvent;
-  const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, view: window };
-  const ptr = (type, buttons) => { if (PE) target.dispatchEvent(new PE(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons }, common))); };
-  const mse = (type, buttons, detail) => target.dispatchEvent(new MouseEvent(type, Object.assign({ buttons, detail }, common)));`;
-const clickCode = (sel, idx, onEl) => `(() => {${pointerPreamble(sel, idx, onEl)}
+  const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, view: window };
+  const ptr = (type, buttons, button) => { if (PE) target.dispatchEvent(new PE(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, common, { buttons, button: button || 0 }))); };
+  const mse = (type, buttons, detail, button) => target.dispatchEvent(new MouseEvent(type, Object.assign({}, common, { buttons, detail, button: button || 0 })));`;
+const clickCode = (sel, idx, onEl, pos = null) => `(() => {${pointerPreamble(sel, idx, onEl, pos)}
   ptr('pointerover', 0); ptr('pointerenter', 0); mse('mouseover', 0); mse('mousemove', 0);
   ptr('pointerdown', 1); mse('mousedown', 1);
   ptr('pointerup', 0); mse('mouseup', 0);
   mse('click', 0);
+  return 'ok';
+})()`;
+// Right click: the secondary button (button 2, buttons mask 2) goes down and up,
+// then a DOM contextmenu event; no click (browsers fire none for it). Platforms
+// order contextmenu differently (macOS on press, Windows on release); this uses
+// the release order. A page's own contextmenu handler runs; the native WebView
+// context menu does not open (synthetic events never reach the OS).
+const contextClickCode = (sel, idx, onEl, pos = null) => `(() => {${pointerPreamble(sel, idx, onEl, pos)}
+  ptr('pointerover', 0); ptr('pointerenter', 0); mse('mouseover', 0); mse('mousemove', 0);
+  ptr('pointerdown', 2, 2); mse('mousedown', 2, 1, 2);
+  ptr('pointerup', 0, 2); mse('mouseup', 0, 1, 2);
+  mse('contextmenu', 0, 1, 2);
   return 'ok';
 })()`;
 const fillCode = (sel, val, idx) => `(() => {
@@ -512,7 +544,7 @@ const hoverCode = (sel, idx, onEl) => `(() => {${pointerPreamble(sel, idx, onEl)
 })()`;
 // Double click: the full single-click sequence twice, then a dblclick (detail tracks
 // the click ordinal, as a real device reports). Mirrors clickCode's overlay handling.
-const dblclickCode = (sel, idx, onEl) => `(() => {${pointerPreamble(sel, idx, onEl)}
+const dblclickCode = (sel, idx, onEl, pos = null) => `(() => {${pointerPreamble(sel, idx, onEl, pos)}
   ptr('pointerover', 0); mse('mouseover', 0); mse('mousemove', 0);
   for (let i = 1; i <= 2; i++) { ptr('pointerdown', 1); mse('mousedown', 1, i); ptr('pointerup', 0); mse('mouseup', 0, i); mse('click', 0, i); }
   mse('dblclick', 0, 2);
@@ -1311,7 +1343,7 @@ export class Locator {
         the viewport if needed (pointer actions hit-test viewport coordinates).
         @internal */
     async _probe(opts) {
-        const r = await this.page.session.evalWvd(probeCode(this.selector, this.index, !!opts?.scroll), opts);
+        const r = await this.page.session.evalWvd(probeCode(this.selector, this.index, !!opts?.scroll, opts?.position ?? null), opts);
         const p = typeof r === 'string' ? JSON.parse(r) : r;
         if (!p || typeof p !== 'object' || typeof p.n !== 'number')
             throw new Error(`locator(${JSON.stringify(this.selector)}): malformed probe reply ${safeJson(r)}`);
@@ -1328,7 +1360,7 @@ export class Locator {
     // hit-test would otherwise see as occluded.
     // Probes scroll the target into view first (Playwright-style): the hit-test is
     // viewport-relative, so an off-screen control would otherwise never pass.
-    _waitStable({ needEnabled = true, force, timeout, what }) {
+    _waitStable({ needEnabled = true, force, timeout, what, position = null }) {
         let prevBox = null;
         return this._waitUntil((p) => {
             if (force)
@@ -1338,15 +1370,16 @@ export class Locator {
             const stable = box && prevBox && box.x === prevBox.x && box.y === prevBox.y && box.w === prevBox.w && box.h === prevBox.h;
             prevBox = box;
             return !!(ok && stable);
-        }, timeout, what, { scroll: true });
+        }, timeout, what, { scroll: true, position });
     }
-    // Wait until actionable, then dispatch. The dispatch re-checks the hit point; if
-    // the target stopped being hittable in between (a re-render, an overlay), it
-    // reports 'not-hittable' and the wait starts over until the timeout.
-    async _pointerAction(what, code, { needEnabled = true, force, timeout }) {
+    // Wait until actionable, then dispatch. The dispatch re-checks the hit point (the
+    // explicit `position`, when given); if the target stopped being hittable in
+    // between (a re-render, an overlay), it reports 'not-hittable' and the wait
+    // starts over until the timeout.
+    async _pointerAction(what, code, { needEnabled = true, force, timeout, position = null }) {
         const deadline = Date.now() + (timeout ?? this.page.defaultTimeout);
         for (;;) {
-            await this._waitStable({ needEnabled, force, timeout: Math.max(deadline - Date.now(), 0), what });
+            await this._waitStable({ needEnabled, force, timeout: Math.max(deadline - Date.now(), 0), what, position });
             const r = await this.page.session.evalWvd(code(!!force));
             if (r === 'ok')
                 return;
@@ -1354,9 +1387,20 @@ export class Locator {
                 throw new Error(`${what} failed on ${JSON.stringify(this.selector)}: ${r}`);
         }
     }
-    async click({ timeout, force } = {}) {
-        this.page.log(`click ${this.selector}${this.index != null ? `[${this.index}]` : ''}${force ? ' (force)' : ''}`);
-        await this._pointerAction('click', (onEl) => clickCode(this.selector, this.index, onEl), { force, timeout });
+    /** Click the element: pointer + mouse events at a point the hit-test reached
+        (see Position for `position`). `button: 'right'` dispatches pointerdown,
+        mousedown, pointerup, mouseup and contextmenu with button 2 — the page's
+        own contextmenu handlers run; native menus are out of reach (isTrusted is
+        false and nothing goes through the OS). */
+    async click({ timeout, force, button = 'left', position } = {}) {
+        if (button !== 'left' && button !== 'right')
+            throw new TypeError(`click: button must be 'left' or 'right', got ${safeJson(button)}`);
+        const pos = checkPosition('click', position);
+        const what = button === 'right' ? 'click:right' : 'click';
+        this.page.log(`${what} ${this.selector}${this.index != null ? `[${this.index}]` : ''}${pos ? ` at ${pos.x},${pos.y}` : ''}${force ? ' (force)' : ''}`);
+        await this._pointerAction(what, (onEl) => (button === 'right'
+            ? contextClickCode(this.selector, this.index, onEl, pos)
+            : clickCode(this.selector, this.index, onEl, pos)), { force, timeout, position: pos });
     }
     // enter: after setting the value, press Enter + blur so inputs that commit on
     // keydown/blur (not on every change) actually persist.
@@ -1376,10 +1420,12 @@ export class Locator {
         this.page.log(`hover ${this.selector}${force ? ' (force)' : ''}`);
         await this._pointerAction('hover', (onEl) => hoverCode(this.selector, this.index, onEl), { needEnabled: false, force, timeout });
     }
-    /** Double click (full single-click sequence twice + dblclick). */
-    async dblclick({ timeout, force } = {}) {
-        this.page.log(`dblclick ${this.selector}${force ? ' (force)' : ''}`);
-        await this._pointerAction('dblclick', (onEl) => dblclickCode(this.selector, this.index, onEl), { force, timeout });
+    /** Double click (full single-click sequence twice + dblclick), optionally at
+        `position` (see Position). */
+    async dblclick({ timeout, force, position } = {}) {
+        const pos = checkPosition('dblclick', position);
+        this.page.log(`dblclick ${this.selector}${pos ? ` at ${pos.x},${pos.y}` : ''}${force ? ' (force)' : ''}`);
+        await this._pointerAction('dblclick', (onEl) => dblclickCode(this.selector, this.index, onEl, pos), { force, timeout, position: pos });
     }
     /** Type char-by-char (per-key events) — for inputs that react to keydown, not
         just value changes. Use fill() for a one-shot set; type() for keystroke fidelity. */
@@ -1499,7 +1545,7 @@ export class Locator {
         Each probe gets the time left (floored at PROBE_FLOOR_MS) as its request
         timeout, so a stalled host cannot stretch the wait past `timeout`.
         @internal */
-    async _waitUntil(pred, timeout, what, { scroll = false } = {}) {
+    async _waitUntil(pred, timeout, what, { scroll = false, position = null } = {}) {
         const ms = timeout ?? this.page.defaultTimeout;
         const deadline = Date.now() + ms;
         const notReady = (last, cause) => new Error(`locator(${JSON.stringify(this.selector)}) not ready for "${what}" within ${ms}ms `
@@ -1507,7 +1553,7 @@ export class Locator {
         let last = null;
         for (;;) {
             try {
-                last = await this._probe({ timeoutMs: Math.max(deadline - Date.now(), PROBE_FLOOR_MS), scroll });
+                last = await this._probe({ timeoutMs: Math.max(deadline - Date.now(), PROBE_FLOOR_MS), scroll, position });
             }
             catch (e) {
                 // A probe that ran out the clock is the locator's timeout, not a transport bug.
@@ -1523,6 +1569,14 @@ export class Locator {
             await sleep(Math.min(this.page.interval, left));
         }
     }
+}
+/** Validate an action `position`; null when none was given. */
+function checkPosition(what, pos) {
+    if (pos === undefined)
+        return null;
+    if (!pos || typeof pos !== 'object' || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || pos.x < 0 || pos.y < 0)
+        throw new TypeError(`${what}: position must be { x, y } with finite, non-negative CSS px, got ${safeJson(pos)}`);
+    return { x: pos.x, y: pos.y };
 }
 const safeJson = (v) => { try {
     return JSON.stringify(v);
