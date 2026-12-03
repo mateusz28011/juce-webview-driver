@@ -70,7 +70,9 @@ was reused; or the record has an `instanceId` and the `hello` reports another or
 none (`port N is served by another bridge instance`) — in the same process, the
 selected bridge stopped and another took its port (another editor, perhaps without
 a token, so it accepted the stale one). A record from a host older than
-`instanceId` has none, and then the pid check is all there is. Without `instance`, `connect()` checks none of these, as before. Any
+`instanceId` has none, and then the pid check is all there is; a record whose
+`instanceId` is present but empty or not a string is refused (`TypeError`), and
+`waitForInstance` never selects one. Without `instance`, `connect()` checks none of these, as before. Any
 failure, `activateHost` included, closes the socket before rejecting.
 
 ### `activateApp(name)`
@@ -252,7 +254,8 @@ op when advertised (one request), else client-side slices of `chunk` UTF-16 unit
 no request is sent once it is spent, and the read rejects with `bridge request
 timeout`. The fallback buffer is freed without waiting for the reply, and the page
 drops one nobody reads for its lease (a client that disconnected mid-read):
-`timeoutMs` plus 5 s, at least 10 s.
+`timeoutMs` plus 5 s, or without `timeoutMs` the 15 s per-request timeout plus
+5 s, so a slow slice reply never finds the buffer gone.
 
 ```js
 const state = JSON.parse(await page.readBig('JSON.stringify(window.store)'));
@@ -378,8 +381,11 @@ enabled (not for `hover`), hit-testable, and its box held still across two polls
   scrollport is mapped through its composed transform (`getBoxQuads` where the
   browser has it, else the computed transforms of it and its ancestors), so a
   mirrored (`scaleX(-1)`), rotated or skewed container clips on the side it is
-  drawn on, and a point must lie inside its quad. Perspective and 3D transforms
-  are projected flat.
+  drawn on, and a point must lie inside its quad. A `getBoxQuads` quad counts
+  only when it spans the whole bounding rect (a first fragment does not), and a
+  transform on an ancestor without a transformable box (`display: contents`,
+  inline non-replaced) is skipped. Perspective and 3D transforms are projected
+  flat.
 - **Scrolling.** A clipped target is scrolled into view first (`nearest`, then
   `center`, with `behavior: 'instant'` so a smooth-scrolling container has
   arrived before the re-check). A target that is already hittable, even partly
@@ -549,6 +555,9 @@ and `token` belong together.
 live instance, else the legacy `~/.juce_webview_driver.json`, else `{}`.
 `Discovery` fields: `port?`, `token?`, `pid?`, `processName?`, `startedAt?`,
 `label?`, `instanceId?` (random per bridge start; absent on older hosts).
+`validInstanceId(v): boolean` — whether a record's `instanceId` is usable: absent,
+or a non-empty string. `waitForInstance` and `connect({ instance })` refuse any
+other value.
 
 ### `DEFAULT_PORT`
 

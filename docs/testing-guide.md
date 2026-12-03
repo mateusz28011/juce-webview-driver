@@ -46,9 +46,16 @@ hit-test only the part its scroll containers show (their padding boxes, along th
 containing-block chain, so fixed and absolute elements are judged by the
 containers that actually clip them), and dispatch at the point that hit-test
 reached. When a re-render or an overlay takes that point away before the
-dispatch, the action waits and retries. A scroll container that is mirrored
-(`scaleX(-1)`) or rotated is not mapped correctly yet ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)). Two things
-remain yours:
+dispatch, the action waits and retries. A scroll container that a 2D transform
+mirrors (`scaleX(-1)`), rotates or skews clips on the side it is drawn on: the hit
+point must lie inside its scrollport as drawn, and a target outside that quad,
+even one inside the container's bounding box, is scrolled in first. The limits:
+perspective and other 3D transforms are flattened, a transform on a box-less
+ancestor (`display: contents`, an inline wrapper) is ignored as the browser
+ignores it, and without `getBoxQuads` (WebKit and Chromium have none) the mapping
+is composed from computed styles. These cases are pinned by the helper bundle's
+tests against a scripted DOM; check an unusual layout in your own live test. Two
+things remain yours:
 
 - `fill`, `type`, `press` and the read-only probes do not scroll. A value the
   user could only reach by scrolling is still set; scroll first

@@ -24,7 +24,9 @@ commit comparisons are available from the linked GitHub Releases.
   `connect({ instance })` require it to match the record's, so a later bridge of
   the same process on the same port (another editor, possibly running without a
   token) is no longer taken for the selected one. Records from hosts older than
-  `instanceId` get the pid check only, as before.
+  `instanceId` (no such field) get the pid check only, as before; a record whose
+  `instanceId` is empty or not a string is never selected, and
+  `connect({ instance })` rejects it.
 - `page.activate()` and `connect({ activateHost: true })` bring the host to the
   front by that pid on macOS, so the right copy of an app that runs twice is
   raised. `$WEBVIEW_DRIVER_OSASCRIPT` swaps the `osascript` binary it runs, for
@@ -48,10 +50,13 @@ commit comparisons are available from the linked GitHub Releases.
   plugin. Both ship in the npm package.
 - `examples/node-test`: a `node:test` live run that fails when a required run
   executed no test. It counts leaf cases that ran, takes pass or fail from the
-  `node:test` run summary, and has a `--timeout` that also stops its workers:
-  SIGTERM, then SIGKILL after `LIVE_KILL_GRACE_MS` (default 5 s), with their
-  exit verified. On a Node release without a run summary it uses the
-  failures it saw.
+  `node:test` run summary, and has a `--timeout` that also stops its workers.
+  The files run in a supervised child whose process group the workers join; on
+  timeout or a signal to the runner the group gets SIGTERM, then SIGKILL after
+  `LIVE_KILL_GRACE_MS` (default 5 s), and the run fails unless it empties (on
+  Windows, `taskkill /T /F`). The shutdown needs no process listing and does
+  not wait for the test stream. On a Node release without a run summary it
+  uses the failures it saw.
 - Pointer actions start over within their timeout when the element was replaced
   between the actionability check and the dispatch, as they already did for a
   covered hit point.
@@ -63,14 +68,19 @@ commit comparisons are available from the linked GitHub Releases.
   locate its interactive ancestor, or pass `force: true`.
 - `readBig({ timeoutMs })` now bounds the whole read, every slice and helper
   re-injection included, and the chunked fallback buffer has a lease, so a
-  client that disconnects mid-read does not leave it in the page.
+  client that disconnects mid-read does not leave it in the page. The lease is
+  `timeoutMs` plus 5 s, or the 15 s request timeout plus 5 s without one.
 
 ### Fixed
 
-- Scroll containers under mirrored (`scaleX(-1)`), rotated or skewed transforms
-  clip on the side they are drawn on: their scrollport is mapped through the
-  composed transform, and the hit point must lie inside it. A positioned reveal
-  scrolls such a container in its own direction.
+- Scroll containers under mirrored (`scaleX(-1)`), rotated or skewed 2D
+  transforms clip on the side they are drawn on: their scrollport is mapped
+  through the composed transform, and the hit point must lie inside it. A
+  target outside that quad but inside its bounding box is scrolled in, and a
+  positioned reveal scrolls such a container in its own direction. A
+  `getBoxQuads` quad is used only when it spans the whole box, and transforms
+  on box-less ancestors (`display: contents`, inline wrappers) are skipped.
+  Perspective and 3D transforms are flattened.
 - A pointer action no longer scrolls containers for a target that is already
   hittable though partly clipped, no longer scrolls the window for a fixed
   target, and undoes a window scroll that did not move a stuck sticky target.

@@ -41,6 +41,7 @@ npm test                                        # JS suites (node:test, zero dep
 npm ci --ignore-scripts && npm run build        # maintainer: compile strict TypeScript + declarations
 npm run test:types                              # consumer-facing TypeScript API fixture
 cmake -S tests -B build/test                    # C++ suite; -DWVD_JUCE_DIR=<path> reuses a local JUCE
+                                                # (Linux: needs a decimal-comma locale, e.g. sudo locale-gen de_DE.UTF-8)
 cmake --build build/test && ctest --test-dir build/test --output-on-failure
 npm run release [patch|minor|major|X.Y.Z]       # recovery/local; normal releases use manual release.yml
 ```
