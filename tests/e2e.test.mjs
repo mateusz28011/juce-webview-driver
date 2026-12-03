@@ -2013,9 +2013,11 @@ test('fetchResource page code, run against a stub fetch: text, json, bytes and a
 // here, but each one moves the client's clock (Date.now) forward, so a budget is
 // used up by successive replies without any request timing out on its own.
 async function withSkewedClock(fn) {
+  // Frozen apart from the skew: real elapsed time on a slow runner must not use up the budget.
   const realNow = Date.now;
+  const base = realNow();
   const clock = { skew: 0 };
-  Date.now = () => realNow() + clock.skew;
+  Date.now = () => base + clock.skew;
   try { return await fn(clock); } finally { Date.now = realNow; }
 }
 
