@@ -136,22 +136,29 @@ const isPid = (v: unknown): v is number => typeof v === 'number' && Number.isInt
 const wellFormed = (r: InstanceRecord): boolean =>
   isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string');
 
-/** How long one confirmation round-trip may take, in ms. Loopback answers in
- *  well under that; a listener that never answers is not the instance. */
+/** How long one confirmation round-trip may take, in ms: at most PROBE_TIMEOUT_MS,
+ *  and no longer than the wait has left, but at least PROBE_MIN_MS so a check
+ *  with `timeout: 0` can still be answered. Loopback answers in well under that;
+ *  a listener that never answers is not the instance. */
 const PROBE_TIMEOUT_MS = 1000;
+const PROBE_MIN_MS = 100;
 
 /** Confirm a record against the bridge listening on its port: authenticate with
  *  the record's token (when it has one) and require the `hello` reply to report
  *  the record's pid. Resolves false on any failure: refused connection, rejected
- *  token, a host too old to report its pid, or another process on the port. */
-function probeInstance(r: InstanceRecord, host = '127.0.0.1', timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
+ *  token, a host too old to report its pid, or another process on the port.
+ *  An abort ends it at once, closing its socket. */
+function probeInstance(r: InstanceRecord, timeoutMs: number, signal?: AbortSignal, host = '127.0.0.1'): Promise<boolean> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
     const sock = net.connect({ host, port: r.port });
     let done = false;
     const finish = (ok: boolean) => {
       if (done) return;
-      done = true; clearTimeout(timer); sock.destroy(); resolve(ok);
+      done = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); sock.destroy(); resolve(ok);
     };
+    const onAbort = () => finish(false);
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => finish(false), timeoutMs);
     sock.on('error', () => finish(false));
     sock.on('close', () => finish(false));
@@ -216,13 +223,19 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
     signal?.throwIfAborted();
     const all = listInstances();
     const candidates = all.filter((r) => wellFormed(r) && match(r));
+    // Each probe gets what is left of the wait (see PROBE_MIN_MS) and stops on abort.
+    const budget = () => Math.min(PROBE_TIMEOUT_MS, Math.max(PROBE_MIN_MS, deadline - Date.now()));
     let hits: InstanceRecord[];
     if (explicit) {
-      const ok = await Promise.all(candidates.map((r) => probeInstance(r)));
+      const ok = await Promise.all(candidates.map((r) => probeInstance(r, budget(), signal)));
       hits = candidates.filter((_r, i) => ok[i]);
     } else {
       hits = [];
-      for (const r of candidates) if (await probeInstance(r)) { hits.push(r); break; }
+      for (const r of candidates) {
+        if (signal?.aborted) break;
+        if (await probeInstance(r, budget(), signal)) { hits.push(r); break; }
+        if (Date.now() >= deadline) break; // the wait is spent: probe no further candidates
+      }
     }
     signal?.throwIfAborted();
     if (hits.length === 1) return hits[0];
