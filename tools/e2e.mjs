@@ -332,6 +332,10 @@ export const PAGE_HELPERS = `(() => {
       if (cs.position === 'absolute') mode = 'abs';
       else if (cs.position === 'fixed') mode = 'fixed';
     }
+    // The walk stops at a body whose overflow belongs to the viewport, or at the
+    // root: neither clips here, but either can still be the containing block of
+    // a fixed box (a transform on it), which then scrolls with the document.
+    for (; mode === 'fixed' && p; p = p === de ? null : flatParent(p)) if (fixedContainer(getComputedStyle(p))) mode = 'flow';
     // Still fixed at the root: the viewport is its containing block, so
     // scrolling the window does not move it.
     out.fixed = mode === 'fixed';

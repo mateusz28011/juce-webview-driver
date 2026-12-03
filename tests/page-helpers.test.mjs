@@ -788,3 +788,36 @@ test('getBoxQuads is used only when its quad spans the whole bounding rect', () 
       : 'a fragment quad is ignored: the unmirrored fallback applies');
   }
 });
+
+test('revealAt scrolls the window for a fixed target whose containing block is a transformed <html> or <body>', () => {
+  // A transform on the root or the body makes it the fixed box's containing
+  // block: the box then scrolls with the document, so scrolling the window
+  // reveals it. Without such a transform the viewport is the containing block
+  // and the window is left alone.
+  for (const where of ['html', 'body', null]) {
+    let scrollY = 0;
+    const scrolls = [];
+    const windowProps = { scrollX: 0, get scrollY() { return scrollY; },
+      scrollBy: (o) => { scrolls.push(o.top); scrollY += o.top; },
+      scrollTo: (x, y) => { scrolls.push(['to', y]); scrollY = y; } };
+    const html = el({ tag: 'HTML', rect: { x: 0, y: 0, w: 800, h: 2000 }, style: where === 'html' ? { transform: 'matrix(1, 0, 0, 1, 0, 0)' } : {} });
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 2000 }, parentNode: html,
+      style: where === 'body' ? { transform: 'translateZ(0)' } : {} });
+    const r = { x: 10, y: 700, w: 50, h: 20 };
+    const fixed = el({ tag: 'BUTTON', rect: r, parentNode: body, style: { position: 'fixed' } });
+    // A fixed box in a transformed root moves with the document; one in the
+    // viewport does not.
+    fixed.getBoundingClientRect = () => {
+      const y = where ? r.y - scrollY : r.y;
+      return { x: r.x, y, width: r.w, height: r.h, left: r.x, top: y };
+    };
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps, body, documentElement: html,
+      elementFromPoint: (x, y) => { const b = fixed.getBoundingClientRect(); return inRect({ x: b.x, y: b.y, w: b.width, h: b.height }, x, y) ? fixed : body; } });
+    assert.equal(W.hitAt(fixed, { x: 5, y: 5 }), null, `${where}: clipped by the viewport before`);
+    assert.equal(W.revealAt(fixed, { x: 5, y: 5 }), true);
+    if (where) {
+      assert.ok(scrolls.length > 0 && scrollY > 0, `${where}: the window was scrolled (${JSON.stringify(scrolls)})`);
+      assert.ok(W.hitAt(fixed, { x: 5, y: 5 }), `${where}: the point is actionable after the reveal`);
+    } else assert.deepEqual(scrolls, [], 'untransformed: the viewport is the containing block, the window is not scrolled');
+  }
+});
