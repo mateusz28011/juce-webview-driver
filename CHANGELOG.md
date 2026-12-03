@@ -98,8 +98,12 @@ commit comparisons are available from the linked GitHub Releases.
   is busy for longer than 10 s between polls or the expression blocks
   synchronously; a lost slot reports `slot lost: page reloaded, or not polled
   within the lease`.
-- `page.activate()` and `connect({ activateHost: true })` are a no-op off macOS
-  even when the host does not report its pid.
+- `page.activate()` and `connect({ activateHost: true })` no longer fail
+  against a host whose module is older than this client (0.8.x reports no pid
+  in `hello`): activation is skipped with a process warning
+  (`WVD_HOST_PID_UNKNOWN`) and `connect()` succeeds. `connect({ instance })`
+  and `waitForInstance` still cannot confirm such a host, and now say that its
+  module is older and must be upgraded.
 - `startedAt` in the discovery record uses a `.` before the milliseconds under
   a decimal-comma C locale, and `startedAfter` accepts records from modules
   that wrote a comma.
@@ -119,9 +123,8 @@ commit comparisons are available from the linked GitHub Releases.
   the element, a descendant or an ancestor under a probed point counts as hit
   (a `pointer-events: none` target is hit through its parent). If the target
   stops being hittable between the check and the dispatch, the action waits
-  and retries;
-  `force` still dispatches on the element directly. Read-only calls never
-  scroll.
+  and retries; `force` still dispatches on the element directly. Read-only
+  calls never scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the
   request times out: the host omits `result` from the reply, so
   `page.evaluate` resolves to `undefined` on macOS and Linux. On Windows,

@@ -1145,8 +1145,9 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
             if (typeof selected.pid !== 'number')
                 throw new Error(`the selected instance record has no pid, so port ${resolvedPort} cannot be confirmed as that instance`);
             if (caps?.pid === undefined)
-                throw new Error(`the bridge on port ${resolvedPort} does not report its pid (its juce_webview_driver module predates it), `
-                    + 'so it cannot be confirmed as the selected instance; update the module or connect by port');
+                throw new Error(`the bridge on port ${resolvedPort} runs juce_webview_driver module ${caps?.moduleVersion ?? 'of unknown version'}, `
+                    + 'which is older than this client: its hello reports no pid, so it cannot be confirmed as the selected instance. '
+                    + 'Upgrade the module in the host, or connect by port');
             if (caps.pid !== selected.pid)
                 throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
                     + '(the instance exited and its port was reused); select the instance again');
@@ -1662,15 +1663,21 @@ export class Page {
         an app running, the one this page drives is the one raised (activateApp(name)
         cannot tell them apart). macOS only: resolves false on other platforms
         (before any pid check), and when the app could not be activated. On macOS,
-        throws when the host does not report its pid (a module older than this feature). connect({ activateHost: true })
-        calls it right after the handshake. */
+        a host whose module is older than this feature reports no pid: then nothing
+        is activated, it resolves false and emits a process warning
+        (`WVD_HOST_PID_UNKNOWN`), so connect({ activateHost: true }), which calls it
+        right after the handshake, still connects. */
     async activate() {
         if (process.platform !== 'darwin')
             return false; // a documented no-op elsewhere
         const pid = this.caps?.pid;
-        if (typeof pid !== 'number')
-            throw new Error('page.activate() needs the host pid from the hello handshake, which this host does not report '
-                + '(its juce_webview_driver module predates it); use activateApp(name) or update the module');
+        if (typeof pid !== 'number') {
+            const msg = `page.activate(): the host's juce_webview_driver module (${this.caps?.moduleVersion ?? 'version not reported'}) `
+                + 'reports no pid in its hello reply, so activation is skipped. Upgrade the module in the host, or call activateApp(name)';
+            this.log(msg);
+            process.emitWarning(msg, { code: 'WVD_HOST_PID_UNKNOWN' });
+            return false;
+        }
         this.log(`activate pid ${pid}`);
         return activatePid(pid);
     }

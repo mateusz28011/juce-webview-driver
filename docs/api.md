@@ -62,9 +62,10 @@ Errors: the socket cannot connect (`ECONNREFUSED`); the host speaks a newer
 protocol major; the host lacks the `eval` op. With `instance`, also: no instance
 matches or several match an explicit selector
 ([`InstanceSelectionError`](#instanceselectionerror)); the bridge refuses the
-record's token (`port N rejected the instance's token`); the record has no pid or
-the host does not report one in `hello` (`does not report its pid`), so it cannot
-be confirmed; or the `hello` pid differs from the record's (`port N is served by
+record's token (`port N rejected the instance's token`); the record has no pid, or
+the host's module is older than the client and reports no pid in `hello` (`runs
+juce_webview_driver module 0.8.1, which is older than this client … Upgrade the
+module in the host`), so it cannot be confirmed; or the `hello` pid differs from the record's (`port N is served by
 pid A, not the selected instance's pid B`) — the record's host exited and its port
 was reused; or the record has an `instanceId` and the `hello` reports another or
 none (`port N is served by another bridge instance`) — in the same process, the
@@ -319,8 +320,10 @@ const [res] = await Promise.all([page.waitForResponse('/api/save'), page.getByTe
 `activate(): Promise<boolean>` — bring **this** host to the front by the process
 id it reported in its authenticated `hello` (macOS, an Apple event to that process).
 Resolves `false` on other platforms (a no-op, before any pid check) or when
-activation failed. On macOS, throws when the host does not report its pid (a
-module older than the feature). Use it, or
+activation failed. A host whose module is older than the feature reports no pid:
+then nothing is activated, it resolves `false` and emits a process warning
+(`WVD_HOST_PID_UNKNOWN`, naming the module version), so `connect({ activateHost:
+true })` still connects; use `activateApp(name)` for such a host. Use it, or
 `connect({ activateHost: true })`, instead of `activateApp(name)` when several
 copies of an app run. It runs `osascript -l JavaScript -e "Application(<pid>).activate(); 'ok'"`;
 `$WEBVIEW_DRIVER_OSASCRIPT` names another binary to run in its place, so a test
@@ -504,7 +507,9 @@ What one actionability probe returns (and what locator assertions resolve with):
   `INSTANCE_AMBIGUOUS`, listing them (`2 running instances match {…}: port …, pid …`).
   An empty selector resolves to the lowest confirmed port.
 - Rejects with code `INSTANCE_NOT_FOUND` on timeout (`no running instance matches
-  {…} within <ms>ms; registered …`); with `TypeError` on an unknown selector key, an
+  {…} within <ms>ms; registered …`, plus a line for each port whose host module
+  is too old to report its pid: `port N runs juce_webview_driver module 0.8.1,
+  which is older than this client … Upgrade the module in that host`); with `TypeError` on an unknown selector key, an
   invalid time, a `timeout` that is not a finite number `>= 0` or an `interval`
   that is not a finite number `> 0`; and with the signal's reason when `signal` aborts.
 - A confirmation round-trip gets what is left of `timeout` (at least 100 ms, at
