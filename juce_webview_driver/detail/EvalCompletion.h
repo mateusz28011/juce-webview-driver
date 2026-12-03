@@ -829,6 +829,71 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
     return KeepUndefined { std::move (q), std::move (nonce) };
 }
 
+/** Posts `f` to the message thread; false if JUCE refused (then `f` is gone). */
+using PostFn = std::function<bool (std::function<void()> f)>;
+
+inline bool postToMessageThread (std::function<void()> f)
+{
+    return juce::MessageManager::callAsync (std::move (f));
+}
+
+/** Retired evaluators waiting for the message thread, which settles what they
+    owe and destroys them (releaseRetiredEvaluators). Never destroyed itself, so
+    no exit-time destructor lets go of one on another thread. */
+struct RetiredEvaluators
+{
+    std::mutex mutex;
+    std::vector<WebViewDriver::EvalFn> held;
+
+    static RetiredEvaluators& get()
+    {
+        static auto* r = new RetiredEvaluators();
+        return *r;
+    }
+};
+
+/** Message thread: fails what the retired evaluators held for it still owe and
+    lets go of them, here. */
+inline void releaseRetiredEvaluators()
+{
+    std::vector<WebViewDriver::EvalFn> retired;
+    {
+        auto& r = RetiredEvaluators::get();
+        std::lock_guard<std::mutex> lk (r.mutex);
+        retired.swap (r.held);
+    }
+    for (auto& fn : retired)
+        if (auto* k = fn.target<KeepUndefined>())
+            k->queue->live(); // cancels: an answer may evaluate again, so no lock is held
+    retired.clear();
+}
+
+/** An evaluator that was replaced or stopped: keepUndefined()'s is retired before
+    this returns, on any thread, so a late answer dispatches nothing (no eval_big
+    chunk read or cleanup through it) and no request reaches its WebView. It is
+    then held for the message thread, where what it still owes fails with `why`
+    and it is destroyed: at once on the message thread, else through a posted
+    release. If JUCE refuses the post (a quit is under way), it stays held until
+    the message thread next retires an evaluator (the bridge's stop() there) or
+    runs a release posted later; it is never settled or destroyed on another
+    thread, where an eval_big cleanup it owes would reach the replacement
+    WebView. Any other evaluator is let go of here, as before. */
+inline void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why, const PostFn& post = postToMessageThread)
+{
+    auto* k = old != nullptr ? old.target<KeepUndefined>() : nullptr;
+    if (k != nullptr)
+    {
+        k->retire (why);
+        auto& r = RetiredEvaluators::get();
+        std::lock_guard<std::mutex> lk (r.mutex);
+        r.held.push_back (std::move (old));
+    }
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        releaseRetiredEvaluators();
+    else if (k != nullptr)
+        post ([] { releaseRetiredEvaluators(); });
+}
+
 } // namespace webview_driver::detail
 
 #endif // WEBVIEW_DRIVER_ENABLED
