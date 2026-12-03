@@ -344,6 +344,17 @@ juce::String generateSessionToken()
     return juce::String::toHexString (bytes, (int) sizeof (bytes), 0);
 }
 
+// ISO-8601 with milliseconds, like Time::toISO8601 (true) but independent of the
+// C locale: that one formats the seconds with %f, which writes "52,995" under a
+// decimal-comma LC_NUMERIC (a host may set one). Integers only here.
+juce::String isoTimestamp (const juce::Time& t)
+{
+    return juce::String::formatted ("%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+                                    t.getYear(), t.getMonth() + 1, t.getDayOfMonth(),
+                                    t.getHours(), t.getMinutes(), t.getSeconds(), t.getMilliseconds())
+         + t.getUTCOffsetString (true);
+}
+
 // Writes `text` to `target` so it is owner-only (0600) from the first byte: a temp
 // sibling is created with O_CREAT|O_EXCL at mode 0600, filled, then atomically
 // renamed over the target — no window where the token sits in a 0644 file.
@@ -787,11 +798,15 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     juce::File   instanceFile;   // per-port file in <dir>/.juce_webview_driver.d so several hosts don't collide
     juce::String startedAt;      // ISO-8601, captured at start(); part of the discovery record
     juce::String instanceLabel;  // optional embedder-supplied label to disambiguate instances
+    juce::String instanceId;     // random per start(): tells two bridges apart on one port and pid
 
     // The {port,token,...} record published for discovery. Beyond the port/token a
     // client needs to connect, it carries identity so a user (or a client's instance
     // list) can tell several copies of the same plugin apart. `pid`/`processName`/
     // `startedAt` are module-derived; `label` is whatever the embedder set.
+    // `instanceId` is random per start(), so a later bridge that reuses the port
+    // in the same process (another editor) never passes for this one, even
+    // without a token.
     juce::DynamicObject::Ptr makeDiscoveryRecord() const
     {
         juce::DynamicObject::Ptr d (new juce::DynamicObject());
@@ -801,6 +816,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         d->setProperty ("processName",
                         juce::File::getSpecialLocation (juce::File::hostApplicationPath).getFileNameWithoutExtension());
         d->setProperty ("startedAt", startedAt);
+        d->setProperty ("instanceId", instanceId);
         if (instanceLabel.isNotEmpty()) d->setProperty ("label", instanceLabel);
         return d;
     }
@@ -813,7 +829,8 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
             return;
         const auto v = juce::JSON::parse (f.loadFileAsString());
         if ((int) v.getProperty ("port", 0) == port
-            && v.getProperty ("token", juce::var()).toString() == token)
+            && v.getProperty ("token", juce::var()).toString() == token
+            && v.getProperty ("instanceId", juce::var()).toString() == instanceId)
             f.deleteFile();
     }
 
@@ -976,6 +993,10 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
         // a record confirms it reached that process, not a later owner of the
         // port, and can target it (e.g. bring it to the front). Additive field.
         r->setProperty ("pid", currentProcessId());
+        // This start()'s random id, as in the discovery record: the pid alone
+        // cannot tell two bridges of one process apart (an editor closed and
+        // another took its port), and an unauthenticated one accepts any token.
+        r->setProperty ("instanceId", instanceId);
 
         const bool streamAvailable = isStreamAvailable();
         juce::Array<juce::var> ops;
@@ -1603,7 +1624,8 @@ int WebViewDriver::start (int preferredPort, juce::File discoveryFileOverride,
     if (impl->running.load()) return impl->port;
 
     const auto token = generateSessionToken();
-    if (token.isEmpty())
+    const auto instanceId = generateSessionToken();
+    if (token.isEmpty() || instanceId.isEmpty())
     {
         DBG ("[webview_driver] refusing to start: no OS random source for the session token");
         return 0;
@@ -1631,7 +1653,8 @@ int WebViewDriver::start (int preferredPort, juce::File discoveryFileOverride,
     impl->listener  = std::move (listener);
     impl->port      = port;
     impl->token     = token;
-    impl->startedAt = juce::Time::getCurrentTime().toISO8601 (true);
+    impl->instanceId = instanceId;
+    impl->startedAt = isoTimestamp (juce::Time::getCurrentTime());
     impl->running.store (true);
 
     // Announce {port, token} so clients auto-discover without guessing the port.

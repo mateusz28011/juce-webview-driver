@@ -402,9 +402,9 @@ export declare class Page {
     /** Bring THIS host's window to the foreground, targeting the process id the
         host reported in its authenticated `hello` reply — so with several copies of
         an app running, the one this page drives is the one raised (activateApp(name)
-        cannot tell them apart). macOS only: resolves false on other platforms, and
-        when the app could not be activated. Throws when the host does not report
-        its pid (a module older than this feature). connect({ activateHost: true })
+        cannot tell them apart). macOS only: resolves false on other platforms
+        (before any pid check), and when the app could not be activated. On macOS,
+        throws when the host does not report its pid (a module older than this feature). connect({ activateHost: true })
         calls it right after the handshake. */
     activate(): Promise<boolean>;
     close(): void;
@@ -471,11 +471,13 @@ export declare class Locator {
     waitFor({ state, timeout }?: WaitForOptions): Promise<void>;
     /** Poll the probe until pred(probe) holds, or throw a descriptive timeout.
         Each probe gets the time left (floored at PROBE_FLOOR_MS) as its request
-        timeout, so a stalled host cannot stretch the wait past `timeout`.
+        timeout, so a stalled host cannot stretch the wait past `timeout` (or the
+        shared `deadline` a retrying action passes).
         @internal */
-    _waitUntil(pred: (probe: LocatorProbe) => boolean, timeout: number | undefined, what: string, { scroll, position }?: {
+    _waitUntil(pred: (probe: LocatorProbe) => boolean, timeout: number | undefined, what: string, { scroll, position, deadline: until }?: {
         scroll?: boolean;
         position?: Position | null;
+        deadline?: number;
     }): Promise<LocatorProbe>;
 }
 export interface LocatorAssertionMatchers {

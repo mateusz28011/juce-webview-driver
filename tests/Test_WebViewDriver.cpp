@@ -26,9 +26,12 @@
 #include <juce_events/juce_events.h>
 
 #include <atomic>
+#include <clocale>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <regex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -313,6 +316,86 @@ TEST_CASE ("WebViewDriver publishes an embedder-supplied instance label", "[webv
     REQUIRE ((int) v.getProperty ("pid", 0) > 0);
 
     bridge.stop();
+}
+
+TEST_CASE ("WebViewDriver names each start with a fresh instanceId, in the record and in hello",
+           "[webview_driver][bridge]")
+{
+    // Two editors in one process, one after the other on the same port: pid and
+    // port are equal, so only the per-start instanceId tells the bridges apart.
+    auto disc = tempDisc ("wvd_disc_instance_id.json");
+    juce::String ids[2];
+    int ports[2] {};
+    for (int i = 0; i < 2; ++i)
+    {
+        WebViewDriver bridge;
+        ports[i] = bridge.start (19111, disc);
+        REQUIRE (ports[i] != 0);
+        const auto rec = juce::JSON::parse (disc.loadFileAsString());
+        ids[i] = rec.getProperty ("instanceId", juce::var()).toString();
+        REQUIRE (ids[i].length() == 32);
+
+        auto c = authedClient (ports[i], tokenOf (disc));
+        REQUIRE (sendLine (*c, R"({"id":60,"op":"hello"})"));
+        const auto r = recvReply (*c, 2000);
+        REQUIRE ((bool) r.getProperty ("ok", false));
+        REQUIRE (r.getProperty ("instanceId", juce::var()).toString() == ids[i]);
+        c->close();
+        bridge.stop();
+    }
+    REQUIRE (ports[0] == ports[1]);
+    REQUIRE (ids[0] != ids[1]);
+}
+
+// Restores LC_NUMERIC when it leaves scope, a failed REQUIRE included.
+struct NumericLocaleGuard
+{
+    NumericLocaleGuard()
+    {
+        const char* current = std::setlocale (LC_NUMERIC, nullptr);
+        saved = current != nullptr ? current : "C";
+    }
+    ~NumericLocaleGuard() { std::setlocale (LC_NUMERIC, saved.c_str()); }
+    NumericLocaleGuard (const NumericLocaleGuard&) = delete;
+    NumericLocaleGuard& operator= (const NumericLocaleGuard&) = delete;
+    std::string saved;
+};
+
+// Switch LC_NUMERIC to a locale whose decimal separator is a comma. Returns the
+// name used, or an empty string when none of the candidates is installed.
+static std::string useDecimalCommaLocale()
+{
+    for (const char* name : { "de_DE.UTF-8", "de_DE.utf8", "de_DE", "de_DE.ISO8859-1", "fr_FR.UTF-8", "fr_FR.utf8",
+                              "pl_PL.UTF-8", "pl_PL.utf8", "de-DE", "German_Germany.1252", "German" })
+        if (std::setlocale (LC_NUMERIC, name) != nullptr
+            && std::strcmp (std::localeconv()->decimal_point, ",") == 0)
+            return name;
+    return {};
+}
+
+TEST_CASE ("WebViewDriver formats startedAt with a '.' under a decimal-comma locale", "[webview_driver][bridge]")
+{
+    auto disc = tempDisc ("wvd_disc_locale.json");
+    WebViewDriver bridge;
+    int port = 0;
+    {
+        NumericLocaleGuard guard;
+        const auto name = useDecimalCommaLocale();
+        INFO ("no decimal-comma locale is installed (on Linux: sudo locale-gen de_DE.UTF-8)");
+        REQUIRE_FALSE (name.empty());
+        // The fixture holds: printf-style formatting now writes a comma.
+        char buf[16] {};
+        std::snprintf (buf, sizeof (buf), "%.1f", 1.5);
+        INFO ("locale " << name);
+        REQUIRE (std::string (buf) == "1,5");
+        port = bridge.start (19121, disc);
+    }
+    REQUIRE (port != 0);
+    const auto startedAt = juce::JSON::parse (disc.loadFileAsString()).getProperty ("startedAt", juce::var()).toString();
+    bridge.stop();
+    INFO (startedAt);
+    REQUIRE (std::regex_match (startedAt.toStdString(),
+                               std::regex (R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(Z|[+-]\d{2}:\d{2}))")));
 }
 
 TEST_CASE ("WebViewDriver requires the session token before serving any op", "[webview_driver][bridge]")

@@ -36,7 +36,7 @@ function el({ tag = 'DIV', text = '', attrs = {}, style = {}, rect = { x: 0, y: 
 // qsa: Map(selector -> element list); the fake querySelectorAll just serves it,
 // so these tests pin __wvd's own logic (parsing, filtering, dedup, geometry) —
 // not the browser's CSS engine.
-function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {} } = {}) {
+function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId = {}, viewport = null, body, documentElement, globals = {}, windowProps = null } = {}) {
   const document = {
     querySelectorAll: (s) => qsa.get(s) || [],
     elementFromPoint,
@@ -45,6 +45,7 @@ function installHelpers({ qsa = new Map(), elementFromPoint = () => null, byId =
     documentElement,
   };
   const win = { document, ...(viewport ? { innerWidth: viewport.w, innerHeight: viewport.h } : {}) };
+  if (windowProps) Object.setPrototypeOf(win, windowProps);
   win.window = win;
   const ctx = vm.createContext({ window: win, document, getComputedStyle: (n) => n._style, ...globals });
   assert.equal(vm.runInContext(PAGE_HELPERS, ctx, { filename: 'PAGE_HELPERS' }), 'ok');
@@ -604,4 +605,186 @@ test('a scaled <svg> clips to its scaled box, not its unscaled client size', () 
   assert.equal(W.stateAt(circle).hit, true, 'a circle in the scaled outer part is visible');
   const v = W.visibleRect(circle);
   assert.deepEqual([v.l, v.t, v.r, v.b], [150, 70, 170, 90]);
+});
+
+// ---- scrollports under non-axis-aligned and negative-scale transforms -------------
+
+const inRect = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+const plain = (o) => JSON.parse(JSON.stringify(o));
+
+/** A scroll container with the given computed transform, bounding rect and client box. */
+function transformedScroller({ transform, rect, offset, client, style = {} }) {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const scroller = el({ rect, parentNode: body, style: { overflowX: 'hidden', overflowY: 'auto', transform, ...style },
+    offsetWidth: offset.w, offsetHeight: offset.h,
+    clientLeft: client.l, clientTop: client.t, clientWidth: client.w, clientHeight: client.h });
+  const child = (r, props = {}) => { const c = el({ tag: 'BUTTON', rect: r, parentNode: scroller, ...props }); return c; };
+  return { body, scroller, child };
+}
+
+test('a mirrored scroller (scaleX(-1)) with a thick left border clips on the mirrored side', () => {
+  // 200 px wide, 40 px left border. Mirrored, the border is drawn at x 160..200
+  // and the scrollport at x 0..160.
+  const s = transformedScroller({ transform: 'matrix(-1, 0, 0, 1, 0, 0)', rect: { x: 0, y: 0, w: 200, h: 100 },
+    offset: { w: 200, h: 100 }, client: { l: 40, t: 0, w: 160, h: 100 } });
+  const visible = s.child({ x: 0, y: 40, w: 40, h: 20 });
+  const underBorder = s.child({ x: 165, y: 40, w: 30, h: 20 });
+  const efp = (x, y) => (inRect({ x: 0, y: 40, w: 40, h: 20 }, x, y) ? visible : x < 160 ? s.scroller : underBorder);
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.deepEqual(plain(W.visibleRect(visible)), { l: 0, t: 40, r: 40, b: 60 });
+  assert.equal(W.state(visible).hit, true, 'the visible button is hittable');
+  assert.equal(W.state(underBorder).hit, false, 'under the mirrored border nothing is visible, whatever is topmost');
+});
+
+test('a rotated scroller (90deg) maps its scrollport through the rotation', () => {
+  // 200x100 box, 40 px top border, rotated 90deg clockwise: drawn 100 wide and
+  // 200 tall, local (x, y) at viewport (100 - y, x). The border is x 60..100.
+  const s = transformedScroller({ transform: 'matrix(0, 1, -1, 0, 0, 0)', rect: { x: 0, y: 0, w: 100, h: 200 },
+    offset: { w: 200, h: 100 }, client: { l: 0, t: 40, w: 200, h: 60 } });
+  const inside = s.child({ x: 10, y: 10, w: 40, h: 20 });
+  const underBorder = s.child({ x: 65, y: 10, w: 30, h: 20 });
+  const W = installHelpers({ elementFromPoint: (x, y) => (x < 60 ? inside : underBorder), viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(inside).hit, true);
+  assert.deepEqual(plain(W.visibleRect(inside)), { l: 10, t: 10, r: 50, b: 30 });
+  assert.equal(W.state(underBorder).hit, false);
+});
+
+test('a scroller rotated 45deg: only points inside its scrollport quad count', () => {
+  // 100x100, rotated 45deg: a diamond with vertices (70.7, 0), (141.4, 70.7),
+  // (70.7, 141.4), (0, 70.7); its bounding box is 141.4 square.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const corner = s.child({ x: 0, y: 0, w: 30, h: 30 });
+  const strip = s.child({ x: 0, y: 0, w: 60, h: 20 });
+  const big = s.child({ x: 0, y: 0, w: d, h: d });
+  for (const target of [corner, strip, big]) {
+    const W = installHelpers({ elementFromPoint: () => target, viewport: { w: 800, h: 600 } });
+    const hit = W.hitPoint(target);
+    if (target === corner) assert.equal(hit, null, 'a box entirely outside the diamond is clipped away');
+    else { assert.ok(hit, 'a partly visible box is found'); assert.ok(inDiamond(hit.x, hit.y), `the hit point ${hit.x},${hit.y} is visible`); }
+  }
+  const W = installHelpers({ elementFromPoint: () => big, viewport: { w: 800, h: 600 } });
+  assert.equal(W.hitAt(big, { x: 5, y: 5 }), null, 'a position in the clipped corner is not actionable');
+  assert.ok(W.hitAt(big, { x: 70, y: 70 }));
+});
+
+test('revealAt with a position scrolls a mirrored scroller in its own direction', () => {
+  // Mirrored 200 px horizontal scroller, 400 px row: local x maps to viewport
+  // 200 - x, so scrolling right in local space moves content left-to-right.
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const s = transformedScroller({ transform: 'matrix(-1, 0, 0, 1, 0, 0)', rect: box,
+    offset: { w: 200, h: 100 }, client: { l: 0, t: 0, w: 200, h: 100 }, style: { overflowX: 'auto', overflowY: 'hidden' } });
+  let left = 0;
+  const rowRect = { x: -200, y: 40, w: 400, h: 20 };
+  Object.defineProperty(s.scroller, 'scrollLeft', { get: () => left, set: (v) => { left = Math.max(0, Math.min(200, v)); rowRect.x = left - 200; } });
+  Object.defineProperty(s.scroller, 'scrollTop', { get: () => 0, set: () => {} });
+  const row = s.child(rowRect);
+  row.getBoundingClientRect = () => ({ x: rowRect.x, y: rowRect.y, width: rowRect.w, height: rowRect.h, left: rowRect.x, top: rowRect.y });
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inRect(box, x, y) ? (inRect(rowRect, x, y) ? row : s.scroller) : s.body) });
+  assert.equal(W.hitAt(row, { x: 10, y: 5 }), null, 'clipped before');
+  assert.equal(W.revealAt(row, { x: 10, y: 5 }), true);
+  assert.ok(W.hitAt(row, { x: 10, y: 5 }), `visible after the reveal (scrollLeft ${left})`);
+});
+
+test('revealAt leaves a partly clipped but hittable target alone', () => {
+  const s = nestedScroller({ rowY: 90 }); // 90..110 in a 0..100 scroller
+  const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.equal(W.revealAt(s.row), false, 'already actionable: no container is scrolled');
+  assert.equal(W.revealAt(s.row, { x: 10, y: 5 }), false);
+  assert.equal(s.calls.length, 0);
+});
+
+test('revealAt does not scroll the window for a fixed target, nor when the point does not move', () => {
+  const scrolls = [];
+  const windowProps = { scrollX: 0, scrollY: 0,
+    scrollBy: (o) => { scrolls.push(['by', o.left, o.top]); windowProps.scrollY += o.top; },
+    scrollTo: (x, y) => { scrolls.push(['to', x, y]); windowProps.scrollY = y; } };
+  // position:fixed below the viewport: scrolling the window never brings it in.
+  const fixed = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, style: { position: 'fixed' } });
+  const W = installHelpers({ viewport: { w: 800, h: 600 }, windowProps });
+  assert.equal(W.revealAt(fixed, { x: 5, y: 5 }), true, 'clipped, so it reports a reveal attempt');
+  assert.deepEqual(scrolls, [], 'the window is not scrolled for a fixed target');
+  // A stuck sticky element: in flow, but its point does not move with the window.
+  const sticky = el({ tag: 'BUTTON', rect: { x: 10, y: 700, w: 50, h: 20 }, style: { position: 'sticky' } });
+  W.revealAt(sticky, { x: 5, y: 5 });
+  W.revealAt(sticky, { x: 5, y: 5 });
+  assert.equal(windowProps.scrollY, 0, 'a window scroll that did not move the point is undone');
+});
+
+test('asyncStart: a slow synchronous expression or a late settlement does not lose a live slot', async () => {
+  const W = installHelpers();
+  let now = 1000;
+  W._now = () => now;
+  // The expression blocks the page for longer than the lease before it returns.
+  W.asyncStart('slow', () => { now += 6000; return Promise.resolve('done'); }, 5000);
+  await settle();
+  assert.equal(W.asyncPoll('slow'), 1, 'the lease runs from when the expression returned');
+  // Settled just before its lease ran out: the client's next poll still finds it.
+  let resolve;
+  W.asyncStart('late', () => new Promise((r) => { resolve = r; }), 5000);
+  now += 4900;
+  resolve('v');
+  await settle();
+  now += 4900;
+  assert.equal(W.asyncPoll('late'), 1, 'settling refreshes the lease');
+  assert.throws(() => W.asyncValue('gone'), /slot lost: page reloaded, or not polled within the lease/);
+});
+
+test('an unpositioned click reveals a target in the corner of a rotated scroller\'s bounding box', () => {
+  // The 45deg diamond of the test above: a target at (0..30, 0..30) lies in
+  // its bounding box but outside the scrollport itself, so it is clipped.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const r = { x: 0, y: 0, w: 30, h: 30 };
+  const calls = [];
+  const corner = s.child(r, { scrollIntoView: (o) => { calls.push(o.block); r.x = 55; r.y = 55; } });
+  corner.getBoundingClientRect = () => ({ x: r.x, y: r.y, width: r.w, height: r.h, left: r.x, top: r.y });
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inDiamond(x, y) ? (inRect(r, x, y) ? corner : s.scroller) : s.body) });
+  assert.equal(W.hitAt(corner), null, 'clipped before');
+  assert.equal(W.revealAt(corner), true, 'the scrollport quad clips it, so it is revealed');
+  assert.deepEqual(calls, ['nearest']);
+  assert.ok(W.hitAt(corner), 'actionable after the reveal');
+  assert.equal(W.revealAt(corner), false, 'idempotent once revealed');
+});
+
+test('a display:contents ancestor\'s transform does not mirror the scroller below it', () => {
+  // A transform on a box-less wrapper applies to nothing (CSS Transforms:
+  // only transformable elements). The scroller is drawn unmirrored: its 40 px
+  // left border at x 0..40 and its scrollport at x 40..200.
+  for (const display of ['contents', 'inline']) {
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+    const wrapper = el({ tag: 'SPAN', parentNode: body, style: { display, transform: 'matrix(-1, 0, 0, 1, 0, 0)' } });
+    const scroller = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: wrapper, style: { overflowX: 'hidden', overflowY: 'auto' },
+      offsetWidth: 200, offsetHeight: 100, clientLeft: 40, clientTop: 0, clientWidth: 160, clientHeight: 100 });
+    const right = el({ tag: 'BUTTON', rect: { x: 165, y: 40, w: 30, h: 20 }, parentNode: scroller });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
+    assert.deepEqual(plain(W.visibleRect(right)), { l: 165, t: 40, r: 195, b: 60 }, display);
+    assert.equal(W.state(right).hit, true, `${display}: the button inside the scrollport is hittable`);
+  }
+});
+
+test('getBoxQuads is used only when its quad spans the whole bounding rect', () => {
+  // The scroller has no computed transform, so the fallback sees it unmirrored
+  // (scrollport x 40..200); a quad that spans the box mirrors it (x 0..160).
+  const quads = {
+    full: { p1: { x: 200, y: 0 }, p2: { x: 0, y: 0 }, p3: { x: 0, y: 100 }, p4: { x: 200, y: 100 } },
+    // A first fragment: same left/top as the bounding rect, half its width.
+    fragment: { p1: { x: 100, y: 0 }, p2: { x: 0, y: 0 }, p3: { x: 0, y: 100 }, p4: { x: 100, y: 100 } },
+  };
+  for (const [kind, quad] of Object.entries(quads)) {
+    const s = transformedScroller({ transform: 'none', rect: { x: 0, y: 0, w: 200, h: 100 },
+      offset: { w: 200, h: 100 }, client: { l: 40, t: 0, w: 160, h: 100 } });
+    s.scroller.getBoxQuads = () => [quad];
+    const right = s.child({ x: 165, y: 40, w: 30, h: 20 });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
+    assert.equal(W.state(right).hit, kind === 'fragment', kind === 'full'
+      ? 'a quad that matches the box is accepted: the scroller is mirrored'
+      : 'a fragment quad is ignored: the unmirrored fallback applies');
+  }
 });

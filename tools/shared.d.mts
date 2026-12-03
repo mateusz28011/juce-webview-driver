@@ -9,6 +9,10 @@ export interface Discovery {
     processName?: string;
     startedAt?: string;
     label?: string;
+    /** Random per bridge start, so two bridges of one process on the same port
+     *  (one editor closed, another took its port) are told apart. Absent on
+     *  hosts whose module predates it. */
+    instanceId?: string;
     [key: string]: unknown;
 }
 /** Enumerate every registered bridge instance — the per-port files under
@@ -57,11 +61,17 @@ export declare class InstanceSelectionError extends Error {
     readonly code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS';
     constructor(code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS', message: string);
 }
+/** A record's `instanceId` is either absent (an older host: the pid check is
+ *  all there is) or a non-empty string. Anything else cannot be confirmed. */
+export declare const validInstanceId: (v: unknown) => boolean;
 /** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
  *  to appear. Resolves with ONE discovery record (port and token together).
  *
  *  - A record counts only once it is confirmed: it names a live pid, and the
- *    bridge on its port accepts its token and reports that same pid in `hello`.
+ *    bridge on its port accepts its token and reports that same pid in `hello`
+ *    (and the record's `instanceId`, when the record carries one: a bridge
+ *    without a token accepts any, so the pid alone cannot tell a later editor
+ *    of the same process on the same port from the one that was selected).
  *    So a stale file, a reused port or pid, and a host whose module predates the
  *    `hello` pid are never selected. The legacy single file is not consulted.
  *  - An explicit selector that matches more than one instance rejects at once
@@ -105,6 +115,9 @@ export interface BridgeCapabilities {
     /** The host process id, from the authenticated `hello` reply. Absent on hosts
      *  built against a module older than the release that started reporting it. */
     pid?: number;
+    /** The bridge's per-start random id (as in its discovery record). Absent on
+     *  hosts built against a module older than the release that started reporting it. */
+    instanceId?: string;
 }
 /** Stable machine-readable codes for op-reply errors (`{ok:false, error:{code,message}}`).
  *  Branch on `code`, never the human `message`. Mirrors the C++ makeError() sites and

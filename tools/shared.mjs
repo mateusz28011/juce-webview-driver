@@ -90,16 +90,22 @@ const isPort = (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && 
 const isPid = (v) => typeof v === 'number' && Number.isInteger(v) && v > 0;
 /** A record waitForInstance() may consider at all: a valid port, a pid, and a
  *  string token when it has one. A record without a pid cannot be confirmed. */
-const wellFormed = (r) => isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string');
+const wellFormed = (r) => isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string')
+    && validInstanceId(r.instanceId);
+/** A record's `instanceId` is either absent (an older host: the pid check is
+ *  all there is) or a non-empty string. Anything else cannot be confirmed. */
+export const validInstanceId = (v) => v === undefined || (typeof v === 'string' && v !== '');
 /** How long one confirmation round-trip may take, in ms: at most PROBE_TIMEOUT_MS,
  *  and no longer than the wait has left, but at least PROBE_MIN_MS so a check
  *  with `timeout: 0` can still be answered. Loopback answers in well under that;
  *  a listener that never answers is not the instance. */
 const PROBE_TIMEOUT_MS = 1000;
 const PROBE_MIN_MS = 100;
+/** The record's `instanceId`, or null when it has none (an older host). */
+const recordInstanceId = (r) => typeof r.instanceId === 'string' && r.instanceId ? r.instanceId : null;
 /** Confirm a record against the bridge listening on its port: authenticate with
  *  the record's token (when it has one) and require the `hello` reply to report
- *  the record's pid. Resolves false on any failure: refused connection, rejected
+ *  the record's pid, and its `instanceId` when the record has one. Resolves false on any failure: refused connection, rejected
  *  token, a host too old to report its pid, or another process on the port.
  *  An abort ends it at once, closing its socket. */
 function probeInstance(r, timeoutMs, signal, host = '127.0.0.1') {
@@ -130,7 +136,8 @@ function probeInstance(r, timeoutMs, signal, host = '127.0.0.1') {
                 sock.write(JSON.stringify({ id: 2, op: 'hello' }) + '\n');
             }
             else if (m.id === 2) {
-                finish(parseHello(m)?.pid === r.pid);
+                const caps = parseHello(m), id = recordInstanceId(r);
+                finish(!!caps && caps.pid === r.pid && (id === null || caps.instanceId === id));
             }
         });
         sock.on('connect', () => {
@@ -144,7 +151,10 @@ function probeInstance(r, timeoutMs, signal, host = '127.0.0.1') {
  *  to appear. Resolves with ONE discovery record (port and token together).
  *
  *  - A record counts only once it is confirmed: it names a live pid, and the
- *    bridge on its port accepts its token and reports that same pid in `hello`.
+ *    bridge on its port accepts its token and reports that same pid in `hello`
+ *    (and the record's `instanceId`, when the record carries one: a bridge
+ *    without a token accepts any, so the pid alone cannot tell a later editor
+ *    of the same process on the same port from the one that was selected).
  *    So a stale file, a reused port or pid, and a host whose module predates the
  *    `hello` pid are never selected. The legacy single file is not consulted.
  *  - An explicit selector that matches more than one instance rejects at once
@@ -179,7 +189,9 @@ export async function waitForInstance(selector = {}, { timeout = 10000, interval
         if (selector.startedAt !== undefined && r.startedAt !== selector.startedAt)
             return false;
         if (after !== null) {
-            const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN;
+            // A module older than the locale-independent format wrote the seconds
+            // with the host's decimal separator, which can be a comma.
+            const t = typeof r.startedAt === 'string' ? Date.parse(r.startedAt.replace(/(:\d{2}),(\d)/, '$1.$2')) : NaN;
             if (!(t >= after))
                 return false;
         }
@@ -300,6 +312,7 @@ export function parseHello(reply) {
         authRequired: reply.authRequired === true,
         ...(typeof reply.moduleVersion === 'string' ? { moduleVersion: reply.moduleVersion } : {}),
         ...(typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0 ? { pid: reply.pid } : {}),
+        ...(typeof reply.instanceId === 'string' && reply.instanceId ? { instanceId: reply.instanceId } : {}),
     };
 }
 /** Identify both halves of the pairing for an error message. */

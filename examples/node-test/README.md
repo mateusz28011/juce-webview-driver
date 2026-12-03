@@ -11,7 +11,9 @@ excluded), and exits 1 when the run is **required** and that count is zero. Only
 leaf cases count: a file with no tests, a group whose cases all skipped and a case
 cancelled by a failed setup hook do not. Whether the run failed comes from
 `node:test`'s own summary, so a failed hook or a file that fails to load fails it
-and an expected `todo` failure does not.
+and an expected `todo` failure does not. On a Node release that emits no
+`test:summary` event (an older 22.x), the runner instead fails the run on any
+failed test that is not `todo`.
 
 ## Run it
 
@@ -30,6 +32,15 @@ LIVE_LABEL="Synth A" LIVE_WAIT_MS=20000 node examples/node-test/run-live.mjs --r
 node examples/node-test/run-live.mjs --require-live --timeout 120000
 ```
 
+The files run in a child process that the runner supervises; on POSIX it leads
+its own process group, which the `node:test` workers join. On timeout, or when the
+runner itself gets SIGINT, SIGTERM or SIGHUP, the whole group gets SIGTERM.
+Anything in it still running after `LIVE_KILL_GRACE_MS` (default 5000) gets
+SIGKILL, and the runner checks that the group is empty 5 s later; the run fails
+either way. On Windows `taskkill /T /F` ends the tree, which a worker cannot
+ignore. The shutdown is bounded by these timers alone: it needs no process
+listing and does not wait for the test stream to end.
+
 Pass your own files as arguments: `node examples/node-test/run-live.mjs test/live/*.test.mjs --require-live`.
 
 ## Files
@@ -38,7 +49,8 @@ Pass your own files as arguments: `node examples/node-test/run-live.mjs test/liv
   (`INSTANCE_NOT_FOUND`), and connect to exactly the instance it selected. Several
   hosts matching `LIVE_LABEL`, or a malformed `LIVE_WAIT_MS`, fail the run instead.
 - `run-live.mjs` — the runner. Copy it into your project; it has no dependencies
-  beyond Node ≥ 22.
+  beyond Node ≥ 22. It also exports `tally(stream, files)`, the counting logic
+  over a `node:test` event stream, for tests of your own changes to it.
 
 How many tests a suite must run, or which suites, is your project's call: extend
 the check (for example, compare `executed` to a minimum) rather than this module.
