@@ -81,7 +81,8 @@ const n = await page.evaluate(`(() => { const rows = document.querySelectorAll('
 ```
 
 On macOS and Linux, hosts built against modules older than the fix for this
-hang such an eval until the request times out; on Windows they return `null`.
+(0.8.x) reply with a line that is not JSON, and the client rejects such an eval
+at once with `unparseable bridge line`; on Windows they return `null`.
 Returning a value avoids both.
 
 ## Promises

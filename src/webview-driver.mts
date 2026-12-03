@@ -212,7 +212,7 @@ async function main(): Promise<void> {
       const r = await request({ op: 'hello' });
       console.log(fmt({
         protocolVersion: r.protocolVersion, moduleVersion: r.moduleVersion ?? '(not reported)',
-        platform: r.platform, pid: r.pid ?? '(not reported)',
+        platform: r.platform, pid: r.pid ?? '(not reported)', instanceId: r.instanceId ?? '(not reported)',
         screenshotAvailable: r.screenshotAvailable, authRequired: r.authRequired, ops: r.ops,
       }));
       break;

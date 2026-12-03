@@ -70,3 +70,15 @@ test('relative links in the shipped docs stay inside the npm package', () => {
     }
   assert.deepEqual(broken, [], 'link these with an absolute GitHub URL');
 });
+
+// A 0.8.x macOS/Linux host writes `undefined` as a bare word in the reply line;
+// the bundled clients reject that request at once (`unparseable bridge line`,
+// the line carries its id), so the docs must not say it times out or hangs.
+test('the docs say an undefined value from a 0.8.x macOS/Linux host is rejected as an unparseable line', () => {
+  for (const p of ['docs/api.md', 'docs/testing-guide.md', 'skills/juce-webview-driver/SKILL.md', 'CHANGELOG.md']) {
+    const text = read(p);
+    assert.match(text, /unparseable\s+bridge\s+line/, `${p} names the error`);
+    assert.doesNotMatch(text, /0\.8\.x[^.]*\b(?:times out|hangs?)\b/, `${p} says it times out`);
+    assert.doesNotMatch(text, /older than the fix for this\s+hang/, `${p} says it hangs`);
+  }
+});
