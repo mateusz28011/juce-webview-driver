@@ -138,6 +138,53 @@ const readPid = (file) => { try { return Number(fs.readFileSync(file, 'utf8')) |
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const waitFor = async (ok, ms) => { const until = Date.now() + ms; while (!ok() && Date.now() < until) await new Promise((r) => setTimeout(r, 25)); return ok(); };
 
+/** Start run-live.mjs without blocking, under a deadline of the test's own.
+ *  Every node process of the run (the runner, its detached inner runner, the
+ *  workers) records "pid ppid" at startup through a preload, so cleanup reaches
+ *  the inner runner and its process group whatever the runner under test did.
+ *  `closed` resolves with { code, signal } once the runner has exited and its
+ *  output pipes have closed, and rejects if the deadline passes first.
+ *  `cleanup(pids)` kills the runner, the inner runner (its whole group on
+ *  POSIX) and `pids`, waits for the pipes (bounded) and resolves true once all
+ *  of them are gone. */
+function watchRun(args, { home, dir, env = {}, deadlineMs = 30000 }) {
+  const pidLog = path.join(dir, 'pids.log'), preload = path.join(dir, 'record-pid.mjs');
+  fs.writeFileSync(preload, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(pidLog)}, process.pid + ' ' + process.ppid + '\\n');\n`);
+  const nodeOptions = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`].filter(Boolean).join(' ');
+  const proc = spawn(process.execPath, [runner, ...args], { env: liveEnv(home, { ...env, NODE_OPTIONS: nodeOptions }) });
+  let out = '';
+  proc.stdout.on('data', (d) => { out += d; });
+  proc.stderr.on('data', (d) => { out += d; });
+  const inner = () => {
+    try {
+      for (const line of fs.readFileSync(pidLog, 'utf8').split('\n')) {
+        const [pid, ppid] = line.split(' ').map(Number);
+        if (pid > 0 && ppid === proc.pid) return pid;
+      }
+    } catch {}
+    return 0;
+  };
+  let timer = null;
+  const closed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`watchdog: the runner did not exit and close its output within ${deadlineMs} ms\n${out}`)), deadlineMs);
+    proc.on('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+  });
+  closed.catch(() => {});
+  const cleanup = async (pids = []) => {
+    clearTimeout(timer);
+    const lead = inner(), group = process.platform !== 'win32' && lead > 0;
+    const all = [proc.exitCode === null && proc.signalCode === null ? proc.pid : 0, group ? 0 : lead, ...pids].filter((pid) => pid > 0);
+    for (const pid of all) reap(pid);
+    if (group) try { process.kill(-lead, 'SIGKILL'); } catch {}
+    const groupGone = () => { try { process.kill(-lead, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
+    const gone = await waitFor(() => !all.some(alive) && (!group || groupGone()), 5000);
+    await Promise.race([closed.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    proc.stdout.destroy(); proc.stderr.destroy();
+    return gone;
+  };
+  return { proc, out: () => out, inner, closed, cleanup };
+}
+
 test('--timeout stops a hanging live file and leaves no worker behind', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
   const pidFile = path.join(dir, 'worker.pid');
@@ -169,14 +216,15 @@ test('hangs', async () => {
 
 // Every platform: the runner owns its workers' process tree and needs no
 // process listing to stop it. A `ps` that hangs comes first on PATH; it records
-// the pid of the helper it hangs in (sleep, or a node process on Windows), so a
-// regression that calls it leaks nothing past this test. Only the SIGKILL
+// the pid of the helper it hangs in (sleep, or a node process on Windows), and
+// watchRun's own deadline and cleanup reach every process of the run, so a
+// regression leaks nothing past this test. Only the SIGKILL
 // escalation is POSIX: on Windows the first kill cannot be ignored.
 test('--timeout stops a worker that ignores SIGTERM, without relying on ps', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
   const pidFile = path.join(dir, 'worker.pid'), helperFile = path.join(dir, 'helper.pid');
-  let proc = null, watchdog = null;
+  let run = null, passed = false;
   try {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
@@ -195,29 +243,23 @@ test('ignores SIGTERM', async () => {
 });
 `);
     const t0 = Date.now();
-    proc = spawn(process.execPath, [runner, stubborn, '--timeout', '1500'],
-      { env: liveEnv(home, { LIVE_KILL_GRACE_MS: '500', PATH: bin + path.delimiter + process.env.PATH }) });
-    let out = '';
-    proc.stdout.on('data', (d) => { out += d; });
-    proc.stderr.on('data', (d) => { out += d; });
-    // Independent of the runner under test: after 30 s it, the worker and the
-    // helper are killed whatever the runner did.
-    watchdog = setTimeout(() => { for (const pid of [proc.pid, readPid(pidFile), readPid(helperFile)]) reap(pid); }, 30000);
-    const code = await new Promise((r) => proc.on('close', r));
+    run = watchRun([stubborn, '--timeout', '1500'],
+      { home, dir, env: { LIVE_KILL_GRACE_MS: '500', PATH: bin + path.delimiter + process.env.PATH } });
+    const { code } = await run.closed;
     const pid = readPid(pidFile);
-    assert.ok(pid > 0, out);
-    assert.equal(code, 1, out);
+    assert.ok(run.inner() > 0, `the inner runner registered\n${run.out()}`);
+    assert.ok(pid > 0, run.out());
+    assert.equal(code, 1, run.out());
     assert.ok(Date.now() - t0 < 30000, `the runner stopped on its own (${Date.now() - t0} ms)`);
-    if (process.platform !== 'win32') assert.match(out, /SIGKILL/, 'the escalation is reported');
+    if (process.platform !== 'win32') assert.match(run.out(), /SIGKILL/, 'the escalation is reported');
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the worker that ignored SIGTERM is gone');
     assert.equal(readPid(helperFile), 0, 'the runner never ran ps');
+    passed = true;
   } finally {
-    clearTimeout(watchdog);
-    const left = [proc && proc.exitCode === null && proc.signalCode === null ? proc.pid : 0, readPid(pidFile), readPid(helperFile)].filter((pid) => pid > 0);
-    for (const pid of left) reap(pid);
+    const gone = run ? await run.cleanup([readPid(pidFile), readPid(helperFile)]) : true;
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
-    assert.ok(await waitFor(() => !left.some(alive), 5000), `the worker and the ps helper are gone (pids ${left})`);
+    if (passed) assert.ok(gone, 'the inner runner, its worker and the ps helper are gone');
   }
 });
 
@@ -228,40 +270,33 @@ test('a crashed or killed inner runner still has its workers stopped', { skip: p
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
   const pidFile = path.join(dir, 'worker.pid');
-  // "<worker pid> <inner runner pid>", written once the worker is running its test.
-  const pids = () => { try { const [w, i] = fs.readFileSync(pidFile, 'utf8').split(' ').map(Number); return { worker: w || 0, inner: i || 0 }; } catch { return { worker: 0, inner: 0 }; } };
-  let outer = null, watchdog = null;
+  let run = null, passed = false;
   try {
     const hang = path.join(dir, 'hang.test.mjs');
     fs.writeFileSync(hang, `import { test } from 'node:test';
 import fs from 'node:fs';
 test('hangs', async () => {
-  fs.writeFileSync(${JSON.stringify(pidFile)}, process.pid + ' ' + process.ppid);
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
   setInterval(() => {}, 1000);
   await new Promise(() => {});
 });
 `);
-    outer = spawn(process.execPath, [runner, hang], { env: liveEnv(home, { LIVE_KILL_GRACE_MS: '500' }) });
-    let out = '';
-    outer.stdout.on('data', (d) => { out += d; });
-    outer.stderr.on('data', (d) => { out += d; });
-    const closed = new Promise((r) => outer.on('close', (code) => r(code)));
-    // Independent of the runner under test: whatever it does, nothing outlives 30 s.
-    watchdog = setTimeout(() => { reap(outer.pid); reap(pids().inner); reap(pids().worker); }, 30000);
-    assert.ok(await waitFor(() => pids().worker > 0, 20000), `the worker started\n${out}`);
-    const { worker, inner } = pids();
-    assert.notEqual(inner, outer.pid, 'the worker runs under the inner runner');
+    run = watchRun([hang], { home, dir, env: { LIVE_KILL_GRACE_MS: '500' } });
+    assert.ok(await waitFor(() => readPid(pidFile) > 0, 20000), `the worker started\n${run.out()}`);
+    const worker = readPid(pidFile), inner = run.inner();
+    assert.ok(inner > 0 && inner !== run.proc.pid, 'the inner runner registered');
     process.kill(inner, 'SIGKILL');
-    const code = await closed;
-    assert.notEqual(code, 0, out);
-    assert.match(out, /test processes still running/, 'the runner reports the cleanup');
-    assert.ok(await waitFor(() => !alive(worker), 2000), `the worker of the killed inner runner is gone\n${out}`);
+    // Rejects if the runner needs the watchdog to end.
+    const { code, signal } = await run.closed;
+    assert.deepEqual({ code, signal }, { code: 1, signal: null }, run.out());
+    assert.match(run.out(), /test processes still running/, 'the runner reports the cleanup');
+    assert.ok(await waitFor(() => !alive(worker), 2000), `the worker of the killed inner runner is gone\n${run.out()}`);
+    passed = true;
   } finally {
-    clearTimeout(watchdog);
-    const { worker, inner } = pids();
-    for (const pid of [outer?.pid, inner, worker]) reap(pid);
+    const gone = run ? await run.cleanup([readPid(pidFile)]) : true;
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
+    if (passed) assert.ok(gone, 'the inner runner and its worker are gone');
   }
 });
 
