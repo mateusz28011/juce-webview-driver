@@ -25,7 +25,7 @@ commit comparisons are available from the linked GitHub Releases.
 - `page.evaluateAsync(expr, { timeout })` awaits a promise-valued expression:
   one deadline covers the whole call, a rejection surfaces as an error, and a
   timeout or reload drops the pending page-side slot; a slot whose client
-  disconnected is dropped once nobody polls it for 10 s. `page.evaluate` is
+  disconnected is dropped by a page timer once nobody polls it for 10 s. `page.evaluate` is
   unchanged.
 - `page.fetchResource(path, { as, baseUrl })` reads text, JSON or bytes with the
   page's `fetch`, by default from the JUCE ResourceProvider root
@@ -40,7 +40,8 @@ commit comparisons are available from the linked GitHub Releases.
   `docs/testing-guide.md`, recipes and pitfalls for testing a JUCE WebView
   plugin. Both ship in the npm package.
 - `examples/node-test`: a `node:test` live run that fails when a required run
-  executed no test, with a `--timeout` that also stops its workers.
+  executed no test. It counts leaf cases that ran, takes pass or fail from the
+  `node:test` run summary, and has a `--timeout` that also stops its workers.
 - Pointer actions start over within their timeout when the element was replaced
   between the actionability check and the dispatch, as they already did for a
   covered hit point.
