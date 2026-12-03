@@ -2373,7 +2373,7 @@ test('a connected 0.8.1 client clicks, hovers and reads state as it did alone, w
 test('every helper the 0.8.1 bundle defines has 0.8.1\'s code in this bundle', () => {
   // A 0.8.1 client calls these names; the only way to keep its behaviour
   // whichever bundle installed last is for both bundles to define them alike.
-  const text = fs.readFileSync(BUNDLE_081_FILE, 'utf8');
+  const text = fs.readFileSync(BUNDLE_081_FILE, 'utf8').replace(/\r\n/g, '\n'); // a Windows checkout may have CRLF
   const load = (src) => {
     const ctx = vm.createContext({ document: { querySelectorAll: () => [] }, getComputedStyle: () => ({}) });
     ctx.window = ctx;
