@@ -234,7 +234,16 @@ export const PAGE_HELPERS: string = `(() => {
     if (vw && vh) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vw); v.b = Math.min(v.b, vh); }
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
-    for (var p = W.flatParent(el); p && p !== document.body && p !== de; p = W.flatParent(p)) {
+    // The root element's overflow always applies to the viewport (clipped above).
+    // So does the body's, unless the root's own overflow is not visible: then the
+    // body is a scroll container of its own and clips like any other.
+    var bodyPropagates = function () {
+      if (!de) return true;
+      var rs = getComputedStyle(de);
+      return (!rs.overflowX || rs.overflowX === 'visible') && (!rs.overflowY || rs.overflowY === 'visible');
+    };
+    for (var p = W.flatParent(el); p && p !== de; p = W.flatParent(p)) {
+      if (p === document.body && bodyPropagates()) break;
       var cs = getComputedStyle(p);
       if (mode === 'abs' && ((!!cs.position && cs.position !== 'static') || fixedContainer(cs))) mode = 'flow';
       else if (mode === 'fixed' && fixedContainer(cs)) mode = 'flow';

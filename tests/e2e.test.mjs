@@ -1143,10 +1143,10 @@ test('pointer actions scroll the target into view inside the actionability probe
 
 // A minimal DOM for vmPage: enough for the real probe + pointer-action code to run.
 // Elements record the pointer/mouse events dispatched on them (type + client point).
-function domPage({ elements, elementFromPoint, viewport = { w: 800, h: 600 } }) {
+function domPage({ elements, elementFromPoint, viewport = { w: 800, h: 600 }, body, documentElement }) {
   class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } }
   class PointerEvent extends MouseEvent {}
-  const document = { querySelectorAll: (sel) => elements[sel] || [], elementFromPoint, getElementById: () => null };
+  const document = { querySelectorAll: (sel) => elements[sel] || [], elementFromPoint, getElementById: () => null, body, documentElement };
   return vmPage({ document, getComputedStyle: (n) => n._style, MouseEvent, PointerEvent,
                   innerWidth: viewport.w, innerHeight: viewport.h });
 }
@@ -1205,6 +1205,27 @@ function clippedRowPage() {
     elementFromPoint: (x, y) => (page.blocked ? overlay : inRect(box, x, y) ? (inRect(rowRect, x, y) ? row : scroller) : body) });
   return Object.assign(page, { onEval, row, rowRect, scroller, overlay, body, scrolls });
 }
+
+test('click scrolls a body that is its own scroll container', async () => {
+  // html { overflow: hidden } + body { overflow: auto; height: 200px }.
+  const html = domEl('html', { x: 0, y: 0, w: 800, h: 600 }, { style: { overflowX: 'hidden', overflowY: 'hidden' } });
+  const bodyBox = { x: 0, y: 0, w: 800, h: 200 };
+  const body = domEl('body', bodyBox, { style: { overflowX: 'auto', overflowY: 'auto' }, parentNode: html, scrollTop: 0 });
+  const rowRect = { x: 0, y: 400, w: 100, h: 20 };
+  const row = domEl('row', rowRect, { parentNode: body,
+    scrollIntoView: () => { body.scrollTop += rowRect.y - 150; rowRect.y = 150; } });
+  body.contains = (o) => o === body || o === row;
+  const { onEval } = domPage({ elements: { '#row': [row] }, body, documentElement: html,
+    elementFromPoint: (x, y) => (inRect(bodyBox, x, y) ? (inRect(rowRect, x, y) ? row : body) : html) });
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('#row').click({ timeout: 500 });
+    assert.equal(body.scrollTop, 250, 'the body scrolled');
+    assert.equal(row.events.filter((e) => e.type === 'click').length, 1, 'the row got the click');
+    assert.equal(body.events.length + html.events.length, 0);
+  } finally { server.close(); }
+});
 
 test('read-only locator calls never scroll a clipped target', async () => {
   const f = clippedRowPage();
