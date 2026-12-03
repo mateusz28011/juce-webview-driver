@@ -1134,11 +1134,11 @@ test('pointer actions scroll the target into view inside the actionability probe
     for (const act of ['click', 'hover', 'dblclick']) {
       probes.length = 0;
       await page.locator('#far')[act]();
-      assert.ok(probes.length && probes.every((c) => c.includes('scrollIntoViewIfNeeded(el, pos)')), `${act} probes scroll`);
+      assert.ok(probes.length && probes.every((c) => c.includes('__wvd.revealAt(el, pos)')), `${act} probes scroll`);
     }
     probes.length = 0;
     await page.locator('#far').fill('x');
-    assert.ok(!probes.some((c) => c.includes('scrollIntoViewIfNeeded(el, pos)')), 'non-pointer probes do not scroll');
+    assert.ok(!probes.some((c) => c.includes('__wvd.revealAt(el, pos)')), 'non-pointer probes do not scroll');
   } finally { server.close(); }
 });
 
@@ -1817,7 +1817,7 @@ test('click({ position }) probes and dispatches at that point of the element box
     assert.ok(probes.length >= 2 && probes.every((c) => c.includes('{"x":5,"y":6}')), 'actionability checks the same point');
     const action = seen.at(-1);
     assert.ok(action.includes('const pos = {"x":5,"y":6}'), 'dispatch uses the same point');
-    assert.ok(action.includes('window.__wvd.hitPoint(el, pos)'));
+    assert.ok(action.includes('window.__wvd.hitAt(el, pos)'));
     assert.ok(action.includes("mse('click', 0)"));
   } finally { server.close(); }
 });
