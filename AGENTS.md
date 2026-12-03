@@ -26,6 +26,7 @@ limits, screenshot/TCC setup) — this file is the working map.
   backlog|logs|shot|layerdebug|layertree|instances`), auto-discovers `{port,token}` from
   `~/.juce_webview_driver.json`.
 - `tools/shared.mjs` — generated SSOT for what both clients must agree on: `loadDiscovery`,
+  `waitForInstance` (instance selection),
   `onJsonLines` NDJSON framing, `DEFAULT_PORT`.
 - `tools/e2e.mjs` — generated Playwright-style client over the `eval` op (locators,
   auto-wait, expect, drag, readBig, backend, live sink events, render-perf probe).
@@ -139,7 +140,8 @@ Linux.
   (bare `undefined` in the reply line is not JSON and used to hang the request),
   except on WebView2, whose `ExecuteScript` serialises it as `null`.
 - A backgrounded host window makes the page report `document.hidden === true`
-  (apps pause polling → stale reads). Use `connect({ activate: '<App Name>' })`.
+  (apps pause polling → stale reads). Use `connect({ activateHost: true })` (by the
+  host pid from `hello`), or `connect({ activate: '<App Name>' })` for older hosts.
 - Synthetic input is `isTrusted === false`: ordinary component handlers fire
   (drags/clicks/typing work), only user-gesture-gated browser APIs don't.
 - The e2e test suite pins behavior against a scripted mock bridge — markers

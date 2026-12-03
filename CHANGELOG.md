@@ -5,6 +5,35 @@ commit comparisons are available from the linked GitHub Releases.
 
 ## [Unreleased]
 
+### Added
+
+- `waitForInstance(selector, { timeout, signal })` in `./shared` resolves one
+  running bridge by `pid`, `label`, `processName`, `startedAt` or
+  `startedAfter`, waiting for it to appear; an explicit selector that matches
+  several instances is rejected with the list. `connect({ instance })` takes a
+  selector (with `instanceTimeout`) or a selected record, uses that record's port
+  and token together, and fails when the host on that port has a different pid.
+- The `hello` reply carries the host process id (`pid`; `page.caps.pid`).
+- `page.activate()` and `connect({ activateHost: true })` bring the host to the
+  front by that pid on macOS, so the right copy of an app that runs twice is
+  raised. `activateApp(name)` and `connect({ activate })` are unchanged.
+- `page.evaluateAsync(expr, { timeout })` awaits a promise-valued expression:
+  bounded wait, a rejection surfaces as an error, and a reload, timeout or
+  disconnect drops the pending page-side slot. `page.evaluate` is unchanged.
+- `page.fetchResource(path, { as, baseUrl })` reads text, JSON or bytes with the
+  page's `fetch`, by default from the JUCE ResourceProvider root
+  (`juce://juce.backend/` on macOS and Linux, `https://juce.backend/` on Windows).
+- `locator.click({ button: 'right', position })` and
+  `locator.dblclick({ position })`. A position is in CSS px from the top-left of
+  the element's bounding client rect; actionability hit-tests that exact point
+  and the events are dispatched there. The right button dispatches the DOM
+  `contextmenu` sequence; native menus stay out of reach.
+- `docs/api.md`, a reference of the whole public API, and
+  `docs/testing-guide.md`, recipes and pitfalls for testing a JUCE WebView
+  plugin. Both ship in the npm package.
+- `examples/node-test`: a `node:test` live run that fails when a required run
+  executed no test.
+
 ### Fixed
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
