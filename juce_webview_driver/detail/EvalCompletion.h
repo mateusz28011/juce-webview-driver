@@ -48,11 +48,19 @@
         trailing trivia. The first cut that passes runs tagged. If none does, the
         code runs once as written, and such a statement script keeps WebView2's
         `null` for `undefined`.
-      - Evaluations run one at a time, in the order they arrive, so a script
-        whose classification takes several requests is never overtaken by a
-        later one. A plain expression takes one request. A request unanswered
-        for kEvalDeadlineMs fails its evaluation and the ones queued behind it,
-        so a lost WebView2 callback cannot hold the bridge up for good.
+      - Evaluations that recover `undefined` run one at a time, in the order
+        they arrive, so a script whose classification takes several requests is
+        never overtaken by a later one. A plain expression takes one request. A
+        request unanswered for kEvalDeadlineMs fails its evaluation and the ones
+        queued behind it, so a lost WebView2 callback cannot hold the bridge up
+        for good.
+      - An evaluation that runs as written (a request without keepUndefined,
+        every eval_big request) goes to WebView2 the moment it arrives, as
+        before keepUndefined existed: it waits for nothing and has no deadline.
+        WebView2 runs scripts in the order they are submitted, so such scripts
+        run in arrival order among themselves; one may run before an earlier
+        recovering evaluation that is still queued or between two of its
+        requests (that evaluation's script itself runs in its last request).
 
     Header-only so the hosted fixture can drive it against WKWebView and
     WebKitGTK as well (tests/Test_HostedWebView.cpp).
@@ -487,7 +495,6 @@ struct KeepUndefinedEvaluation
     EvalCompletionScripts s;
     juce::Array<int> cuts; // candidate terminators still to try, first first
     int request = 0;       // the request in flight; earlier answers and deadlines are stale
-    bool recover = true;   // tell undefined from null; false: run as written, one request
     bool settled = false;  // done has been called
 
     // Answers once, then lets go of the callback (an eval_big job and the
@@ -514,6 +521,7 @@ struct KeepUndefinedQueue
     ScheduleFn schedule;
     std::deque<std::shared_ptr<KeepUndefinedEvaluation>> queue;
     std::shared_ptr<KeepUndefinedEvaluation> current; // the evaluation in flight, if any
+    std::vector<std::shared_ptr<KeepUndefinedEvaluation>> direct; // run as written, unanswered
     bool busy = false;
     bool cancelled = false;
 
@@ -531,6 +539,9 @@ struct KeepUndefinedQueue
         if (current != nullptr)
             owed.push_front (std::move (current));
         current = nullptr;
+        for (auto& e : direct)
+            owed.push_back (std::move (e));
+        direct.clear();
         for (auto& e : owed)
             e->settle (false, juce::var(), why);
     }
@@ -556,7 +567,7 @@ struct KeepUndefinedSteps
         q->queue.pop_front();
         q->current = e;
 
-        if (e->recover && mayStartExpressionStatement (e->code))
+        if (mayStartExpressionStatement (e->code))
             tryExpression (q, e, e->code, false);
         else
             runAsWritten (q, e);
@@ -664,16 +675,36 @@ struct KeepUndefinedSteps
     }
 };
 
-/** The evaluator keepUndefined() returns. Calling it recovers `undefined`;
-    asWritten() runs a script as written in one request (WebView2's `null` for
-    `undefined`, as before keepUndefined existed), in the same queue. */
+/** The evaluator keepUndefined() returns. Calling it recovers `undefined`, in
+    the queue. asWritten() runs a script as written in one request (WebView2's
+    `null` for `undefined`), submitted at once with no deadline, as before
+    keepUndefined existed. */
 struct KeepUndefined
 {
     std::shared_ptr<KeepUndefinedQueue> queue;
     std::function<juce::String()> makeNonce;
 
-    void operator() (const juce::String& code, WebViewDriver::EvalCallback done) const { enqueue (code, std::move (done), true); }
-    void asWritten  (const juce::String& code, WebViewDriver::EvalCallback done) const { enqueue (code, std::move (done), false); }
+    void operator() (const juce::String& code, WebViewDriver::EvalCallback done) const { enqueue (code, std::move (done)); }
+    void asWritten (const juce::String& code, WebViewDriver::EvalCallback done) const
+    {
+        if (refused (done))
+            return;
+
+        auto e  = std::make_shared<KeepUndefinedEvaluation>();
+        e->done = std::move (done);
+        queue->direct.push_back (e);
+
+        std::weak_ptr<KeepUndefinedQueue> weak = queue;
+        queue->run (code, [weak, e] (bool ok, juce::var value, juce::String error)
+        {
+            auto q = weak.lock();
+            if (q == nullptr || q->cancelled || e->settled)
+                return;
+            auto& d = q->direct;
+            d.erase (std::remove (d.begin(), d.end(), e), d.end());
+            e->settle (ok, std::move (value), std::move (error));
+        });
+    }
 
     /** Fails the evaluation in flight and every queued one with `why`, at once, and
         makes later answers, deadlines and evaluations do nothing but fail. Call it on
@@ -681,19 +712,23 @@ struct KeepUndefined
     void cancel (const juce::String& why) const { queue->cancel (why); }
 
 private:
-    void enqueue (const juce::String& code, WebViewDriver::EvalCallback done, bool recover) const
+    bool refused (WebViewDriver::EvalCallback& done) const
     {
-        if (queue->cancelled)
-        {
-            if (done)
-                done (false, juce::var(), "not run: evaluator replaced");
-            return;
-        }
+        if (! queue->cancelled)
+            return false;
+        if (done)
+            done (false, juce::var(), "not run: evaluator replaced");
+        return true;
+    }
 
-        auto e     = std::make_shared<KeepUndefinedEvaluation>();
-        e->code    = code;
-        e->done    = std::move (done);
-        e->recover = recover;
+    void enqueue (const juce::String& code, WebViewDriver::EvalCallback done) const
+    {
+        if (refused (done))
+            return;
+
+        auto e  = std::make_shared<KeepUndefinedEvaluation>();
+        e->code = code;
+        e->done = std::move (done);
 
         const auto n = makeNonce();
         e->s.undefinedTag = n + ":u";
@@ -708,12 +743,13 @@ private:
 /** Wraps a WebView2-style evaluator (top-level undefined, a throw and a script that
     does not parse all arrive as a null result) so that an expression script reports
     undefined as var::undefined(). Every code path runs the code at most once, and
-    evaluations run one at a time in arrival order. A request still unanswered after
-    kEvalDeadlineMs fails its evaluation and every one queued behind it (those never
-    ran); a late answer is ignored and later evaluations run as usual. The returned
-    EvalFn holds a KeepUndefined (std::function::target): the bridge runs a request
-    that did not ask for `undefined` through its asWritten(), and cancels it when the
-    evaluator is replaced or the bridge stops. Dropping it without cancel() fails
+    these evaluations run one at a time in arrival order. A request still unanswered
+    after kEvalDeadlineMs fails its evaluation and every one queued behind it (those
+    never ran); a late answer is ignored and later evaluations run as usual. The
+    returned EvalFn holds a KeepUndefined (std::function::target): the bridge runs a
+    request that did not ask for `undefined` through its asWritten(), which submits
+    it at once with no deadline, and cancels the evaluator when it is replaced or the
+    bridge stops. Dropping it without cancel() fails
     what it still owes. Call it on the message thread. `nonce` makes each request's
     tags unguessable and `schedule` arms the deadline; tests pass their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,

@@ -39,16 +39,21 @@ together. What you may notice:
   client sends, still gets `null`, as from a 0.8.x host. Even when asked, a
   script that is not one expression statement keeps `null`, as the
   [known limits](docs/api.md#known-limits-on-windows-webview2) describe.
-- **Windows evals** run one at a time, in the order sent. A WebView2 request
-  left unanswered for 30 s fails its eval and the evals queued behind it (those
-  never ran). The limit is per request: an eval that waited in the queue, or
-  whose classification takes several requests, can take longer than 30 s in
-  all, and one fails after at most 30 s of a single request even when its
-  `timeoutMs` is longer. A script whose request or `timeoutMs` ran out may
-  still run later in the page. A request that does not ask for `undefined`
-  costs one `ExecuteScript` call; one that asks costs one for a plain
-  expression (two when it throws or its value serialises to `null`) and up to
-  nine for a statement script.
+- **Windows evals.** A request that does not ask for `undefined` (every 0.8.x
+  client's, and `eval_big`'s) goes to WebView2 at once, as in 0.8.x, in one
+  `ExecuteScript` call, with no deadline. The evals that ask run one at a time,
+  in the order sent; a WebView2 request of theirs left unanswered for 30 s
+  fails its eval and the asking evals queued behind it (those never ran). The
+  limit is per request: such an eval that waited in the queue, or whose
+  classification takes several requests, can take longer than 30 s in all, and
+  one fails after at most 30 s of a single request even when its `timeoutMs` is
+  longer. It costs one `ExecuteScript` call for a plain expression (two when it
+  throws or its value serialises to `null`) and up to nine for a statement
+  script. WebView2 runs scripts in the order they are submitted, so the
+  requests that do not ask run in the order sent among themselves; one may run
+  before an asking eval sent earlier that is still queued or being classified.
+  A script whose request or `timeoutMs` ran out may still run later in the
+  page.
 - **Page helpers** (`window.__wvd`) carry a revision, `window.__wvd.v`. A client
   that finds no revision or an older one (a 0.8.x client injected its bundle
   after a reload) injects its own again before using it. Every name the 0.8.1

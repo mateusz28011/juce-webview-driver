@@ -493,6 +493,8 @@ TEST_CASE ("WebViewDriver eval returns the evaluator result and surfaces its err
 
 // A WebView2 ExecuteScript whose callback never fires: the wrapped evaluator fails
 // that eval at its deadline (shortened here) and the bridge answers the next one.
+// The deadline belongs to the evals that ask for undefined (they run one at a
+// time); a request without keepUndefined has none, as in 0.8.x (see below).
 TEST_CASE ("WebViewDriver keeps answering evals after a WebView2 evaluation never completes",
            "[webview_driver][bridge][eval_completion]")
 {
@@ -512,8 +514,8 @@ TEST_CASE ("WebViewDriver keeps answering evals after a WebView2 evaluation neve
 
     auto c = authedClient (port, tokenOf (disc));
 
-    REQUIRE (sendLine (*c, R"j({"id":30,"op":"eval","code":"never()"})j"));
-    REQUIRE (sendLine (*c, R"j({"id":31,"op":"eval","code":"queued()"})j"));
+    REQUIRE (sendLine (*c, R"j({"id":30,"op":"eval","code":"never()","keepUndefined":true})j"));
+    REQUIRE (sendLine (*c, R"j({"id":31,"op":"eval","code":"queued()","keepUndefined":true})j"));
     // Both replies are written at the deadline, often in one read: split them here
     // (recvReply keeps only the first line of what it reads).
     juce::String both;
@@ -594,8 +596,9 @@ TEST_CASE ("WebViewDriver recovers an undefined eval result on WebView2 only for
 }
 
 // connect() run again replaces the evaluator: what the old one owes (an eval_big
-// job stuck in WebView2, an eval queued behind it) fails at once, and the old
-// WebView2's late answer dispatches nothing more.
+// job stuck in WebView2, an eval that asked for undefined and one that did not)
+// fails at once, and the old WebView2's late answers dispatch nothing more: the
+// eval_big job reads no chunk and sends no cleanup.
 TEST_CASE ("WebViewDriver fails the evals a replaced evaluator owes and ignores its late answers",
            "[webview_driver][bridge][eval_completion]")
 {
@@ -617,32 +620,33 @@ TEST_CASE ("WebViewDriver fails the evals a replaced evaluator owes and ignores 
 
     auto c = authedClient (port, tokenOf (disc));
     REQUIRE (sendLine (*c, R"j({"id":50,"op":"eval_big","code":"'x'.repeat(10)"})j"));
-    REQUIRE (sendLine (*c, R"j({"id":51,"op":"eval","code":"queued()","keepUndefined":true})j"));
+    REQUIRE (sendLine (*c, R"j({"id":51,"op":"eval","code":"optedIn()","keepUndefined":true})j"));
+    REQUIRE (sendLine (*c, R"j({"id":53,"op":"eval","code":"legacy()"})j"));
     const auto start = juce::Time::getMillisecondCounter();
-    while (oldSent.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+    while (oldSent.size() < 3 && juce::Time::getMillisecondCounter() - start < 3000)
         pumpMessages (5);
-    pumpMessages (50); // the eval reaches the queue behind the eval_big
-    REQUIRE (oldSent.size() == 1); // eval_big's init in flight, the eval queued
+    REQUIRE (oldSent.size() == 3); // eval_big's init, the opted-in eval and the legacy one in flight
+    CHECK (oldSent[2] == "legacy()");
 
     bridge.setEvalFunction ([] (const juce::String&, WebViewDriver::EvalCallback cb) { cb (true, juce::var (1), {}); });
 
-    const auto lines = recvLines (*c, 2, 3000);
-    REQUIRE (lines.size() == 2);
+    const auto lines = recvLines (*c, 3, 3000);
+    REQUIRE (lines.size() == 3);
     std::map<int, juce::var> byId;
     for (const auto& l : lines)
         byId[(int) l.getProperty ("id", -1)] = l;
-    for (const int id : { 50, 51 })
+    for (const int id : { 50, 51, 53 })
     {
         INFO ("id " << id << ": " << juce::JSON::toString (byId[id], true));
         CHECK_FALSE ((bool) byId[id].getProperty ("ok", true));
         CHECK (byId[id].getProperty ("error", {}).getProperty ("message", {}).toString().contains ("evaluator replaced"));
     }
-    CHECK (oldSent.size() == 1); // the eval_big cleanup was not sent to the old WebView
+    CHECK (oldSent.size() == 3); // the eval_big cleanup was not sent to the old WebView
 
     // The old WebView2 answers late: nothing more is sent or replied.
     for (auto& cb : oldWaiting)
         cb (true, juce::var (10), {});
-    CHECK (oldSent.size() == 1);
+    CHECK (oldSent.size() == 3);
     CHECK (recvRawLine (*c, 200).isEmpty());
 
     // The new evaluator answers.
@@ -688,6 +692,59 @@ TEST_CASE ("WebViewDriver stop lets go of a stuck evaluation, and a late answer 
     pumpMessages (20);
     CHECK (sent.size() == 1);         // no chunk read went out
     bridge.reset();
+}
+
+// A request without keepUndefined (a 0.8.x client, every eval_big request) goes to
+// WebView2 the moment it arrives, as in 0.8.x: it waits behind no unanswered
+// request, its own or an opted-in one, and no deadline fails it.
+TEST_CASE ("WebViewDriver submits an eval without keepUndefined to WebView2 at once, behind nothing and with no deadline",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_legacy_direct.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19331, disc);
+    REQUIRE (port != 0);
+
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> withheld;
+    int deadlines = 0;
+    bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+        [&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+        {
+            sent.push_back (script);
+            if (script.contains ("hold()")) { withheld.push_back (std::move (cb)); return; }
+            cb (true, juce::var (7), {});
+        },
+        [] { return juce::String ("N"); },
+        [&] (int, std::function<void()>) { ++deadlines; }));
+
+    auto c = authedClient (port, tokenOf (disc));
+
+    REQUIRE (sendLine (*c, R"j({"id":70,"op":"eval","code":"hold()"})j"));
+    REQUIRE (sendLine (*c, R"j({"id":71,"op":"eval","code":"second()"})j"));
+    const auto second = recvReply (*c, 3000);
+    REQUIRE ((int) second.getProperty ("id", -1) == 71);
+    REQUIRE ((bool) second.getProperty ("ok", false));
+    CHECK ((int) second.getProperty ("result", -1) == 7);
+    CHECK (sent == std::vector<juce::String> { "hold()", "second()" });
+    CHECK (deadlines == 0);
+
+    // An opted-in eval stuck in WebView2 does not hold one up either.
+    REQUIRE (sendLine (*c, R"j({"id":72,"op":"eval","code":"hold()","keepUndefined":true})j"));
+    REQUIRE (sendLine (*c, R"j({"id":73,"op":"eval","code":"third()"})j"));
+    const auto third = recvReply (*c, 3000);
+    REQUIRE ((int) third.getProperty ("id", -1) == 73);
+    CHECK ((int) third.getProperty ("result", -1) == 7);
+    CHECK (deadlines == 1); // the opted-in request's
+
+    // The first request answers late, and its reply goes out.
+    REQUIRE (withheld.size() == 2);
+    withheld[0] (true, juce::var (5), {});
+    const auto first = recvReply (*c, 3000);
+    REQUIRE ((int) first.getProperty ("id", -1) == 70);
+    CHECK ((int) first.getProperty ("result", -1) == 5);
+
+    bridge.stop();
 }
 
 // WKWebView reports a successful script whose value is `undefined` as a nil result,
@@ -1027,6 +1084,54 @@ TEST_CASE ("keepUndefined answers the evaluations in flight and queued when the 
     for (auto& t : timers)
         t();
     CHECK (results.size() == 2);
+}
+
+TEST_CASE ("keepUndefined's asWritten submits at once, and cancel fails what it has not answered",
+           "[webview_driver][eval_completion]")
+{
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    int timers = 0;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& s, WebViewDriver::EvalCallback cb)
+    {
+        sent.push_back (s);
+        waiting.push_back (std::move (cb));
+    },
+    [] { return juce::String ("N"); },
+    [&] (int, std::function<void()>) { ++timers; });
+    auto* k = evaluate.target<webview_driver::detail::KeepUndefined>();
+    REQUIRE (k != nullptr);
+
+    std::vector<std::pair<juce::String, juce::String>> results; // name, value or error
+    auto record = [&results] (juce::String name)
+    {
+        return [&results, name] (bool ok, juce::var v, juce::String e) { results.emplace_back (name, ok ? v.toString() : "error: " + e); };
+    };
+    evaluate ("optedIn()", record ("optedIn"));
+    k->asWritten ("first()",  record ("first"));
+    k->asWritten ("second()", record ("second"));
+    REQUIRE (sent.size() == 3); // neither waited for the opted-in request or each other
+    CHECK (sent[1] == "first()");
+    CHECK (sent[2] == "second()");
+    CHECK (timers == 1);        // the opted-in request's deadline only
+
+    waiting[2] (true, juce::var (2), {});
+    REQUIRE (results.size() == 1);
+    CHECK (results[0] == std::pair<juce::String, juce::String> ("second", "2"));
+
+    k->cancel ("not completed: evaluator replaced");
+    REQUIRE (results.size() == 3);
+    for (size_t i = 1; i < results.size(); ++i)
+        CHECK (results[i].second == "error: not completed: evaluator replaced");
+
+    // Late answers do nothing, and a later request is refused without being sent.
+    waiting[0] (true, juce::var ("N:u"), {});
+    waiting[1] (true, juce::var (1), {});
+    CHECK (results.size() == 3);
+    k->asWritten ("after()", record ("after"));
+    CHECK (sent.size() == 3);
+    REQUIRE (results.size() == 4);
+    CHECK (results[3] == std::pair<juce::String, juce::String> ("after", "error: not run: evaluator replaced"));
 }
 
 TEST_CASE ("keepUndefined finds the terminator of a large statement script in linear time",

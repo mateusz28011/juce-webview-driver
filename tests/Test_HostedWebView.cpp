@@ -791,16 +791,17 @@ TEST_CASE ("A hosted WebView runs pipelined evals in the order they were sent",
     HostedPage page (plainPage(), Evaluator::webView2Style);
     OPEN_PAGE (page)
 
-    // The first is a statement script, whose fallback takes several requests; the
-    // second (a 0.8.x client's request, run as written) and the third must still
-    // run after it.
+    // A 0.8.x client's request (run as written) goes to the WebView at once and
+    // runs first. Of the two that ask for undefined, the first is a statement
+    // script, whose fallback takes several requests; the second must still run
+    // after it.
+    const int legacy = page.send ("eval", { { "code", "v = v * 10" } });
     const int first  = page.send ("eval", { { "code", "v = 1; void 0" }, { "keepUndefined", true } });
-    const int second = page.send ("eval", { { "code", "v = v * 10" } });
-    const int third  = page.send ("eval", { { "code", "v = v + 2" }, { "keepUndefined", true } });
+    const int second = page.send ("eval", { { "code", "v = v + 2" }, { "keepUndefined", true } });
+    CHECK (HostedPage::describeReply (page.reply (legacy)) == "100");
     CHECK (HostedPage::describeReply (page.reply (first)) == "null");
-    CHECK (HostedPage::describeReply (page.reply (second)) == "10");
-    CHECK (HostedPage::describeReply (page.reply (third)) == "12");
-    CHECK (page.describe ("v") == "12");
+    CHECK (HostedPage::describeReply (page.reply (second)) == "3");
+    CHECK (page.describe ("v") == "3");
 
     CHECK_FALSE (page.tookFocus());
 }

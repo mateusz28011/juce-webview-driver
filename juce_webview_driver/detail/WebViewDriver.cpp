@@ -129,8 +129,9 @@ juce::var makeEvalReply (const juce::var& id, bool ok, const juce::var& result,
 }
 
 // Runs `code` through `fn`. keepUndefined()'s evaluator tells undefined from null
-// only when `recoverUndefined`; otherwise it runs the script as written, in one
-// request, as before it existed (WebView2's `null` for `undefined`). Any other
+// only when `recoverUndefined` (one at a time, with a deadline per request);
+// otherwise it submits the script as written at once, in one request with no
+// deadline, as before it existed (WebView2's `null` for `undefined`). Any other
 // evaluator runs the script as it always did.
 void runEval (const WebViewDriver::EvalFn& fn, const juce::String& code, bool recoverUndefined,
               WebViewDriver::EvalCallback done)
@@ -1825,7 +1826,8 @@ void WebViewDriver::setEvalFunction (EvalFn fn)
         old = std::exchange (impl->evalFn, std::move (fn));
     }
     // connect() again: the old evaluator's evals in flight and queued (eval_big
-    // jobs included) fail now with this error, not 30 s later or never.
+    // jobs included) fail now with this error, not 30 s later or never, and its
+    // late answers dispatch nothing.
     retireEvaluator (std::move (old), "not completed: evaluator replaced");
 }
 

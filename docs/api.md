@@ -191,8 +191,8 @@ On Windows this is opt-in: the client asks for it in each request
 (`keepUndefined`, see [the protocol](protocol.md)), and a request that does not
 ask, as a 0.8.x client sends, keeps `null`. Against a host built with a 0.8.x
 module an `undefined` value times out on macOS and Linux and is `null` on
-Windows. On Windows a single WebView2 request also fails after 30 s whatever
-`timeoutMs` says (see the known limits below). Values over ~100 KB stall WKWebView: use
+Windows. On Windows a single WebView2 request of an eval that asks also fails
+after 30 s whatever `timeoutMs` says (see the known limits below). Values over ~100 KB stall WKWebView: use
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
 
@@ -209,13 +209,18 @@ throws or its value serialises to `null`); a request that does not ask for
 with the expression whose value you need, or return JSON
 (`JSON.stringify(...)`).
 
-Evals run one at a time, in the order sent. A WebView2 request left unanswered
-for 30 s fails its eval and every eval queued behind it (those never ran). The
-limit is per request, not per eval: an eval that waited in the queue, or whose
+Evals that ask for `undefined` (every eval of a 0.9 client) run one at a time,
+in the order sent. A WebView2 request of theirs left unanswered for 30 s fails
+its eval and every asking eval queued behind it (those never ran). The limit is
+per request, not per eval: an eval that waited in the queue, or whose
 classification takes several requests, can take longer than 30 s in all, and a
-single request fails after 30 s even when `timeoutMs` is longer. A script whose
-request or `timeoutMs` ran out may still run in the page afterwards: the host
-cannot withdraw it from WebView2.
+single request fails after 30 s even when `timeoutMs` is longer. A request that
+does not ask (a 0.8.x client's, `eval_big`'s) goes to WebView2 at once, as in
+0.8.x, with no deadline and behind nothing. WebView2 runs scripts in the order
+they are submitted, so those requests run in the order sent among themselves;
+one may run before an asking eval sent earlier that is still queued or being
+classified. A script whose request or `timeoutMs` ran out may still run in the
+page afterwards: the host cannot withdraw it from WebView2.
 
 ### `page.evaluateAsync(expr, options?)`
 
