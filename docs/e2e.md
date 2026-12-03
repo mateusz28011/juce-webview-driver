@@ -84,10 +84,11 @@ sub-threshold slices — surrogate-pair-safe, so a chunk boundary never splits a
 surrogate pair. One socket round-trip instead of N.
 
 Against an older host (no `eval_big`), `readBig` falls back to a client-side loop:
-`window.__wvd.bigInit(key, expr)` stores the converted value under a per-call key
+`window.__wvd.bufInit(key, expr, lease)` stores the converted value under a per-call key
 (same conversion and surrogate-safe slicing as the host path, so concurrent reads
-never mix) and returns its length, then repeated `window.__wvd.bigAt(key, offset, chunk)`
-calls pull it in `{ chunk }` slices, and `bigFree(key)` releases it (default
+never mix) and returns its length, then repeated `window.__wvd.bufAt(key, offset, chunk)`
+calls pull it in `{ chunk }` slices, and `bufFree(key)` releases it (`bigInit`,
+`bigAt` and `bigFree` remain, as in 0.8.x, for older clients; default
 32 KB — 400 KB in ~13 chunks / tens of ms). The `chunk` option only affects this
 fallback path; it's ignored on a host with native `eval_big`, since the host picks its
 own sub-threshold slice size there.
