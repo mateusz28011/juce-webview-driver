@@ -73,7 +73,9 @@ function activatePid(pid) {
         if (process.platform !== 'darwin')
             return resolve(false);
         const script = `Application(${Math.trunc(pid)}).activate(); 'ok'`;
-        execFile('osascript', ['-l', 'JavaScript', '-e', script], (err, stdout) => resolve(!err && String(stdout).trim() === 'ok'));
+        // $WEBVIEW_DRIVER_OSASCRIPT swaps the binary, so tests can check the exact
+        // command without raising a real window.
+        execFile(process.env.WEBVIEW_DRIVER_OSASCRIPT || 'osascript', ['-l', 'JavaScript', '-e', script], (err, stdout) => resolve(!err && String(stdout).trim() === 'ok'));
     });
 }
 /** A logger that appends timestamped action lines to ONE file and (by default)
@@ -829,30 +831,44 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
     // unref() keeps the client socket from holding Node open on its own, but an
     // abandoned connection still pins the host's server handle.
     let caps;
+    let page;
     try {
-        if (resolvedToken)
-            await session.request({ op: 'auth', token: resolvedToken });
+        if (resolvedToken) {
+            const auth = await session.request({ op: 'auth', token: resolvedToken });
+            // A selected instance must be the bridge that issued the record: a refused
+            // token means the port now belongs to someone else. (Legacy connect() keeps
+            // going, as it always has, and fails later on the first op.)
+            if (selected && auth.ok !== true)
+                throw new Error(`port ${resolvedPort} rejected the instance's token; the instance exited or its port was reused — select the instance again`);
+        }
         // Negotiate up front (one loopback round-trip): the client and the host's C++
         // module version independently, so this is what turns a stale module pin into
         // a named mismatch instead of a late `unknown op` or an unchecked reply.
         caps = await handshake(session);
-        // A record names a process as well as a port. If that host exited and the
-        // port now belongs to another bridge (whose token happened to match, or which
-        // runs without auth), say so instead of driving the wrong app.
-        if (selected && typeof selected.pid === 'number' && caps?.pid !== undefined && caps.pid !== selected.pid)
-            throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
-                + '(the instance exited and its port was reused); select the instance again');
+        // A record names a process as well as a port. Confirm that process against
+        // the authenticated `hello` reply, or say why it cannot be confirmed, instead
+        // of driving the wrong app.
+        if (selected) {
+            if (typeof selected.pid !== 'number')
+                throw new Error(`the selected instance record has no pid, so port ${resolvedPort} cannot be confirmed as that instance`);
+            if (caps?.pid === undefined)
+                throw new Error(`the bridge on port ${resolvedPort} does not report its pid (its juce_webview_driver module predates it), `
+                    + 'so it cannot be confirmed as the selected instance; update the module or connect by port');
+            if (caps.pid !== selected.pid)
+                throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
+                    + '(the instance exited and its port was reused); select the instance again');
+        }
         requireOp(caps, 'eval', 'connect()'); // the helpers below, and every locator, ride on it
         await session.injectHelpers(); // once here; evalWvd re-injects after a page reload
+        page = new Page(session, { defaultTimeout: timeout, interval, log: logger, backendTimeoutMs, caps });
+        page.logFile = file; // where actions are being written (null if a custom log fn was passed)
+        if (activateHost && await page.activate())
+            await sleep(300);
     }
     catch (e) {
         session.close();
         throw e;
     }
-    const page = new Page(session, { defaultTimeout: timeout, interval, log: logger, backendTimeoutMs, caps });
-    page.logFile = file; // where actions are being written (null if a custom log fn was passed)
-    if (activateHost && await page.activate())
-        await sleep(300);
     return page;
 }
 export class Page {

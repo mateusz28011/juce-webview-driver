@@ -50,17 +50,26 @@ export interface WaitForInstanceOptions {
     /** Abort the wait; the promise rejects with the signal's reason. */
     signal?: AbortSignal;
 }
+/** Why waitForInstance() found no instance to hand back. Branch on `code`:
+ *  - `'INSTANCE_NOT_FOUND'`: no confirmed running instance matched within the timeout;
+ *  - `'INSTANCE_AMBIGUOUS'`: an explicit selector matched more than one. */
+export declare class InstanceSelectionError extends Error {
+    readonly code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS';
+    constructor(code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS', message: string);
+}
 /** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
  *  to appear. Resolves with ONE discovery record (port and token together).
  *
- *  - Only live per-port records count (see listInstances): a record whose host
- *    process exited is skipped. The legacy single file is not consulted.
- *  - An explicit selector that matches more than one instance rejects at once,
- *    naming them — narrow it rather than get an arbitrary one. An empty selector
- *    resolves to the lowest live port, like connect() without options.
- *  - A record cannot prove its port was not reused after its host died and its
- *    pid was recycled: connect({ instance }) confirms the pid against the
- *    authenticated `hello` reply before handing back a Page.
+ *  - A record counts only once it is confirmed: it names a live pid, and the
+ *    bridge on its port accepts its token and reports that same pid in `hello`.
+ *    So a stale file, a reused port or pid, and a host whose module predates the
+ *    `hello` pid are never selected. The legacy single file is not consulted.
+ *  - An explicit selector that matches more than one instance rejects at once
+ *    (InstanceSelectionError, code `'INSTANCE_AMBIGUOUS'`), naming them — narrow
+ *    it rather than get an arbitrary one. An empty selector resolves to the
+ *    lowest confirmed port.
+ *  - Nothing confirmed within `timeout`: InstanceSelectionError, code
+ *    `'INSTANCE_NOT_FOUND'`. A bad selector or option: TypeError.
  *
  *    const t = Date.now();
  *    launchHost();

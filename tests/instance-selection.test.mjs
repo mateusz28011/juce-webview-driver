@@ -2,9 +2,13 @@
  * instance-selection.test.mjs — waitForInstance() (./shared) and connect({ instance }).
  *
  * Discovery records are written into a temporary HOME, so these tests never see
- * (or disturb) a bridge running on this machine. connect() is pointed at a tiny
- * scripted bridge that answers auth/hello/eval, with the `pid` its hello reports
- * under the test's control.
+ * (or disturb) a bridge running on this machine. Each record points at a tiny
+ * scripted bridge that checks the token, answers auth/hello/eval, and reports a
+ * `pid` under the test's control: waitForInstance verifies a record against the
+ * bridge on its port before selecting it.
+ *
+ * No test activates a real app: page.activate() runs a fake `osascript` named by
+ * $WEBVIEW_DRIVER_OSASCRIPT that only records its arguments.
  */
 
 import { test, beforeEach, afterEach } from 'node:test';
@@ -16,18 +20,21 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 import { connect } from '../tools/e2e.mjs';
-import { parseHello, waitForInstance } from '../tools/shared.mjs';
+import { InstanceSelectionError, parseHello, waitForInstance } from '../tools/shared.mjs';
 
-let home, saved;
+let home, saved, servers;
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-inst-'));
   saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
-            WEBVIEW_DRIVER_PORT: process.env.WEBVIEW_DRIVER_PORT, WEBVIEW_DRIVER_TOKEN: process.env.WEBVIEW_DRIVER_TOKEN };
+            WEBVIEW_DRIVER_PORT: process.env.WEBVIEW_DRIVER_PORT, WEBVIEW_DRIVER_TOKEN: process.env.WEBVIEW_DRIVER_TOKEN,
+            WEBVIEW_DRIVER_OSASCRIPT: process.env.WEBVIEW_DRIVER_OSASCRIPT };
   process.env.HOME = home; process.env.USERPROFILE = home;
   delete process.env.WEBVIEW_DRIVER_PORT; delete process.env.WEBVIEW_DRIVER_TOKEN;
   fs.mkdirSync(path.join(home, '.juce_webview_driver.d'));
+  servers = [];
 });
 afterEach(() => {
+  for (const s of servers) { s.close(); for (const c of s.conns) c.destroy(); }
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -38,17 +45,75 @@ const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
 // A live pid that is not ours, so two records can carry different live pids.
 const otherLivePid = process.ppid;
 
-test('waitForInstance: an empty selector keeps the default pick (lowest live port)', async () => {
-  register({ port: 9002, token: 'B', pid: process.pid, label: 'b' });
-  register({ port: 9001, token: 'A', pid: process.pid, label: 'a' });
+/** A scripted bridge: `token` is required by auth, `pid` goes into hello (omit it
+ *  to play a module older than the pid field). Records every auth token and how
+ *  many sockets were opened and closed. */
+function startBridge({ pid, token = null } = {}) {
+  const state = { tokens: [], sockets: 0, closed: 0 };
+  const server = net.createServer((sock) => {
+    state.sockets++;
+    server.conns.add(sock);
+    sock.on('close', () => { state.closed++; server.conns.delete(sock); });
+    sock.on('error', () => {});
+    let acc = '', authed = token === null;
+    sock.on('data', (d) => {
+      acc += d.toString('utf8');
+      let nl;
+      while ((nl = acc.indexOf('\n')) >= 0) {
+        const line = acc.slice(0, nl); acc = acc.slice(nl + 1);
+        const m = JSON.parse(line);
+        const reply = (o) => sock.write(JSON.stringify({ id: m.id, op: m.op, ok: true, ...o }) + '\n');
+        const refuse = () => sock.write(JSON.stringify({ id: m.id, op: m.op, ok: false, error: { code: 'AUTH_REQUIRED', message: 'auth required' } }) + '\n');
+        if (m.op === 'auth') {
+          state.tokens.push(m.token);
+          if (token !== null && m.token !== token) { refuse(); continue; }
+          authed = true; reply({}); continue;
+        }
+        if (!authed) { refuse(); continue; }
+        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: token !== null, ...(pid ? { pid } : {}) });
+        else if (m.op === 'eval') reply({ result: 'ok' });
+        else reply({});
+      }
+    });
+  });
+  server.conns = new Set();
+  servers.push(server);
+  return new Promise((res) => server.listen(0, '127.0.0.1', () => res({ server, state, port: server.address().port })));
+}
+
+/** Start a bridge and publish a matching discovery record for it. */
+async function live({ token = 'T', pid = process.pid, ...fields } = {}) {
+  const b = await startBridge({ pid, token });
+  register({ port: b.port, token, pid, ...fields });
+  return b;
+}
+
+/** A port nothing listens on (bound, then released). */
+async function freePort() {
+  const s = net.createServer();
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  const { port } = s.address();
+  await new Promise((r) => s.close(r));
+  return port;
+}
+
+const settled = (state) => new Promise((resolve) => {
+  const t0 = Date.now();
+  const check = () => (state.closed === state.sockets || Date.now() - t0 > 2000 ? resolve() : setTimeout(check, 10));
+  check();
+});
+
+test('waitForInstance: an empty selector picks the lowest verified port', async () => {
+  const a = await live({ token: 'A', label: 'a' });
+  const b = await live({ token: 'B', label: 'b' });
   const r = await waitForInstance();
-  assert.equal(r.port, 9001);
-  assert.equal(r.token, 'A', 'port and token come from the same record');
+  assert.equal(r.port, Math.min(a.port, b.port));
+  assert.equal(r.token, a.port < b.port ? 'A' : 'B', 'port and token come from the same record');
 });
 
 test('waitForInstance: selects by label (string or RegExp), pid and processName', async () => {
-  register({ port: 9001, token: 'A', pid: process.pid, processName: 'Host', label: 'Synth A' });
-  register({ port: 9002, token: 'B', pid: otherLivePid, processName: 'Other', label: 'Synth B' });
+  await live({ token: 'A', pid: process.pid, processName: 'Host', label: 'Synth A' });
+  await live({ token: 'B', pid: otherLivePid, processName: 'Other', label: 'Synth B' });
   assert.equal((await waitForInstance({ label: 'Synth B' })).token, 'B');
   assert.equal((await waitForInstance({ label: /A$/ })).token, 'A');
   assert.equal((await waitForInstance({ pid: otherLivePid })).token, 'B');
@@ -56,41 +121,69 @@ test('waitForInstance: selects by label (string or RegExp), pid and processName'
 });
 
 test('waitForInstance: startedAfter keeps only instances started at or after the time', async () => {
-  register({ port: 9001, token: 'OLD', pid: process.pid, startedAt: '2026-01-01T10:00:00.000Z' });
-  register({ port: 9002, token: 'NEW', pid: process.pid, startedAt: '2026-01-01T10:00:05.000Z' });
-  register({ port: 9003, token: 'UNKNOWN', pid: process.pid }); // no startedAt: cannot satisfy startedAfter
+  await live({ token: 'OLD', startedAt: '2026-01-01T10:00:00.000Z' });
+  await live({ token: 'NEW', startedAt: '2026-01-01T10:00:05.000Z' });
+  await live({ token: 'UNKNOWN' }); // no startedAt: cannot satisfy startedAfter
   assert.equal((await waitForInstance({ startedAfter: '2026-01-01T10:00:01Z' })).token, 'NEW');
   assert.equal((await waitForInstance({ startedAfter: new Date('2026-01-01T10:00:05.000Z') })).token, 'NEW', 'inclusive');
   assert.equal((await waitForInstance({ startedAt: '2026-01-01T10:00:00.000Z' })).token, 'OLD');
 });
 
 test('waitForInstance: an explicit selector matching several instances is rejected, naming them', async () => {
-  register({ port: 9001, token: 'A', pid: process.pid, label: 'x' });
-  register({ port: 9002, token: 'B', pid: process.pid, label: 'x' });
+  const a = await live({ token: 'A', label: 'x' });
+  const b = await live({ token: 'B', label: 'x' });
   await assert.rejects(() => waitForInstance({ pid: process.pid }), (e) => {
+    assert.ok(e instanceof InstanceSelectionError);
+    assert.equal(e.code, 'INSTANCE_AMBIGUOUS');
     assert.match(e.message, /2 running instances match/);
-    assert.match(e.message, /port 9001/);
-    assert.match(e.message, /port 9002/);
+    assert.match(e.message, new RegExp(`port ${a.port}`));
+    assert.match(e.message, new RegExp(`port ${b.port}`));
     return true;
   });
 });
 
-test('waitForInstance: records of exited hosts are ignored', async () => {
-  register({ port: 9001, token: 'STALE', pid: deadPid(), label: 'x' });
-  register({ port: 9002, token: 'LIVE', pid: process.pid, label: 'x' });
-  assert.equal((await waitForInstance({ label: 'x' })).token, 'LIVE', 'the dead record neither matches nor makes it ambiguous');
+test('waitForInstance: records that cannot be confirmed are never selected', async () => {
+  await live({ token: 'LIVE', label: 'x' });
+  // The host exited: its pid is gone.
+  const gone = await startBridge({ pid: process.pid, token: 'GONE' });
+  register({ port: gone.port, token: 'GONE', pid: deadPid(), label: 'x' });
+  // No pid at all (a host too old to publish one).
+  const nopid = await startBridge({ pid: process.pid, token: 'NOPID' });
+  register({ port: nopid.port, token: 'NOPID', label: 'x' });
+  // The pid was recycled: a live process, but the bridge on the port reports another.
+  const reused = await startBridge({ pid: otherLivePid, token: 'REUSED' });
+  register({ port: reused.port, token: 'REUSED', pid: process.pid, label: 'x' });
+  // A listener that refuses the record's token (the port went to another bridge).
+  const stranger = await startBridge({ pid: process.pid, token: 'SOMEONE-ELSE' });
+  register({ port: stranger.port, token: 'MINE', pid: process.pid, label: 'x' });
+  // Nothing listens on the port any more.
+  register({ port: await freePort(), token: 'CLOSED', pid: process.pid, label: 'x' });
+  // A malformed record.
+  register({ port: 70000, token: 'BAD', pid: process.pid, label: 'x' });
+  assert.equal((await waitForInstance({ label: 'x' })).token, 'LIVE', 'only the confirmed record matches, so it is not ambiguous');
+  for (const b of [reused, stranger]) await settled(b.state);
+  assert.equal(reused.state.closed, reused.state.sockets, 'verification sockets are closed');
+});
+
+test('waitForInstance: an older bridge without a hello pid is not selected', async () => {
+  const old = await startBridge({ token: 'OLD' });
+  register({ port: old.port, token: 'OLD', pid: process.pid, label: 'old' });
+  await assert.rejects(() => waitForInstance({ label: 'old' }, { timeout: 0 }), { code: 'INSTANCE_NOT_FOUND' });
 });
 
 test('waitForInstance: waits for a matching instance to appear', async () => {
-  setTimeout(() => register({ port: 9005, token: 'LATE', pid: process.pid, label: 'late' }), 120);
+  setTimeout(() => { void live({ token: 'LATE', label: 'late' }); }, 120);
   const r = await waitForInstance({ label: 'late' }, { timeout: 3000, interval: 20 });
   assert.equal(r.token, 'LATE');
 });
 
 test('waitForInstance: times out with what it saw', async () => {
-  register({ port: 9001, token: 'A', pid: process.pid, label: 'other' });
-  await assert.rejects(() => waitForInstance({ label: 'missing' }, { timeout: 120, interval: 20 }),
-    /no running instance matches \{"label":"missing"\} within 120ms.*port 9001/s);
+  const a = await live({ token: 'A', label: 'other' });
+  await assert.rejects(() => waitForInstance({ label: 'missing' }, { timeout: 120, interval: 20 }), (e) => {
+    assert.equal(e.code, 'INSTANCE_NOT_FOUND');
+    assert.match(e.message, new RegExp(`no running instance matches \\{"label":"missing"\\} within 120ms.*port ${a.port}`, 's'));
+    return true;
+  });
 });
 
 test('waitForInstance: an abort signal stops the wait', async () => {
@@ -100,9 +193,11 @@ test('waitForInstance: an abort signal stops the wait', async () => {
   await assert.rejects(() => waitForInstance({}, { signal: AbortSignal.abort() }), { name: 'AbortError' });
 });
 
-test('waitForInstance: rejects unknown selector keys and bad values', async () => {
+test('waitForInstance: rejects unknown selector keys, bad values and non-finite wait options', async () => {
   await assert.rejects(() => waitForInstance({ lable: 'x' }), /unknown instance selector key "lable"/);
   await assert.rejects(() => waitForInstance({ startedAfter: 'not a date' }), /startedAfter/);
+  for (const opts of [{ timeout: NaN }, { timeout: -1 }, { timeout: Infinity }, { interval: 0 }, { interval: NaN }])
+    await assert.rejects(() => waitForInstance({}, opts), TypeError, JSON.stringify(opts));
 });
 
 test('parseHello keeps the host pid when the reply carries one', () => {
@@ -113,70 +208,56 @@ test('parseHello keeps the host pid when the reply carries one', () => {
 
 // ---- connect({ instance }) --------------------------------------------------
 
-function startBridge({ pid } = {}) {
-  const state = { tokens: [] };
-  const server = net.createServer((sock) => {
-    sock.on('error', () => {});
-    let acc = '';
-    sock.on('data', (d) => {
-      acc += d.toString('utf8');
-      let nl;
-      while ((nl = acc.indexOf('\n')) >= 0) {
-        const line = acc.slice(0, nl); acc = acc.slice(nl + 1);
-        const m = JSON.parse(line);
-        if (m.op === 'auth') state.tokens.push(m.token);
-        const reply = (o) => sock.write(JSON.stringify({ id: m.id, op: m.op, ok: true, ...o }) + '\n');
-        if (m.op === 'hello') reply({ protocolVersion: 2, platform: 'linux', ops: ['hello', 'auth', 'eval'], authRequired: true, ...(pid ? { pid } : {}) });
-        else if (m.op === 'eval') reply({ result: 'ok' });
-        else reply({});
-      }
-    });
-  });
-  return new Promise((res) => server.listen(0, '127.0.0.1', () => res({ server, state, port: server.address().port })));
-}
-
 test('connect({ instance: selector }) connects to the selected record with its own token', async () => {
-  const a = await startBridge({ pid: process.pid });
-  const b = await startBridge({ pid: otherLivePid });
+  const a = await live({ token: 'TA', pid: process.pid, label: 'a' });
+  const b = await live({ token: 'TB', pid: otherLivePid, label: 'b' });
+  const page = await connect({ instance: { label: 'b' }, log: () => {} });
   try {
-    register({ port: a.port, token: 'TA', pid: process.pid, label: 'a' });
-    register({ port: b.port, token: 'TB', pid: otherLivePid, label: 'b' });
-    const page = await connect({ instance: { label: 'b' }, log: () => {} });
-    try {
-      assert.deepEqual(b.state.tokens, ['TB']);
-      assert.deepEqual(a.state.tokens, []);
-      assert.equal(page.caps.pid, otherLivePid);
-    } finally { page.close(); }
-  } finally { a.server.close(); b.server.close(); }
+    assert.ok(b.state.tokens.length >= 1 && b.state.tokens.every((t) => t === 'TB'));
+    assert.ok(a.state.tokens.every((t) => t === 'TA'), 'the other bridge only ever saw its own token');
+    assert.equal(page.caps.pid, otherLivePid);
+  } finally { page.close(); }
 });
 
 test('connect({ instance: record }) uses that record and ignores the port/token environment', async () => {
-  const a = await startBridge({ pid: process.pid });
-  try {
-    process.env.WEBVIEW_DRIVER_PORT = '1'; process.env.WEBVIEW_DRIVER_TOKEN = 'ENV';
-    const page = await connect({ instance: { port: a.port, token: 'REC', pid: process.pid }, log: () => {} });
-    page.close();
-    assert.deepEqual(a.state.tokens, ['REC']);
-  } finally { a.server.close(); }
+  const a = await startBridge({ pid: process.pid, token: 'REC' });
+  process.env.WEBVIEW_DRIVER_PORT = '1'; process.env.WEBVIEW_DRIVER_TOKEN = 'ENV';
+  const page = await connect({ instance: { port: a.port, token: 'REC', pid: process.pid }, log: () => {} });
+  page.close();
+  assert.deepEqual(a.state.tokens, ['REC']);
 });
 
 test('connect({ instance }) waits for the instance when instanceTimeout is set', async () => {
-  const a = await startBridge({ pid: process.pid });
-  try {
-    setTimeout(() => register({ port: a.port, token: 'LATE', pid: process.pid, label: 'late' }), 100);
-    const page = await connect({ instance: { label: 'late' }, instanceTimeout: 3000, log: () => {} });
-    page.close();
-    assert.deepEqual(a.state.tokens, ['LATE']);
-  } finally { a.server.close(); }
+  setTimeout(() => { void live({ token: 'LATE', label: 'late' }); }, 100);
+  const page = await connect({ instance: { label: 'late' }, instanceTimeout: 3000, log: () => {} });
+  page.close();
 });
 
 test('connect({ instance }) fails when the port now belongs to another process (port reuse)', async () => {
-  const a = await startBridge({ pid: otherLivePid });
-  try {
-    await assert.rejects(
-      () => connect({ instance: { port: a.port, token: 'T', pid: process.pid }, log: () => {} }),
-      new RegExp(`served by pid ${otherLivePid}, not the selected instance's pid ${process.pid}`));
-  } finally { a.server.close(); }
+  const a = await startBridge({ pid: otherLivePid, token: 'T' });
+  await assert.rejects(
+    () => connect({ instance: { port: a.port, token: 'T', pid: process.pid }, log: () => {} }),
+    new RegExp(`served by pid ${otherLivePid}, not the selected instance's pid ${process.pid}`));
+  await settled(a.state);
+  assert.equal(a.state.closed, a.state.sockets, 'the socket is closed');
+});
+
+test('connect({ instance }) requires a confirmed pid and an accepted token', async () => {
+  const old = await startBridge({ token: 'T' }); // no pid in hello
+  await assert.rejects(() => connect({ instance: { port: old.port, token: 'T', pid: process.pid }, log: () => {} }),
+    /does not report its pid/);
+  const b = await startBridge({ pid: process.pid, token: 'RIGHT' });
+  await assert.rejects(() => connect({ instance: { port: b.port, token: 'WRONG', pid: process.pid }, log: () => {} }),
+    /rejected the instance's token/);
+  await assert.rejects(() => connect({ instance: { port: b.port, token: 'RIGHT' }, log: () => {} }),
+    /record has no pid/);
+});
+
+test('legacy connect() without instance is unchanged: no pid needed', async () => {
+  const old = await startBridge({ token: 'T' });
+  const page = await connect({ port: old.port, token: 'T', log: () => {} });
+  assert.equal(page.caps.pid, undefined);
+  page.close();
 });
 
 test('connect({ instance }) refuses an explicit port or token alongside it', async () => {
@@ -184,13 +265,46 @@ test('connect({ instance }) refuses an explicit port or token alongside it', asy
   await assert.rejects(() => connect({ instance: { label: 'x' }, token: 'T', log: () => {} }), /either `instance` or `port`\/`token`/);
 });
 
-test('page.activate() targets the hello pid, and needs one', async () => {
-  const a = await startBridge({ pid: deadPid() }); // no app has this pid: activation reports false
-  const old = await startBridge({});                // an older host: no pid in hello
+// ---- activation (fake osascript only) ------------------------------------------
+
+/** A stand-in `osascript` that records its arguments and prints `ok`. */
+function fakeOsascript() {
+  const dir = fs.mkdtempSync(path.join(home, 'osa-'));
+  const log = path.join(dir, 'calls.jsonl');
+  const bin = path.join(dir, 'osascript');
+  fs.writeFileSync(bin, `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.stdout.write('ok\\n');\n`);
+  fs.chmodSync(bin, 0o755);
+  process.env.WEBVIEW_DRIVER_OSASCRIPT = bin;
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+}
+
+test('page.activate() sends the hello pid to osascript (macOS) and needs a pid', async () => {
+  const calls = fakeOsascript();
+  const a = await startBridge({ pid: 4242, token: 'T' });
+  const page = await connect({ port: a.port, token: 'T', log: () => {} });
   try {
-    const page = await connect({ port: a.port, token: 'T', log: () => {} });
-    try { assert.equal(await page.activate(), false); } finally { page.close(); }
-    const legacy = await connect({ port: old.port, token: 'T', log: () => {} });
-    try { await assert.rejects(() => legacy.activate(), /needs the host pid/); } finally { legacy.close(); }
-  } finally { a.server.close(); old.server.close(); }
+    const raised = await page.activate();
+    if (process.platform === 'darwin') {
+      assert.equal(raised, true);
+      assert.deepEqual(calls(), [['-l', 'JavaScript', '-e', "Application(4242).activate(); 'ok'"]]);
+    } else {
+      assert.equal(raised, false);
+      assert.deepEqual(calls(), [], 'nothing runs off macOS');
+    }
+  } finally { page.close(); }
+  const old = await startBridge({ token: 'T' });
+  const legacy = await connect({ port: old.port, token: 'T', log: () => {} });
+  try { await assert.rejects(() => legacy.activate(), /needs the host pid/); } finally { legacy.close(); }
+});
+
+test('connect({ activateHost }) activates the confirmed host, and closes the socket when it cannot', async () => {
+  const calls = fakeOsascript();
+  await live({ token: 'T', pid: process.pid, label: 'a' });
+  const page = await connect({ instance: { label: 'a' }, activateHost: true, log: () => {} });
+  page.close();
+  if (process.platform === 'darwin') assert.deepEqual(calls().map((c) => c[3]), [`Application(${process.pid}).activate(); 'ok'`]);
+  const old = await startBridge({ token: 'T' });
+  await assert.rejects(() => connect({ port: old.port, token: 'T', activateHost: true, log: () => {} }), /needs the host pid/);
+  await settled(old.state);
+  assert.equal(old.state.closed, old.state.sockets, 'the socket is closed on that failure');
 });

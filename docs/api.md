@@ -59,10 +59,15 @@ const page2 = await connect({ instance: { label: 'Synth B' } }); // a specific r
 | `logEcho` | `true` | Whether the default logger echoes to stderr. |
 
 Errors: the socket cannot connect (`ECONNREFUSED`); the host speaks a newer
-protocol major; the host lacks the `eval` op; with `instance`, no instance matches,
-several match an explicit selector, or the host's `hello` pid differs from the
-record's (`port N is served by pid A, not the selected instance's pid B`) — the
-record's host exited and its port was reused.
+protocol major; the host lacks the `eval` op. With `instance`, also: no instance
+matches or several match an explicit selector
+([`InstanceSelectionError`](#instanceselectionerror)); the bridge refuses the
+record's token (`port N rejected the instance's token`); the record has no pid or
+the host does not report one in `hello` (`does not report its pid`), so it cannot
+be confirmed; or the `hello` pid differs from the record's (`port N is served by
+pid A, not the selected instance's pid B`) — the record's host exited and its port
+was reused. Without `instance`, `connect()` checks none of these, as before. Any
+failure, `activateHost` included, closes the socket before rejecting.
 
 ### `activateApp(name)`
 
@@ -293,7 +298,10 @@ id it reported in its authenticated `hello` (macOS, an Apple event to that proce
 Resolves `false` on other platforms or when activation failed. Throws when the
 host does not report its pid (a module older than the feature). Use it, or
 `connect({ activateHost: true })`, instead of `activateApp(name)` when several
-copies of an app run.
+copies of an app run. It runs `osascript -l JavaScript -e "Application(<pid>).activate(); 'ok'"`;
+`$WEBVIEW_DRIVER_OSASCRIPT` names another binary to run in its place, so a test
+can check the command without raising a window. Whether the window really comes
+to the front is not yet checked by the module (issue #30).
 
 ### `page.capabilities()`
 
@@ -444,16 +452,21 @@ What one actionability probe returns (and what locator assertions resolve with):
 `waitForInstance(selector?: InstanceSelector, { timeout = 10000, interval = 100, signal }?: WaitForInstanceOptions): Promise<InstanceRecord>`
 — resolve the running bridge the selector names, waiting for it to appear.
 
-- Only live per-port records count: a record whose host process exited is
-  skipped. The legacy single file is not consulted.
-- An explicit selector that matches more than one instance rejects at once,
-  listing them (`2 running instances match {…}: port …, pid …`). An empty selector
-  resolves to the lowest live port, like `connect()` without options.
-- Rejects on timeout (`no running instance matches {…} within <ms>ms; running: …`),
-  on an unknown selector key or invalid time (`TypeError`), and with the
-  signal's reason when `signal` aborts.
-- A record cannot prove its port still belongs to its host. `connect({ instance })`
-  compares the pid in the authenticated `hello` with the record's.
+- A record counts only once confirmed: it has a valid port and a live pid, and
+  the bridge on that port accepts the record's token and reports the same pid in
+  `hello`. A stale file, a reused port or pid, a malformed record and a host whose
+  module predates the `hello` pid are never selected. The legacy single file is
+  not consulted.
+- An explicit selector that matches more than one confirmed instance rejects at
+  once with [`InstanceSelectionError`](#instanceselectionerror) code
+  `INSTANCE_AMBIGUOUS`, listing them (`2 running instances match {…}: port …, pid …`).
+  An empty selector resolves to the lowest confirmed port.
+- Rejects with code `INSTANCE_NOT_FOUND` on timeout (`no running instance matches
+  {…} within <ms>ms; registered …`); with `TypeError` on an unknown selector key, an
+  invalid time, a `timeout` that is not a finite number `>= 0` or an `interval`
+  that is not a finite number `> 0`; and with the signal's reason when `signal` aborts.
+- `connect({ instance })` checks the pid in the authenticated `hello` again, since
+  the instance can exit between selection and connection.
 
 ```js
 import { waitForInstance } from 'juce-webview-driver/shared';
@@ -462,6 +475,16 @@ launchHost();
 const rec = await waitForInstance({ processName: 'My Synth', startedAfter: t0 }, { timeout: 20000 });
 const page = await connect({ instance: rec, activateHost: true });
 ```
+
+### `InstanceSelectionError`
+
+`class InstanceSelectionError extends Error` — thrown by `waitForInstance` (and so
+by `connect({ instance })`). Branch on `code`:
+
+| `code` | Meaning |
+|---|---|
+| `INSTANCE_NOT_FOUND` | No confirmed running instance matched within the timeout. |
+| `INSTANCE_AMBIGUOUS` | An explicit selector matched more than one; narrow it. |
 
 ### `InstanceSelector`
 
