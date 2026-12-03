@@ -486,3 +486,25 @@ test('hitPoint with a position refuses a point clipped by the viewport', () => {
   assert.ok(W.hitPoint(target, { x: 10, y: 5 }), 'visible part');
   assert.equal(W.hitPoint(target, { x: 30, y: 5 }), null, 'past the right edge of the viewport');
 });
+
+test('hitAt/stateAt/revealAt keep the exact point when an older client re-injects its helpers', () => {
+  // Several clients share one page. An older one re-injects its bundle, replacing
+  // W.hitPoint/W.state/W.visibleRect/... with versions that ignore a position.
+  // The position-aware entry points this client calls must not depend on them.
+  const target = el({ rect: { x: 0, y: 0, w: 100, h: 20 }, scrollIntoView: () => {} });
+  const seen = [];
+  const W = installHelpers({ elementFromPoint: (x, y) => { seen.push([x, y]); return target; }, viewport: { w: 800, h: 600 } });
+  const centre = (e) => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, top: e }; };
+  W.hitPoint = (e) => centre(e);
+  W.visibleRect = () => ({ l: -1e6, t: -1e6, r: 1e6, b: 1e6 });
+  W.owns = () => true;
+  W.flatParent = () => null;
+  W.state = (e) => ({ hit: !!centre(e), legacy: true });
+  W.scrollIntoViewIfNeeded = () => false;
+  const hit = W.hitAt(target, { x: 30, y: 5 });
+  assert.equal(hit.x, 30, 'the requested x, not the centre (50)');
+  assert.deepEqual(seen, [[30, 5]]);
+  assert.equal(W.stateAt(target, { x: 30, y: 5 }).legacy, undefined, 'stateAt is this client\'s own');
+  assert.equal(W.stateAt(target, { x: 130, y: 5 }).hit, false, 'a point outside the box is not hittable');
+  assert.equal(W.revealAt(target, { x: 30, y: 5 }), false, 'unclipped: nothing to scroll');
+});

@@ -163,14 +163,14 @@ export const PAGE_HELPERS = `(() => {
   W.pick = function (sel, idx) { var a = W.resolveAll(sel); if (!a.length) return null; return (idx === null || idx === undefined || idx < 0) ? a[a.length - 1] : a[idx]; };
   // Flat-tree parent: a slotted node's slot, a shadow root's host, else the parent
   // node; null at the document. Clipping ancestors can live inside a shadow root.
-  W.flatParent = function (n) {
+  var flatParent = W.flatParent = function (n) {
     if (n.assignedSlot) return n.assignedSlot;
     var p = n.parentNode;
     if (!p || p.nodeType === 9) return null;
     return p.nodeType === 11 ? (p.host || null) : p;
   };
   // n is el or one of its composed (shadow-including) descendants.
-  W.owns = function (el, n) {
+  var owns = W.owns = function (el, n) {
     if (n === el || (typeof el.contains === 'function' && el.contains(n))) return true;
     for (var x = n; x; x = x.parentNode || x.host) if (x === el) return true;
     return false;
@@ -201,7 +201,7 @@ export const PAGE_HELPERS = `(() => {
   // flat tree, a position:fixed box skips ancestors until one that establishes a
   // containing block for it (transform, filter, contain, ...), an absolute box
   // until a positioned one or such an ancestor.
-  W.visibleRect = function (el) {
+  var visibleRect = W.visibleRect = function (el) {
     var de = document.documentElement;
     var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
     var r = el.getBoundingClientRect();
@@ -217,7 +217,7 @@ export const PAGE_HELPERS = `(() => {
       var rs = getComputedStyle(de);
       return (!rs.overflowX || rs.overflowX === 'visible') && (!rs.overflowY || rs.overflowY === 'visible');
     };
-    for (var p = W.flatParent(el); p && p !== de; p = W.flatParent(p)) {
+    for (var p = flatParent(el); p && p !== de; p = flatParent(p)) {
       if (p === document.body && bodyPropagates()) break;
       var cs = getComputedStyle(p);
       if (mode === 'abs' && ((!!cs.position && cs.position !== 'static') || fixedContainer(cs))) mode = 'flow';
@@ -247,16 +247,21 @@ export const PAGE_HELPERS = `(() => {
   // after transforms) ONLY that point is tested: it must lie in the visible part
   // of the box and el (or a composed descendant) must be topmost there; under a
   // rotation the box corners lie outside el itself and so are not actionable.
-  W.hitPoint = function (el, pos) {
+  // The generated action code calls hitAt/revealAt/stateAt: closures over this
+  // bundle's own functions, so an older client that re-injects its bundle (and
+  // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
+  // turn this client's positioned action into a centre one. The W.hitPoint/
+  // W.scrollIntoViewIfNeeded/W.state names stay for page-side callers.
+  var hitAt = W.hitAt = W.hitPoint = function (el, pos) {
     try {
-      var v = W.visibleRect(el);
+      var v = visibleRect(el);
       if (pos) {
         var b = el.getBoundingClientRect();
         if (!(pos.x >= 0 && pos.y >= 0 && pos.x < b.width && pos.y < b.height)) return null;
         var px = b.left + pos.x, py = b.top + pos.y;
         if (!(px >= v.l && px < v.r && py >= v.t && py < v.b)) return null;
         var at = document.elementFromPoint(px, py);
-        return at && W.owns(el, at) ? { x: px, y: py, top: at } : null;
+        return at && owns(el, at) ? { x: px, y: py, top: at } : null;
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
@@ -264,7 +269,7 @@ export const PAGE_HELPERS = `(() => {
       for (var i = 0; i < pts.length; i++) {
         var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
         var top = document.elementFromPoint(x, y);
-        if (top && W.owns(el, top)) return { x: x, y: y, top: top };
+        if (top && owns(el, top)) return { x: x, y: y, top: top };
       }
     } catch (e) {}
     return null;
@@ -277,29 +282,29 @@ export const PAGE_HELPERS = `(() => {
   // scroll-behavior:smooth container has arrived before the re-check. Idempotent
   // once revealed; an occluded but unclipped element is left alone. pos: the
   // explicit action point, if any (see hitPoint).
-  W.scrollIntoViewIfNeeded = function (el, pos) {
+  W.revealAt = W.scrollIntoViewIfNeeded = function (el, pos) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
       if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
       var clipped = function () {
-        var r = el.getBoundingClientRect(), v = W.visibleRect(el);
+        var r = el.getBoundingClientRect(), v = visibleRect(el);
         return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
       };
       if (!clipped()) return false;
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-      if (!clipped() && W.hitPoint(el, pos)) return true;
+      if (!clipped() && hitAt(el, pos)) return true;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       return true;
     } catch (e) { return false; }
   };
-  W.state = function (el, pos) {
+  W.stateAt = W.state = function (el, pos) {
     const cs = getComputedStyle(el), r = el.getBoundingClientRect();
     const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const tag = el.tagName;
     const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
-    return { visible: visible, enabled: !disabled, editable: editable, hit: !!W.hitPoint(el, pos),
+    return { visible: visible, enabled: !disabled, editable: editable, hit: !!hitAt(el, pos),
              box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
              value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
   };
@@ -446,8 +451,8 @@ const probeCode = (sel, idx, scroll = false, pos = null) => `JSON.stringify((() 
   const a = window.__wvd.resolveAll(${JSON.stringify(sel)});
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
   const pos = ${posArg(pos)};
-  ${scroll ? 'if (el) window.__wvd.scrollIntoViewIfNeeded(el, pos);' : ''}
-  return { n: a.length, state: el ? window.__wvd.state(el, pos) : null };
+  ${scroll ? 'if (el) window.__wvd.revealAt(el, pos);' : ''}
+  return { n: a.length, state: el ? window.__wvd.stateAt(el, pos) : null };
 })())`;
 /** Returned (instead of evaluating the snippet) when window.__wvd is gone — a page
     reload wipes it. The session re-injects PAGE_HELPERS and retries once. */
@@ -484,7 +489,7 @@ function keyToCode(key) {
 // bare el.click() silently misses.
 // onEl (force): dispatch on the element itself at its centre (or at pos),
 // bypassing any overlay; otherwise hit the topmost element at the verified point
-// like a real cursor. pos: an explicit point (see W.hitPoint); the probe verified
+// like a real cursor. pos: an explicit point (see W.hitAt); the probe verified
 // that same point, and it is re-verified here.
 // ptr(type, buttons, button) / mse(type, buttons, detail, button): button defaults
 // to 0 (primary).
@@ -492,12 +497,12 @@ const pointerPreamble = (sel, idx, onEl, pos = null) => `
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
   if (!el) return 'gone';
   const pos = ${posArg(pos)};
-  window.__wvd.scrollIntoViewIfNeeded(el, pos);
+  window.__wvd.revealAt(el, pos);
   ${onEl
     ? `const r = el.getBoundingClientRect();
   const cx = r.left + (pos ? pos.x : r.width / 2), cy = r.top + (pos ? pos.y : r.height / 2);
   const target = el;`
-    : `const hp = window.__wvd.hitPoint(el, pos);
+    : `const hp = window.__wvd.hitAt(el, pos);
   if (!hp) return 'not-hittable';
   const cx = hp.x, cy = hp.y, target = hp.top;`}
   const PE = window.PointerEvent;
