@@ -88,9 +88,10 @@ commit comparisons are available from the linked GitHub Releases.
   scrolls with the document, so a positioned action does scroll the window to
   reveal it.
 - An action without a position finds a small visible corner of a target in a
-  rotated or skewed scrollport (a few pixels in a 45deg one): the hit-test
-  probes the visible polygon (its centre and the points halfway to each
-  vertex) before a grid over its bounding box.
+  rotated or skewed scrollport (a few pixels in a 45deg one): after its
+  earlier probes (centre, quarter points, grid), which keep their order, the
+  hit-test probes the visible polygon's centre and the points halfway to each
+  vertex.
 - `examples/node-test`: when the inner runner crashes or is killed, its
   workers are stopped on POSIX with the same bounded shutdown as a timeout
   before its exit status is passed on (on Windows they can outlive it).
