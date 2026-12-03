@@ -7,9 +7,11 @@ skipped. A CI job meant to test the live app then passes after testing nothing.
 
 [`run-live.mjs`](run-live.mjs) runs the live files through `node:test`'s `run()`
 API, counts the tests that actually executed (passed or failed; skipped and todo
-excluded), and exits 1 when the run is **required** and that count is zero. A file
-with no tests does not count as a test that ran, and a file that fails to load
-fails the run.
+excluded), and exits 1 when the run is **required** and that count is zero. Only
+leaf cases count: a file with no tests, a group whose cases all skipped and a case
+cancelled by a failed setup hook do not. Whether the run failed comes from
+`node:test`'s own summary, so a failed hook or a file that fails to load fails it
+and an expected `todo` failure does not.
 
 ## Run it
 

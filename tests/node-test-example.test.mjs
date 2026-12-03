@@ -104,7 +104,7 @@ test('a required run of a file with no tests fails: the file itself is not a tes
     fs.writeFileSync(crash, "throw new Error('broken import');\n");
     const c = runLive([crash]);
     assert.equal(c.code, 1, 'a file that fails to load fails the run');
-    assert.match(c.out, /0 live test\(s\) executed, 1 failed/);
+    assert.match(c.out, /the run failed; 0 live test\(s\) executed/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -153,4 +153,36 @@ test('hangs', async () => {
     assert.equal(bad.code, 1);
     assert.match(bad.out, /--timeout/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the exit status follows the node:test summary, and only leaf cases that ran count', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  const file = (name, body) => { const p = path.join(dir, name); fs.writeFileSync(p, body); return p; };
+  try {
+    const hook = file('hook.test.mjs', `import { describe, it, before } from 'node:test';
+describe('suite', () => { before(() => { throw new Error('setup failed'); }); it('case', () => {}); });
+`);
+    const h = runLive([hook]);
+    assert.equal(h.code, 1, 'a failing suite setup hook fails the run');
+    assert.match(h.out, /0 live test\(s\) executed/, 'the cancelled case did not run');
+    const todo = file('todo.test.mjs', `import { test } from 'node:test';
+test('known bug', { todo: true }, () => { throw new Error('expected'); });
+test('works', () => {});
+`);
+    const t = runLive([todo, '--require-live']);
+    assert.equal(t.code, 0, `an expected TODO failure does not fail the run\n${t.out}`);
+    assert.match(t.out, /1 live test\(s\) executed \(required\)/);
+    const group = file('group.test.mjs', `import { test } from 'node:test';
+test('group', async (t) => { await t.test('a', { skip: true }, () => {}); await t.test('b', { skip: true }, () => {}); });
+`);
+    const g = runLive([group, '--require-live']);
+    assert.equal(g.code, 1, 'a group whose children all skipped executed nothing');
+    assert.match(g.out, /no test executed/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a bare --timeout without a value is an error', () => {
+  const r = runLive(['--timeout']);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /--timeout/);
 });
