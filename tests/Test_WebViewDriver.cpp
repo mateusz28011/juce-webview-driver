@@ -230,7 +230,7 @@ struct FakeBigPage
         {
             initScripts.push_back (js);
             const auto key  = js.fromFirstOccurrenceOf ("init ", false, false).upToFirstOccurrenceOf ("*/", false, false);
-            const auto expr = js.fromFirstOccurrenceOf ("})((\n", false, false).upToLastOccurrenceOf ("\n))", false, false);
+            const auto expr = js.fromFirstOccurrenceOf ("})((function(){return (\n", false, false).upToLastOccurrenceOf ("\n);})())", false, false);
             const auto v    = valueOf (expr);
             if (! dropValue) store[key] = v;
             cb (true, juce::var ((int) v.size()), {});
@@ -1596,8 +1596,8 @@ TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",
     REQUIRE (result == juce::String::repeatedString ("X", 150000));
     REQUIRE (*calls == 4);               // 1 init + 3 chunk reads (60000 + 60000 + 30000)
     REQUIRE (page->store.empty());       // the page copy is deleted after the last chunk
-    // The expression is the helper's argument, evaluated in the page's scope.
-    REQUIRE (page->initScripts[0].endsWith ("})((\nwindow.bigState // the whole state\n))"));
+    // The expression is evaluated in a function of its own and passed to the helper.
+    REQUIRE (page->initScripts[0].endsWith ("})((function(){return (\nwindow.bigState // the whole state\n);})())"));
 
     // An empty value is ok with an empty result, and its page copy is cleaned up.
     REQUIRE (sendLine (*c, R"({"id":81,"op":"eval_big","code":"window.empty"})"));

@@ -726,6 +726,26 @@ TEST_CASE ("A hosted WebView's eval_big expression sees the page's globals, what
     CHECK (big.getProperty ("result", {}).toString() == "hello greetingKul10sgoerci");
 }
 
+// As in 0.8.1, the expression runs inside a function of its own with no
+// parameters: `arguments` is empty, `new.target` is allowed (undefined), and a
+// direct eval's `var` stays local to it, not a page global.
+TEST_CASE ("A hosted WebView's eval_big expression runs in a function scope of its own, as in 0.8.1",
+           "[hosted][eval_big]")
+{
+    HostedPage page (plainPage(), Evaluator::asConnected);
+    OPEN_PAGE (page)
+    auto big = [&page] (const char* code)
+    {
+        const auto r = page.request ("eval_big", { { "code", code } });
+        return (bool) r.getProperty ("ok", false) ? r.getProperty ("result", {}).toString()
+                                                  : "error: " + r.getProperty ("error", {}).getProperty ("message", {}).toString();
+    };
+    CHECK (big ("arguments.length") == "0");
+    CHECK (big ("typeof new.target") == "undefined");
+    CHECK (big ("(eval('var q = 1'), typeof q) + ' ' + typeof window.q") == "number undefined");
+    CHECK (page.describe ("typeof window.q") == "\"undefined\"");
+}
+
 TEST_CASE ("A hosted WebView answers a request that does not ask for undefined as a 0.8.x host did",
            "[hosted][webview2_serialisation]")
 {

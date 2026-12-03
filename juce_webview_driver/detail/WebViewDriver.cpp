@@ -1159,9 +1159,11 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //
     // Page contract (the Node client's fallback implements the identical one):
     //   * `code` must be an EXPRESSION; it is wrapped as "(\n" + code + "\n)", so a
-    //     trailing `// comment` is fine but statements are not. It is evaluated as
-    //     the argument of the helper function, in the page's global scope: no
-    //     name of the helper's shadows a page global the expression uses.
+    //     trailing `// comment` is fine but statements are not. As in 0.8.1 it is
+    //     evaluated inside a function with no parameters (`arguments` is empty,
+    //     `new.target` is undefined, a direct eval's `var` stays local), but one
+    //     of its own, declaring nothing: no name of the helper's shadows a page
+    //     global the expression uses. Its value is passed to the helper.
     //   * value -> string: undefined/null -> ''; a string as-is; anything else
     //     JSON.stringify(v), and '' if that yields undefined.
     //   * stored at window.__webviewDriverBig[key] (key unique per request, so
@@ -1203,7 +1205,7 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
                    "var s=(v===undefined||v===null)?'':(typeof v==='string'?v:JSON.stringify(v));"
                    "if(s===undefined)s='';"
                    "var g=window.__webviewDriverBig;if(!g||typeof g!=='object')g=window.__webviewDriverBig={};"
-                   "g['" + key + "']=s;return s.length;})((\n" + code + "\n))";
+                   "g['" + key + "']=s;return s.length;})((function(){return (\n" + code + "\n);})())";
         }
 
         juce::String chunkScript() const

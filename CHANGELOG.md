@@ -216,8 +216,10 @@ together. What you may notice:
   evaluator serves another page, the value stays in the page until it
   navigates, as in 0.8.1. A read is never cut off for pausing between chunks.
 - `eval_big` (so `readBig` on a host that has it) evaluates the expression in
-  the page's global scope: page globals named `v`, `s` or `g` are no longer
-  shadowed by the host's helper function.
+  a function of its own that declares nothing: page globals named `v`, `s` or
+  `g` are no longer shadowed by the host's helper function. As in 0.8.1 the
+  expression still runs inside a function (`arguments` is empty, `new.target`
+  is `undefined`, a direct `eval`'s `var` stays local).
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
   ASCII-only `juce::String` assertion at launch: the capture script and the
