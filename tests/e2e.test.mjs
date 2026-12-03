@@ -1141,6 +1141,82 @@ test('pointer actions scroll the target into view inside the actionability probe
   } finally { server.close(); }
 });
 
+// A minimal DOM for vmPage: enough for the real probe + pointer-action code to run.
+// Elements record the pointer/mouse events dispatched on them (type + client point).
+function domPage({ elements, elementFromPoint, viewport = { w: 800, h: 600 } }) {
+  class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } }
+  class PointerEvent extends MouseEvent {}
+  const document = { querySelectorAll: (sel) => elements[sel] || [], elementFromPoint, getElementById: () => null };
+  return vmPage({ document, getComputedStyle: (n) => n._style, MouseEvent, PointerEvent,
+                  innerWidth: viewport.w, innerHeight: viewport.h });
+}
+function domEl(name, rect, { style = {}, ...props } = {}) {
+  const e = {
+    name, tagName: 'BUTTON', textContent: name, events: [], getAttribute: () => null,
+    getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.w, height: rect.h }),
+    dispatchEvent(ev) { e.events.push({ type: ev.type, x: ev.clientX, y: ev.clientY }); return true; },
+    ...props,
+  };
+  e.contains = props.contains || ((o) => o === e);
+  e._style = { display: 'block', visibility: 'visible', opacity: '1', ...style };
+  return e;
+}
+const inRect = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+
+test('click reveals a target clipped by a nested scroll container and clicks it where it is visible', async () => {
+  // The row's box is inside the viewport, but its overflow:auto container clips it.
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const rowRect = { x: 0, y: 300, w: 200, h: 20 };
+  const body = domEl('body', { x: 0, y: 0, w: 800, h: 600 });
+  const scroller = domEl('scroller', box, { style: { overflowY: 'auto' }, parentElement: body });
+  const scrolls = [];
+  const row = domEl('row', rowRect, { parentElement: scroller,
+    scrollIntoView: (o) => { scrolls.push(o.block); rowRect.y = 70; } });
+  scroller.contains = (o) => o === scroller || o === row;
+  body.contains = (o) => o === body || o === scroller || o === row;
+  const { onEval } = domPage({ elements: { '#row': [row] },
+    elementFromPoint: (x, y) => (inRect(box, x, y) ? (inRect(rowRect, x, y) ? row : scroller) : body) });
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('#row').click({ timeout: 500 });
+    assert.deepEqual(scrolls, ['nearest'], 'scrolled once, into the container');
+    const clicks = row.events.filter((e) => e.type === 'click');
+    assert.equal(clicks.length, 1, 'the row itself got the click');
+    assert.ok(inRect({ x: 0, y: 70, w: 200, h: 20 }, clicks[0].x, clicks[0].y), `at a visible point (${clicks[0].x},${clicks[0].y})`);
+    assert.equal(scroller.events.length + body.events.length, 0, 'nothing else was clicked');
+  } finally { server.close(); }
+});
+
+test('pointer actions dispatch at the verified hit point, not the centre', async () => {
+  // A small occluder covers only the centre; a quarter point reaches the target.
+  const target = domEl('target', { x: 0, y: 0, w: 100, h: 100 });
+  const dot = domEl('dot', { x: 45, y: 45, w: 10, h: 10 });
+  const { onEval } = domPage({ elements: { '#t': [target] },
+    elementFromPoint: (x, y) => (x === 50 && y === 50 ? dot : target) });
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    for (const act of ['click', 'hover', 'dblclick']) {
+      target.events.length = 0;
+      await page.locator('#t')[act]({ timeout: 500 });
+      assert.ok(target.events.length > 0, `${act} reached the target`);
+      assert.ok(target.events.every((e) => e.x === 25 && e.y === 25), `${act} at the hit point`);
+    }
+    assert.equal(dot.events.length, 0, 'the occluder got nothing');
+  } finally { server.close(); }
+});
+
+test('evaluate resolves undefined when the host reply carries no result', async () => {
+  // A host answers a top-level `undefined` value with { ok: true } and no `result`.
+  const { server, port } = await startMock({ onEval: (code) => (code === 'void 0' ? undefined : 'ok') });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.evaluate('void 0', { timeoutMs: 500 }), undefined);
+    assert.equal(await page.evaluate('1'), 'ok', 'the connection stays usable');
+  } finally { server.close(); }
+});
+
 test('poll / pollStable / readBig parenthesize the expression (a || b stays valid JS)', async () => {
   const { ctx, onEval } = vmPage({ a: 0, b: 'B' });
   for (const ops of [DEFAULT_OPS, DEFAULT_OPS.filter((o) => o !== 'eval_big')]) {

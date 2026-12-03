@@ -186,16 +186,73 @@ export const PAGE_HELPERS: string = `(() => {
   };
   W.resolve = function (sel) { const a = W.resolveAll(sel); return a.length ? a[a.length - 1] : null; };
   W.pick = function (sel, idx) { var a = W.resolveAll(sel); if (!a.length) return null; return (idx === null || idx === undefined || idx < 0) ? a[a.length - 1] : a[idx]; };
-  // Scroll el to the viewport centre unless it is already fully inside it — the
-  // hit-test (elementFromPoint) is viewport-relative, so an off-screen control
-  // would otherwise never become actionable. Idempotent once centred.
+  // The part of el's box a user can see: its rect clipped by the viewport and by
+  // every ancestor whose overflow clips it (a nested scroll container hides rows
+  // outside its own box even when they lie inside the viewport). An ancestor only
+  // clips el if it sits on el's containing-block chain: position:fixed escapes
+  // them all, position:absolute escapes those below its positioned ancestor.
+  W.visibleRect = function (el) {
+    var de = document.documentElement;
+    var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
+    var r = el.getBoundingClientRect();
+    var v = { l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height };
+    if (vw && vh) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vw); v.b = Math.min(v.b, vh); }
+    var pos = getComputedStyle(el).position;
+    var escaping = pos === 'absolute';
+    for (var p = pos === 'fixed' ? null : el.parentElement; p && p !== document.body && p !== de; p = p.parentElement) {
+      var cs = getComputedStyle(p);
+      var positioned = !!cs.position && cs.position !== 'static';
+      if (escaping && positioned) escaping = false; // p is the containing block
+      if (!escaping) {
+        var pr = p.getBoundingClientRect();
+        if (cs.overflowX && cs.overflowX !== 'visible') { v.l = Math.max(v.l, pr.left); v.r = Math.min(v.r, pr.left + pr.width); }
+        if (cs.overflowY && cs.overflowY !== 'visible') { v.t = Math.max(v.t, pr.top); v.b = Math.min(v.b, pr.top + pr.height); }
+      }
+      if (cs.position === 'fixed') break;
+      if (cs.position === 'absolute') escaping = true;
+    }
+    return v;
+  };
+  // Hit-test several points across the VISIBLE part of the element box, not just
+  // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
+  // focus ring) a thin occluder over the centre pixel would otherwise read as
+  // not-clickable even though the control is fully reachable. A real blocking
+  // overlay covers the whole box, so every probe point fails the same way. Points
+  // outside the visible part are never tried: there the topmost element is often
+  // the clipping container, an ancestor that would wrongly count as a hit.
+  // Returns the first reachable point and the element under it, or null.
+  W.hitPoint = function (el) {
+    try {
+      var v = W.visibleRect(el);
+      var w = v.r - v.l, h = v.b - v.t;
+      if (!(w > 0 && h > 0)) return null;
+      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      for (var i = 0; i < pts.length; i++) {
+        var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
+        var top = document.elementFromPoint(x, y);
+        if (top && (top === el || el.contains(top) || top.contains(el))) return { x: x, y: y, top: top };
+      }
+    } catch (e) {}
+    return null;
+  };
+  // Bring el into view when the viewport or a scroll container clips it: the
+  // hit-test (elementFromPoint) is viewport-relative, so a clipped control would
+  // otherwise never become actionable. 'nearest' first (the smallest move), then
+  // 'center' when that still leaves it clipped or unreachable (e.g. under a sticky
+  // header). scrollIntoView scrolls every scrollable ancestor. Idempotent once
+  // revealed; an occluded but unclipped element is left alone.
   W.scrollIntoViewIfNeeded = function (el) {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
       if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
-      var r = el.getBoundingClientRect();
-      if (r.x >= 0 && r.y >= 0 && r.x + r.width <= vw && r.y + r.height <= vh) return false;
+      var clipped = function () {
+        var r = el.getBoundingClientRect(), v = W.visibleRect(el);
+        return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
+      };
+      if (!clipped()) return false;
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (!clipped() && W.hitPoint(el)) return true;
       el.scrollIntoView({ block: 'center', inline: 'center' });
       return true;
     } catch (e) { return false; }
@@ -206,21 +263,7 @@ export const PAGE_HELPERS: string = `(() => {
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const tag = el.tagName;
     const editable = (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable === true) && !el.readOnly;
-    // Hit-test several points across the element box, not just the exact centre.
-    // In dense layouts (compact columns, a Radix indicator span, a focus ring) a
-    // thin occluder over the centre pixel would otherwise read as not-clickable
-    // even though the control is fully reachable. A real blocking overlay covers
-    // the whole box, so every probe point fails the same way — only a small
-    // centre-only occluder is bypassed, which is exactly the false negative to fix.
-    let hit = false;
-    try {
-      const pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
-      hit = pts.some(function (p) {
-        const top = document.elementFromPoint(r.x + r.width * p[0], r.y + r.height * p[1]);
-        return !!top && (top === el || el.contains(top) || top.contains(el));
-      });
-    } catch (e) {}
-    return { visible: visible, enabled: !disabled, editable: editable, hit: hit,
+    return { visible: visible, enabled: !disabled, editable: editable, hit: !!W.hitPoint(el),
              box: { x: r.x, y: r.y, w: r.width, h: r.height }, text: (el.textContent || '').trim(),
              value: (el.value != null ? String(el.value) : null), checked: el.checked === true };
   };
@@ -357,20 +400,22 @@ function keyToCode(key: string): string {
 }
 
 // Shared preamble for the pointer-sequence actions (click / hover / dblclick):
-// resolve + scroll into view, compute the centre, pick the dispatch target, and
+// resolve + scroll into view, take the point the hit-test verified (the centre
+// only if none is reachable), pick the dispatch target, and
 // define ptr()/mse() dispatch helpers. isTrusted is still false (in-page JS), so
 // user-gesture-gated APIs remain out of reach — this only makes ordinary
 // interactions faithful for pointer-driven UIs (Radix, headless menus) that a
 // bare el.click() silently misses.
-// onEl (force): dispatch on the element itself, bypassing any overlay at its
-// centre; otherwise hit the topmost element at the point like a real cursor.
+// onEl (force): dispatch on the element itself, bypassing any overlay at the
+// point; otherwise hit the topmost element at the point like a real cursor.
 const pointerPreamble = (sel: string, idx: number | null, onEl: boolean) => `
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
   if (!el) return 'gone';
   window.__wvd.scrollIntoViewIfNeeded(el);
+  const hp = window.__wvd.hitPoint(el);
   const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  const target = ${onEl ? 'el' : '(document.elementFromPoint(cx, cy) || el)'};
+  const cx = hp ? hp.x : r.left + r.width / 2, cy = hp ? hp.y : r.top + r.height / 2;
+  const target = ${onEl ? 'el' : '(hp ? hp.top : (document.elementFromPoint(cx, cy) || el))'};
   const PE = window.PointerEvent;
   const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, view: window };
   const ptr = (type, buttons) => { if (PE) target.dispatchEvent(new PE(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons }, common))); };
@@ -762,9 +807,9 @@ export class Page {
       await its result. Good for small/medium results. Very large results (>~100KB)
       stall JUCE's C->JS completion delivery regardless of timeout — that ceiling is
       WKWebView's, not the bridge's, so a longer wait will not help. For bulk state,
-      read the juce:// resource route instead (e.g. juce://juce.backend/sequencerState.json
-      or dialogueGroups.json), or stash the value in a page variable and pull it with
-      readBig(). Requires a JUCE WebView host. The completion-poll deadline is the
+      have the host serve it through its WebBrowserComponent ResourceProvider and
+      fetch that resource from the page, or stash the value in a page variable and
+      pull it with readBig(). Requires a JUCE WebView host. The completion-poll deadline is the
       connect() `backendTimeoutMs` option (default 10s). */
   async backend<T = unknown>(name: string, ...params: unknown[]): Promise<T> {
     this.log(`backend ${name}(${params.map((p) => JSON.stringify(p)).join(', ')})`);
