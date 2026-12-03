@@ -53,19 +53,12 @@ jobs:
   # columns gate the build like macOS does (live-app usage on them is still
   # unverified — see README "Status" — but the suite itself must stay green).
   cpp:
-    name: cpp (${{ matrix.os }}${{ matrix.juce && format(', JUCE {0}', matrix.juce) || '' }})
+    name: cpp (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, windows-latest, ubuntu-latest]
-        juce: ['']
-        include:
-          # The module supports JUCE 8 too; the default cells fetch JUCE 9.
-          # JUCE 8 cannot host the Linux fixture (see tests/CMakeLists.txt),
-          # so this cell runs the unit tests only.
-          - os: ubuntu-latest
-            juce: 8.0.12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -94,22 +87,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/test/_deps
-          key: deps-${{ runner.os }}-${{ matrix.juce }}-${{ hashFiles('tests/CMakeLists.txt') }}
+          key: deps-${{ runner.os }}-${{ hashFiles('tests/CMakeLists.txt') }}
 
       # The hosted WebView fixture must run here: a missing SDK, display or
       # WebView fails the job instead of skipping the test.
       - name: Configure
         shell: bash
-        env:
-          JUCE_TAG: ${{ matrix.juce }}
         run: |
-          extra=()
+          extra=(-DWVD_HOSTED_TESTS_REQUIRED=ON)
           if [ -n "${WEBVIEW2_DIR:-}" ]; then extra+=("-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$WEBVIEW2_DIR"); fi
-          if [ -n "$JUCE_TAG" ]; then
-            extra+=("-DWVD_JUCE_TAG=$JUCE_TAG")
-          else
-            extra+=("-DWVD_HOSTED_TESTS_REQUIRED=ON")
-          fi
           cmake -S tests -B build/test -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
 
       - name: Build

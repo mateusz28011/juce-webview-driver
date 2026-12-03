@@ -20,11 +20,10 @@ include(FetchContent)
 
 # --- JUCE (reuse a local checkout if given, else fetch) -----------------------
 set(WVD_JUCE_DIR "" CACHE PATH "Path to an existing JUCE source tree; empty = fetch")
-set(WVD_JUCE_TAG "9.0.4" CACHE STRING "JUCE tag to fetch when WVD_JUCE_DIR is empty")
+set(WVD_JUCE_TAG "9.0.6" CACHE STRING "JUCE tag to fetch when WVD_JUCE_DIR is empty")
 if(WVD_JUCE_DIR)
     message(STATUS "juce_webview_driver tests: using local JUCE at ${WVD_JUCE_DIR}")
     add_subdirectory("${WVD_JUCE_DIR}" "${CMAKE_BINARY_DIR}/juce" EXCLUDE_FROM_ALL)
-    set(wvd_juce_src "${WVD_JUCE_DIR}")
 else()
     message(STATUS "juce_webview_driver tests: fetching JUCE ${WVD_JUCE_TAG}")
     FetchContent_Declare(juce
@@ -32,9 +31,7 @@ else()
         GIT_TAG ${WVD_JUCE_TAG}
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(juce)
-    set(wvd_juce_src "${juce_SOURCE_DIR}")
 endif()
-get_directory_property(wvd_juce_version DIRECTORY "${wvd_juce_src}" DEFINITION JUCE_VERSION)
 
 # --- Catch2 -------------------------------------------------------------------
 FetchContent_Declare(Catch2
@@ -101,12 +98,6 @@ if(WIN32)
     else()
         set(wvd_hosted_skip "the WebView2 SDK was not found (install the Microsoft.Web.WebView2 NuGet package)")
     endif()
-endif()
-# JUCE 8's Linux WebKit child teardown (killChild) never returns once the child
-# was killed by a signal; JUCE 9 handles it.
-if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
-   AND wvd_juce_version VERSION_LESS 9)
-    set(wvd_hosted_skip "JUCE ${wvd_juce_version} cannot tear down a killed WebKit child on Linux (needs JUCE 9)")
 endif()
 
 if(wvd_hosted_skip AND WVD_HOSTED_TESTS_REQUIRED)

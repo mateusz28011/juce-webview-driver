@@ -18,7 +18,7 @@ Everything runs against the live plugin, not a copy of the frontend in a browser
 
 ## Run it
 
-Requirements: CMake ≥ 3.22, a C++17 compiler, Node ≥ 22. JUCE 9.0.4 is fetched on
+Requirements: CMake ≥ 3.22, a C++17 compiler, Node ≥ 22. JUCE 9.0.6 is fetched on
 first configure (pass `-DDEMO_JUCE_DIR=/path/to/JUCE` to reuse a checkout).
 
 ```bash
