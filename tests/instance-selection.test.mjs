@@ -342,3 +342,13 @@ test('waitForInstance: an abort or a short timeout stops an active scan and clos
   await assert.rejects(() => waitForInstance({}, { timeout: 10 }), { code: 'INSTANCE_NOT_FOUND' });
   assert.ok(Date.now() - t0 < 400, `the sequential default scan took ${Date.now() - t0}ms`);
 });
+
+test('waitForInstance: timeout 0 is one full scan, so an unconfirmable lower port does not hide a live higher one', async () => {
+  const healthy = await startBridge({ pid: process.pid, token: 'GOOD' });
+  // Port 1: below any port the OS hands out, and nothing listens there (refused at once).
+  register({ port: 1, token: 'OLD', pid: process.pid });
+  register({ port: healthy.port, token: 'GOOD', pid: process.pid });
+  assert.equal((await waitForInstance({}, { timeout: 0 })).token, 'GOOD');
+  const page = await connect({ instance: {}, log: () => {} });
+  page.close();
+});
