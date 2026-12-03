@@ -9,30 +9,35 @@
     made of one expression statement reports `undefined` and `null` apart, while
     the code keeps running as a script of the page:
 
-      - The first request is one script: three parse-only probes inside a function
-        that is never called, then the code once, as the argument of an arrow
+      - A tagged request is one script: parse-only probes inside a function that
+        is never called, then the expression once, as the argument of an arrow
         function at the top level. The code is not inside any helper scope, so it
         reads and writes the page's globals (none of them are shadowed), and no
         eval or Function is involved, so a CSP without 'unsafe-eval' is fine.
-      - The engine's own parser decides which scripts are wrapped, never their
-        leading tokens. The probes accept a script that is one expression
-        statement: it parses as an expression, `((code))`; it does not begin a
-        declaration (`while (0) code * 0` rejects function, class, async function
-        and `let [`); and it does not begin with a block (`() => code * 0` rejects
-        an arrow's block body). Any other script makes the whole request an early
-        SyntaxError, so none of it runs.
-      - The arrow maps undefined and null to per-request tags. A bare null therefore
-        means the code threw, its value serialises to null, or the script did not
-        parse. A second request, the same script inside `if (0) { }`, parses the
-        same and runs nothing: if it parses, the code already ran and the answer
-        is null; only if it does not parse did nothing run, and the code then runs
-        once as written. Such a statement script keeps WebView2's `null` for
+      - The engine's parser decides what is wrapped. The probes append nothing
+        after the code: `((code))` must parse (one expression), and
+        `while (0) code` must parse (so it does not begin a declaration: function,
+        class, async function, `let [`). A leading block is the one case these
+        positions cannot tell from an object literal, so the leading trivia is
+        scanned lexically (whitespace, line and block comments): a script whose
+        first token is `{`, or that starts with anything the scan does not know
+        (`-`, `<`, non-ASCII), runs as written. If a probe fails, the whole
+        request is an early SyntaxError and none of it runs.
+      - The arrow maps undefined and null to per-request tags. A bare null means
+        the code threw, its value serialises to null, or the script did not
+        parse. A parse-only request (the same script inside `if (0) { }`) tells
+        these apart: if it parses, the code already ran and the answer is null.
+      - A script that is no expression may still be one expression statement
+        followed by `;` and trivia (`void 0; // done`). For each of its last few
+        semicolons, a parse-only request checks that the original parses as a
+        script, that the part before the semicolon passes the probes, and that
+        the rest is trivia: `(a.<rest>b)` parses only if the rest holds no token.
+        The first cut that passes runs tagged. If none does, the code runs once as
+        written, and such a statement script keeps WebView2's `null` for
         `undefined`.
-
-    One trailing semicolon is left out of the expression copies (`void 0;`): the
-    last character of a valid script, when it is a semicolon, ends its last
-    statement or sits in a trailing line comment, and neither changes what one
-    expression statement means.
+      - Evaluations run one at a time, in the order they arrive, so a script
+        whose classification takes several requests is never overtaken by a
+        later one.
 
     Header-only so the hosted fixture can drive it against WKWebView and
     WebKitGTK as well (tests/Test_HostedWebView.cpp).
@@ -46,71 +51,218 @@
 
 #include "WebViewDriver.h"
 
+#include <deque>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace webview_driver::detail
 {
 
+/** True if the first token after the leading whitespace and comments may start an
+    expression statement as far as a lexical scan can tell: not `{`, and nothing
+    the scan does not know (HTML-like comments, non-ASCII whitespace). */
+inline bool mayStartExpressionStatement (const juce::String& code)
+{
+    auto p = code.getCharPointer();
+    for (;;)
+    {
+        const auto c = *p;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
+        {
+            ++p;
+        }
+        else if (c == '/' && p[1] == '/')
+        {
+            while (*p != 0 && *p != '\n' && *p != '\r' && *p != 0x2028 && *p != 0x2029)
+                ++p;
+        }
+        else if (c == '/' && p[1] == '*')
+        {
+            p += 2;
+            while (*p != 0 && ! (*p == '*' && p[1] == '/'))
+                ++p;
+            if (*p == 0)
+                return false;
+            p += 2;
+        }
+        else
+        {
+            return c != 0 && c < 0x80 && c != '{' && c != '-' && c != '<';
+        }
+    }
+}
+
 struct EvalCompletionScripts
 {
-    juce::String tagged;     // the probes, then the code once with its undefined/null tagged
-    juce::String parseOnly;  // `tagged` inside `if (0) { }`: parses the same, runs nothing
     juce::String undefinedTag, nullTag, parsedTag;
-};
 
-inline EvalCompletionScripts makeEvalCompletionScripts (const juce::String& code, const juce::String& nonce)
-{
-    auto expr = code.trimEnd();
-    if (expr.endsWithChar (';'))
-        expr = expr.dropLastCharacters (1);
+    juce::String probes (const juce::String& expr) const
+    {
+        return "(() => { while (0)\n" + expr + "\n; ((\n" + expr + "\n)) });\n";
+    }
 
-    EvalCompletionScripts s;
-    s.undefinedTag = nonce + ":u";
-    s.nullTag      = nonce + ":n";
-    s.parsedTag    = nonce + ":p";
-
-    s.tagged = "(() => { while (0)\n" + expr + "\n* 0; (() =>\n" + expr + "\n* 0); ((\n" + expr + "\n)) });\n"
-               "((v) => v === void 0 ? \"" + s.undefinedTag + "\" : v === null ? \"" + s.nullTag + "\" : v)((\n"
+    /** The probes, then the expression once with its undefined/null tagged. */
+    juce::String tagged (const juce::String& expr) const
+    {
+        return probes (expr)
+             + "((v) => v === void 0 ? \"" + undefinedTag + "\" : v === null ? \"" + nullTag + "\" : v)((\n"
              + expr + "\n))";
-    s.parseOnly = "if (0) {\n" + s.tagged + "\n} else \"" + s.parsedTag + "\"";
-    return s;
-}
+    }
+
+    /** Parses `script` and runs none of it; completes with parsedTag if it parsed. */
+    juce::String parseOnly (const juce::String& script) const
+    {
+        return "if (0) {\n" + script + "\n} else \"" + parsedTag + "\"";
+    }
+
+    /** `code` is `expr;rest`: code parses as a script, expr passes the probes, rest is trivia. */
+    juce::String cutProbe (const juce::String& code, const juce::String& expr, const juce::String& rest) const
+    {
+        return parseOnly ("if (0) {\n" + code + "\n}\n" + probes (expr) + "(a.\n" + rest + "\nb);");
+    }
+};
 
 /** Wraps a WebView2-style evaluator (top-level undefined, a throw and a script that
     does not parse all arrive as a null result) so that an expression script reports
-    undefined as var::undefined(). Every code path runs the code at most once.
+    undefined as var::undefined(). Every code path runs the code at most once, and
+    evaluations run one at a time in arrival order. Call it on the message thread.
     `nonce` makes each request's tags unguessable; tests pass a fixed one. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                                             std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); })
 {
-    return [run = std::move (evaluate), makeNonce = std::move (nonce)] (const juce::String& code, WebViewDriver::EvalCallback done)
+    using Callback = WebViewDriver::EvalCallback;
+
+    struct Evaluation
     {
-        const auto s = makeEvalCompletionScripts (code, makeNonce());
+        juce::String code;
+        Callback done;
+        EvalCompletionScripts s;
+        juce::Array<int> cuts; // semicolon positions still to try, last first
+    };
 
-        run (s.tagged, [run, code, s, done] (bool ok, juce::var result, juce::String error)
+    struct Serial
+    {
+        WebViewDriver::EvalFn run;
+        std::deque<std::shared_ptr<Evaluation>> queue;
+        bool busy = false;
+    };
+
+    // Callbacks hold the queue weakly: once the evaluator is dropped (the bridge
+    // stopped), an evaluation in flight sends nothing more.
+    struct Steps
+    {
+        using Q = std::shared_ptr<Serial>;
+        using E = std::shared_ptr<Evaluation>;
+
+        static void next (const Q& q)
         {
-            if (ok && result.isString())
+            if (q->busy || q->queue.empty())
+                return;
+            q->busy = true;
+            auto e = q->queue.front();
+            q->queue.pop_front();
+
+            if (mayStartExpressionStatement (e->code))
+                tryExpression (q, e, e->code, false);
+            else
+                runAsWritten (q, e);
+        }
+
+        static void finish (const Q& q, const E& e, bool ok, juce::var value, juce::String error)
+        {
+            e->done (ok, std::move (value), std::move (error));
+            q->busy = false;
+            next (q);
+        }
+
+        static void runAsWritten (const Q& q, const E& e)
+        {
+            std::weak_ptr<Serial> weak = q;
+            q->run (e->code, [weak, e] (bool ok, juce::var value, juce::String error)
             {
-                if (result.toString() == s.undefinedTag) return done (true, juce::var::undefined(), {});
-                if (result.toString() == s.nullTag)      return done (true, juce::var(), {});
-            }
-
-            if (ok && ! result.isVoid() && ! result.isUndefined())
-                return done (true, result, {});
-
-            // A null result or a failed request: did the script parse (so the code ran)?
-            run (s.parseOnly, [run, code, s, done, ok, error] (bool probeOk, juce::var parsed, juce::String probeError)
-            {
-                if (probeOk && parsed.isString() && parsed.toString() == s.parsedTag)
-                    return ok ? done (true, juce::var(), {}) : done (false, juce::var(), error);
-
-                if (! probeOk)
-                    return done (false, juce::var(), probeError);
-
-                run (code, done); // not an expression statement: nothing has run yet
+                if (auto qq = weak.lock())
+                    finish (qq, e, ok, std::move (value), std::move (error));
             });
-        });
+        }
+
+        // `parsed`: a parse-only request has already accepted this expression.
+        static void tryExpression (const Q& q, const E& e, const juce::String& expr, bool parsed)
+        {
+            std::weak_ptr<Serial> weak = q;
+            q->run (e->s.tagged (expr), [weak, e, expr, parsed] (bool ok, juce::var result, juce::String error)
+            {
+                auto qq = weak.lock();
+                if (qq == nullptr) return;
+
+                if (ok && result.isString())
+                {
+                    if (result.toString() == e->s.undefinedTag) return finish (qq, e, true, juce::var::undefined(), {});
+                    if (result.toString() == e->s.nullTag)      return finish (qq, e, true, juce::var(), {});
+                }
+                if (ok && ! result.isVoid() && ! result.isUndefined())
+                    return finish (qq, e, true, result, {});
+
+                if (parsed) // the code ran: its value serialises to null, or it threw
+                    return ok ? finish (qq, e, true, juce::var(), {}) : finish (qq, e, false, juce::var(), error);
+
+                qq->run (e->s.parseOnly (e->s.tagged (expr)), [weak, e, ok, error] (bool probeOk, juce::var p, juce::String probeError)
+                {
+                    auto q2 = weak.lock();
+                    if (q2 == nullptr) return;
+                    if (probeOk && p.isString() && p.toString() == e->s.parsedTag)
+                        return ok ? finish (q2, e, true, juce::var(), {}) : finish (q2, e, false, juce::var(), error);
+                    if (! probeOk)
+                        return finish (q2, e, false, juce::var(), probeError);
+
+                    // Nothing ran. Try the last few semicolons as the statement's end.
+                    for (int i = e->code.length(); --i >= 0 && e->cuts.size() < 4;)
+                        if (e->code[i] == ';')
+                            e->cuts.add (i);
+                    tryCut (q2, e);
+                });
+            });
+        }
+
+        static void tryCut (const Q& q, const E& e)
+        {
+            if (e->cuts.isEmpty())
+                return runAsWritten (q, e);
+
+            const auto at   = e->cuts.removeAndReturn (0);
+            const auto expr = e->code.substring (0, at);
+            const auto rest = e->code.substring (at + 1);
+
+            std::weak_ptr<Serial> weak = q;
+            q->run (e->s.cutProbe (e->code, expr, rest), [weak, e, expr] (bool ok, juce::var p, juce::String error)
+            {
+                auto qq = weak.lock();
+                if (qq == nullptr) return;
+                if (! ok)
+                    return finish (qq, e, false, juce::var(), error);
+                if (p.isString() && p.toString() == e->s.parsedTag)
+                    return tryExpression (qq, e, expr, true);
+                tryCut (qq, e);
+            });
+        }
+    };
+
+    auto serial = std::make_shared<Serial>();
+    serial->run = std::move (evaluate);
+
+    return [serial, makeNonce = std::move (nonce)] (const juce::String& code, Callback done)
+    {
+        auto e  = std::make_shared<Evaluation>();
+        e->code = code;
+        e->done = std::move (done);
+
+        const auto n = makeNonce();
+        e->s.undefinedTag = n + ":u";
+        e->s.nullTag      = n + ":n";
+        e->s.parsedTag    = n + ":p";
+
+        serial->queue.push_back (std::move (e));
+        Steps::next (serial);
     };
 }
 
