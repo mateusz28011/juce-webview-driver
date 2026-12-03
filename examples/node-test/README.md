@@ -1,0 +1,36 @@
+# Example: a `node:test` live run that cannot pass empty
+
+Live tests need a running host. The usual pattern skips them when no bridge is
+running, so `npm test` stays green on a machine without the app. The catch:
+`node:test` counts a skipped test as passing and exits 0 when every test was
+skipped. A CI job meant to test the live app then passes after testing nothing.
+
+[`run-live.mjs`](run-live.mjs) runs the live files through `node:test`'s `run()`
+API, counts the tests that actually executed (passed or failed; skipped and todo
+excluded), and exits 1 when the run is **required** and that count is zero.
+
+## Run it
+
+```bash
+# optional: green whether or not a host is running
+node examples/node-test/run-live.mjs
+
+# required (CI): fails with "no test executed" when no host is running
+node examples/node-test/run-live.mjs --require-live
+REQUIRE_LIVE=1 node examples/node-test/run-live.mjs
+
+# several hosts at once: pick one by its instance label, wait up to 20 s for it
+LIVE_LABEL="Synth A" LIVE_WAIT_MS=20000 node examples/node-test/run-live.mjs --require-live
+```
+
+Pass your own files as arguments: `node examples/node-test/run-live.mjs test/live/*.test.mjs --require-live`.
+
+## Files
+
+- `live.test.mjs` — two live cases that skip when `waitForInstance` finds no bridge,
+  and connect to exactly the instance it selected.
+- `run-live.mjs` — the runner. Copy it into your project; it has no dependencies
+  beyond Node ≥ 22.
+
+How many tests a suite must run, or which suites, is your project's call: extend
+the check (for example, compare `executed` to a minimum) rather than this module.
