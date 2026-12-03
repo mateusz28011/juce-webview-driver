@@ -293,10 +293,35 @@ export const PAGE_HELPERS: string = `(() => {
   // element)? It is drawn above everything, positioned against the viewport:
   // no ancestor clips or transforms it. A selector this engine does not know
   // throws (an older WebKit has no :popover-open); that one does not apply.
-  // WebKit 15.4 and 15.5 have modal dialogs but no :modal: there an open
-  // <dialog> counts when a hit test at its centre lands on it (a modal one is
-  // drawn above everything; a modeless one that a box clips there is not).
+  // An engine with modal dialogs but no :modal: an open <dialog> counts only
+  // when a hit test lands on it, or on one of its descendants, at a point of the
+  // viewport outside the clip of its ancestors. A dialog those ancestors clip
+  // cannot be hit there, a modeless one included; one in the top layer, drawn
+  // above them, can, wherever it is reachable (its centre may be covered or off
+  // screen). With nothing clipping it, or no such point reachable, it does not
+  // count: no clip is lost, though ancestor transforms then still apply to it.
   var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
+  var DIALOG_PROBES = 5, DIALOG_PARTS = 32;
+  var hitOutsideClips = function (n) {
+    var cl = clipWalk(n, positionMode(n));
+    if (!cl.length) return false;
+    var vp = viewportSize(), rects = [n.getBoundingClientRect()];
+    try {
+      var parts = typeof n.querySelectorAll === 'function' ? n.querySelectorAll('*') : [];
+      for (var k = 0; k < parts.length && k < DIALOG_PARTS; k++) rects.push(parts[k].getBoundingClientRect());
+    } catch (e) {}
+    for (var ri = 0; ri < rects.length; ri++) {
+      var r = rects[ri], steps = ri === 0 ? DIALOG_PROBES : 1;
+      if (!(r.width > 0 && r.height > 0)) continue;
+      for (var i = 0; i < steps; i++) for (var j = 0; j < steps; j++) {
+        var x = r.left + r.width * (i + 0.5) / steps, y = r.top + r.height * (j + 0.5) / steps;
+        if (x < 0 || y < 0 || (vp.w && x >= vp.w) || (vp.h && y >= vp.h) || inClips(cl, x, y)) continue;
+        var at = document.elementFromPoint(x, y);
+        if (at && owns(n, at)) return true;
+      }
+    }
+    return false;
+  };
   var topLayer = function (n) {
     try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
     if (typeof n.matches !== 'function') return false;
@@ -305,10 +330,7 @@ export const PAGE_HELPERS: string = `(() => {
       try { if (n.matches(TOP_LAYER[i])) return true; if (i === 0) knowsModal = true; } catch (e) {}
     }
     if (knowsModal || !/^dialog$/i.test(n.tagName || '') || !n.open) return false;
-    try {
-      var r = n.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      return !!at && owns(n, at);
-    } catch (e) { return false; }
+    try { return hitOutsideClips(n); } catch (e) { return false; }
   };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
@@ -461,11 +483,18 @@ export const PAGE_HELPERS: string = `(() => {
   // absolute box until a positioned one or such an ancestor. The walk ends at
   // a top-layer element: nothing above it clips it, and a fixed one stays put
   // when the window scrolls, whatever its ancestors' transforms.
-  var clippers = function (el) {
-    var de = document.documentElement, out = [];
+  var positionMode = function (el) {
     var pos = getComputedStyle(el).position;
-    var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
-    if (topLayer(el)) { out.fixed = mode === 'fixed'; return out; }
+    return pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
+  };
+  var clippers = function (el) {
+    var mode = positionMode(el);
+    if (topLayer(el)) { var none = []; none.fixed = mode === 'fixed'; return none; }
+    return clipWalk(el, mode);
+  };
+  // clippers() of el as if el itself were not in the top layer (mode: its positionMode).
+  var clipWalk = function (el, mode) {
+    var de = document.documentElement, out = [];
     // The root element's overflow always applies to the viewport (clipped above).
     // So does the body's, unless the root's own overflow is not visible: then the
     // body is a scroll container of its own and clips like any other.

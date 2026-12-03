@@ -192,9 +192,11 @@ together. What you may notice:
   transformed (or `contain`, `container-type`) box with `overflow` clipping is
   hittable again, as in 0.8.1: it is drawn in the top layer, so no ancestor
   clips or transforms it, and pointer actions no longer time out on it. Its
-  own overflow still clips its content. On an engine without `:modal` (WebKit
-  15.4, 15.5) an open `<dialog>` counts as top layer when a hit test at its
-  centre lands on it.
+  own overflow still clips its content. On an engine without `:modal` an open
+  `<dialog>` counts as top layer only when a hit test lands on it or its
+  content at a point outside its ancestors' clip: a modeless one stays
+  clipped, and a modal one whose centre is covered or off screen is still
+  reachable.
 - A 0.9 client no longer calls helpers missing from a 0.8.x helper bundle that
   another client injected after a reload: it injects its own first.
 - On Windows, a finished eval no longer keeps its callback and script (for
@@ -203,7 +205,12 @@ together. What you may notice:
   included) fail at once with `evaluator replaced` instead of never being
   answered, and a late WebView2 answer to one of them dispatches nothing. When
   the bridge stops, the connections close first; the evaluator's work is
-  dropped the same way.
+  dropped the same way. Both hold when `connect()` or `stop()` runs off the
+  message thread: the evaluator is retired before the call returns. An
+  `eval_big` value stored in the page is freed 60 s after its last chunk read
+  when the read is cut short and its cleanup cannot reach the page (the
+  evaluator was replaced mid-read), instead of staying until the page
+  navigates.
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
   ASCII-only `juce::String` assertion at launch: the capture script and the

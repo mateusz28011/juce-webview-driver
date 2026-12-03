@@ -337,9 +337,9 @@ test('a button inside a top-layer dialog is clipped by the dialog, not by the di
   assert.equal(W.stateAt(btn).hit, false, 'the dialog still clips its own content');
 });
 
-test('without :modal (WebKit 15.4, 15.5) an open dialog is top layer only where a hit test lands on it', () => {
+test('without :modal an open dialog is top layer only where a hit test lands on it outside its ancestors\' clip', () => {
   // The engine throws on :modal. A modal dialog is drawn above everything, so a
-  // hit test at its centre finds it: it escapes the clipping, transformed box.
+  // hit test below the clipping, transformed box finds it: it escapes the box.
   // A modeless one (show()) inside that box is clipped there: it stays clipped.
   const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
   for (const modal of [true, false]) {
@@ -360,6 +360,50 @@ test('without :modal (WebKit 15.4, 15.5) an open dialog is top layer only where 
   s.scroller._style.transform = 'translateZ(0)';
   const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
   assert.equal(W.stateAt(s.row).hit, false);
+});
+
+// The clipping, transformed box of nestedScroller (x 0..200, y 0..100) holding an
+// open <dialog> on an engine that throws on :modal. elementFromPoint mirrors a
+// browser: where `drawn(x, y)` says the dialog is drawn, it finds `button` inside
+// `buttonRect`, else the dialog; elsewhere the scroller's or body's own answer.
+function dialogWithoutModal({ dialogRect, position, buttonRect, drawn }) {
+  const s = nestedScroller({ rowY: 0 });
+  s.scroller._style.transform = 'translateZ(0)';
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const dialog = el({ tag: 'DIALOG', rect: dialogRect, parentNode: s.scroller, open: true, matches: noModal, style: { position } });
+  const button = el({ tag: 'BUTTON', rect: buttonRect, parentNode: dialog });
+  dialog.contains = (o) => o === dialog || o === button;
+  const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+  const elementFromPoint = (x, y) => (inside(dialogRect, x, y) && drawn(x, y)
+    ? (inside(buttonRect, x, y) ? button : dialog) : s.elementFromPoint(x, y));
+  return { dialog, button, elementFromPoint };
+}
+
+test('without :modal, a modeless dialog whose centre is hittable stays clipped by its ancestors', () => {
+  // show(): drawn in the box, which clips it at y 100. Its centre (100, 80) is
+  // inside the box, so a hit test there finds it: that is no sign of the top layer.
+  const d = dialogWithoutModal({ dialogRect: { x: 0, y: 20, w: 200, h: 120 }, position: 'absolute',
+    buttonRect: { x: 10, y: 110, w: 50, h: 20 }, drawn: (x, y) => x < 200 && y < 100 });
+  const W = installHelpers({ elementFromPoint: d.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(d.dialog))), { l: 0, t: 20, r: 200, b: 100 }, 'clipped by the box');
+  assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(d.button))), { l: 10, t: 110, r: 60, b: 100 }, 'the button below the clip: empty');
+  assert.equal(W.stateAt(d.button).hit, false);
+});
+
+test('without :modal, a modal dialog whose centre is covered or off screen still gets its reachable button clicked', () => {
+  const cases = {
+    // Centre (400, 250) under another element; the button at (310, 210) is reachable.
+    covered: { dialogRect: { x: 300, y: 200, w: 200, h: 100 }, buttonRect: { x: 310, y: 210, w: 50, h: 20 },
+      drawn: (x, y) => !(x >= 350 && x < 450 && y >= 230 && y < 270) },
+    // Centre (-50, 250) left of the viewport; the button at (10, 210), below the box, is reachable.
+    offscreen: { dialogRect: { x: -150, y: 200, w: 200, h: 100 }, buttonRect: { x: 10, y: 210, w: 30, h: 20 },
+      drawn: (x) => x >= 0 },
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const d = dialogWithoutModal({ ...c, position: 'fixed' });
+    const W = installHelpers({ elementFromPoint: d.elementFromPoint, viewport: { w: 800, h: 600 } });
+    assert.equal(W.stateAt(d.button).hit, true, `${what}: top layer, the box does not clip it`);
+  }
 });
 
 test('inside a top-layer dialog under a mirrored ancestor, the inner scroller clips as drawn, without the mirror', () => {

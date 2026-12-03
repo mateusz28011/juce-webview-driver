@@ -421,7 +421,9 @@ enabled (not for `hover`), hit-testable, and its box held still across two polls
   containers they escape, slotted content follows the flat tree, a `body` that
   is its own scroll container clips too, and the chain ends at a top-layer
   element (a modal `<dialog>`, an open popover, the fullscreen element), which
-  no ancestor clips. The
+  no ancestor clips. On an engine without `:modal`, an open `<dialog>` counts
+  as top layer only when a hit test lands on it or its content at a point
+  outside its ancestors' clip, so a modeless one stays clipped. The
   element, one of its composed descendants or one of its composed ancestors
   counts as hit (so a `pointer-events: none` target, or one under its parent's
   `::after`, is hit through that ancestor, as in 0.8.x); anything else under
