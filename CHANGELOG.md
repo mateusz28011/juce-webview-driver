@@ -5,6 +5,21 @@ commit comparisons are available from the linked GitHub Releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- On an engine without `:modal`, a pointer action on content slotted into a
+  modeless `<dialog>` that the dialog's box hides no longer lands on the shadow
+  host, and a target of a modeless dialog with only a few pixels showing
+  inside the box that clips it is hit there again (as in 0.8.x).
+- On Windows, an `eval_big` read cut short by `connect()` again is still
+  cleaned up when `connect()` is called once more before the new evaluator
+  completed the cleanup. On every platform, two bridges that evaluate in the
+  same page no longer delete each other's `eval_big` values.
+- On Windows, an evaluator replaced or stopped on another thread while JUCE
+  refuses to post to the message thread (a quit is under way) no longer
+  completes its pending evals, or sends an `eval_big` cleanup to the WebView,
+  from that thread.
+
 ## [0.9.0] - 2026-12-03
 
 ### Upgrading from 0.8.x
