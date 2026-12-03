@@ -64,19 +64,68 @@ test('a native screenshot captures the WebGL meter', async (t) => {
 test('a click reaches a button its scroll container has clipped', async () => {
   // The preset strip scrolls sideways. P6 lies inside the window but outside the
   // strip's own box, so the click has to scroll the strip before it can land.
-  await page.evaluate(`(document.querySelector('[data-testid=presets]').scrollLeft = 0, true)`);
+  // The displayed value is reset first, so only a fresh click can pass.
+  const strip = `document.querySelector('[data-testid=presets]')`;
+  await page.evaluate(`(${strip}.scrollLeft = 0, document.querySelector('[data-testid=preset-value]').textContent = 'none', true)`);
   const clipped = await page.evaluate(`(() => {
-    const strip = document.querySelector('[data-testid=presets]').getBoundingClientRect();
+    const s = ${strip}.getBoundingClientRect();
     const b = document.querySelector('[data-testid=preset-6]').getBoundingClientRect();
-    return b.left >= strip.right && b.right <= innerWidth && b.bottom <= innerHeight;
+    return b.left >= s.right && b.right <= innerWidth && b.bottom <= innerHeight;
   })()`);
   assert.equal(clipped, true, 'P6 starts clipped by the strip, inside the window');
 
   await page.getByTestId('preset-6').click();
   await expect(page.getByTestId('preset-value')).toHaveText('P6');
+  assert.ok(await page.evaluate(`${strip}.scrollLeft`) > 0, 'the strip scrolled');
+});
+
+// Scroll containers that defeat a naive hit-test, built in the live page for this
+// test only and removed afterwards: a transformed scroller (the containing block of
+// its fixed and absolute children), a scroller whose thick border covers a row,
+// and a smooth-scrolling list whose sticky header covers a row 'nearest' reveals.
+test('clicks reach targets in tricky scroll containers', async () => {
+  await page.evaluate(`(() => {
+    const root = document.createElement('div');
+    root.id = 'wvd-fixture';
+    root.style.cssText = 'position:fixed;inset:0;z-index:1000;background:#0d1117;font:12px sans-serif';
+    root.innerHTML =
+      '<div id="t" style="position:absolute;left:10px;top:10px;width:120px;height:60px;overflow:auto;transform:translateZ(0)">' +
+        '<div style="height:400px"></div>' +
+        '<button id="fx" style="position:fixed;left:0;top:150px;width:100px;height:20px">fixed</button>' +
+        '<button id="ab" style="position:absolute;left:0;top:190px;width:100px;height:20px">absolute</button></div>' +
+      '<div id="bd" style="position:absolute;left:150px;top:10px;width:120px;height:20px;overflow:auto;border:40px solid #333;border-left-width:2px;border-right-width:2px">' +
+        '<div style="height:30px"></div><button id="bdr" style="display:block;width:100px;height:20px">border</button><div style="height:60px"></div></div>' +
+      '<div id="sm" style="position:absolute;left:290px;top:10px;width:120px;height:100px;overflow:auto;scroll-behavior:smooth">' +
+        '<div style="position:sticky;top:0;height:30px;background:#444;z-index:1">header</div>' +
+        Array.from({ length: 10 }, (_, i) => '<button id="r' + i + '" style="display:block;width:100px;height:24px">row ' + i + '</button>').join('') +
+      '</div>';
+    root.addEventListener('click', (e) => { if (e.target.id) root.dataset.clicked = e.target.id; });
+    document.body.appendChild(root);
+    document.getElementById('sm').style.scrollBehavior = 'auto';
+    document.getElementById('sm').scrollTop = 1e6;
+    document.getElementById('sm').style.scrollBehavior = 'smooth';
+    return true;
+  })()`);
+  const offsets = () => page.evaluate(`['t', 'bd', 'sm'].map((id) => document.getElementById(id).scrollTop)`);
+  try {
+    for (const [id, scroller, why] of [['fx', 0, 'fixed child of a transformed scroller'],
+                                       ['ab', 0, 'absolute child of a transformed scroller'],
+                                       ['bdr', 1, 'row under a thick border'],
+                                       ['r1', 2, 'row under a sticky header after a nearest scroll']]) {
+      await page.evaluate(`(delete document.getElementById('wvd-fixture').dataset.clicked, true)`);
+      const before = await offsets();
+      await page.locator(`#${id}`).click({ timeout: 3000 });
+      assert.equal(await page.evaluate(`document.getElementById('wvd-fixture').dataset.clicked || null`), id, why);
+      const after = await offsets();
+      assert.notEqual(after[scroller], before[scroller], `${why}: its container scrolled`);
+    }
+  } finally {
+    await page.evaluate(`(document.getElementById('wvd-fixture')?.remove(), true)`);
+  }
 });
 
 test('an expression whose value is undefined evaluates to undefined', async () => {
   assert.equal(await page.evaluate('void 0', { timeoutMs: 3000 }), undefined);
+  assert.equal(await page.evaluate('null'), null, 'null stays null');
   assert.equal(await page.evaluate('1 + 1'), 2);
 });

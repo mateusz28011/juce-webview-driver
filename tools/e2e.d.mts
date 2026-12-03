@@ -344,6 +344,7 @@ export declare class Locator {
     textContent(): Promise<string | null>;
     getAttribute(name: string): Promise<string | null>;
     private _waitStable;
+    private _pointerAction;
     click({ timeout, force }?: ActionOptions): Promise<void>;
     fill(value: string | number, { timeout, enter }?: FillOptions): Promise<void>;
     /** Hover the element centre (pointerover/mouseover) — opens hover menus/tooltips.

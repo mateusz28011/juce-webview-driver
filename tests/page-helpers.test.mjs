@@ -191,7 +191,7 @@ test('scrollIntoViewIfNeeded: scrolls an off-viewport element into view, leaves 
   assert.equal(W.scrollIntoViewIfNeeded(far), true);
   // The stub never moves, so `nearest` leaves it clipped and the helper centres it.
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),
-    [{ block: 'nearest', inline: 'nearest' }, { block: 'center', inline: 'center' }]);
+    [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }, { block: 'center', inline: 'center', behavior: 'instant' }]);
   const partly = el({ rect: { x: 790, y: 10, w: 50, h: 20 }, scrollIntoView: (o) => calls.push(o) });
   assert.equal(W.scrollIntoViewIfNeeded(partly), true, 'partly clipped counts as off-viewport');
   assert.equal(installHelpers().scrollIntoViewIfNeeded(far), false, 'no viewport size known -> no-op');
@@ -208,9 +208,9 @@ function nestedScroller({ rowY, shownY = 40, onScroll = () => {} } = {}) {
   const rowRect = { x: 0, y: rowY, w: 200, h: 20 };
   const scroller = el({ rect: box, style: { overflowX: 'hidden', overflowY: 'auto' } });
   const calls = [];
-  const row = el({ tag: 'BUTTON', rect: rowRect, parentElement: scroller,
+  const row = el({ tag: 'BUTTON', rect: rowRect, parentNode: scroller,
     scrollIntoView: (o) => { calls.push(o); onScroll(o, rowRect); if (!o || o.block !== 'nearest' || rowRect.y > box.h) rowRect.y = shownY; } });
-  scroller.parentElement = body;
+  scroller.parentNode = body;
   scroller.contains = (o) => o === scroller || o === row;
   body.contains = (o) => o === body || o === scroller || o === row;
   const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -230,7 +230,7 @@ test('scrollIntoViewIfNeeded: reveals a row clipped by a nested scroll container
   const s = nestedScroller({ rowY: 300 });
   const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
   assert.equal(W.scrollIntoViewIfNeeded(s.row), true, 'fits the viewport but the container clips it');
-  assert.deepEqual(JSON.parse(JSON.stringify(s.calls)), [{ block: 'nearest', inline: 'nearest' }],
+  assert.deepEqual(JSON.parse(JSON.stringify(s.calls)), [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }],
     'nearest was enough: the row is visible and hittable afterwards');
   assert.equal(s.rowRect.y, 40);
   assert.equal(W.scrollIntoViewIfNeeded(s.row), false, 'idempotent once revealed');
@@ -245,7 +245,7 @@ test('scrollIntoViewIfNeeded: centres when nearest leaves the row unreachable', 
   const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
   assert.equal(W.scrollIntoViewIfNeeded(s.row), true);
   assert.deepEqual(JSON.parse(JSON.stringify(s.calls)),
-    [{ block: 'nearest', inline: 'nearest' }, { block: 'center', inline: 'center' }]);
+    [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }, { block: 'center', inline: 'center', behavior: 'instant' }]);
   assert.equal(W.state(s.row).hit, true);
 });
 
@@ -273,6 +273,70 @@ test('clipping ignores overflow ancestors a fixed or absolute element escapes', 
   s.scroller._style.position = 'relative';
   assert.equal(W.state(s.row).hit, false);
 });
+test('a transformed scroller clips fixed and absolute targets (it is their containing block)', () => {
+  for (const position of ['fixed', 'absolute']) {
+    const s = nestedScroller({ rowY: 300 });
+    s.row._style.position = position;
+    s.scroller._style.transform = 'translateZ(0)'; // static, but transformed
+    const efp = (x, y) => (y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+    const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+    assert.equal(W.state(s.row).hit, false, `${position}: clipped by the transformed scroller`);
+    assert.equal(W.scrollIntoViewIfNeeded(s.row), true, `${position}: scrolled into it`);
+  }
+  // will-change / filter / contain establish the containing block too.
+  for (const style of [{ willChange: 'transform' }, { filter: 'blur(1px)' }, { contain: 'paint' }]) {
+    const s = nestedScroller({ rowY: 300 });
+    s.row._style.position = 'fixed';
+    Object.assign(s.scroller._style, style);
+    const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
+    assert.equal(W.state(s.row).hit, false, JSON.stringify(style));
+  }
+});
+
+test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const host = el({ tag: 'X-LIST', rect: { x: 0, y: 0, w: 400, h: 400 }, parentNode: body });
+  const shadowRoot = { nodeType: 11, host };
+  const scroller = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, style: { overflowY: 'auto' }, parentNode: shadowRoot });
+  const slot = el({ tag: 'SLOT', rect: { x: 0, y: 0, w: 0, h: 0 }, style: { display: 'contents' }, parentNode: scroller });
+  const row = el({ tag: 'BUTTON', rect: { x: 0, y: 300, w: 200, h: 20 }, parentNode: host, assignedSlot: slot });
+  const W = installHelpers({ elementFromPoint: () => host, viewport: { w: 800, h: 600 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(W.visibleRect(row))), { l: 0, t: 300, r: 200, b: 100 }, 'empty: clipped away');
+  assert.equal(W.state(row).hit, false);
+});
+
+test('clipping uses the scrollport, not the border box: a row under a thick border is clipped', () => {
+  // 40px top and bottom borders: the scrollport is y 40..60 of the 0..100 box.
+  const s = nestedScroller({ rowY: 10 });
+  Object.assign(s.scroller, { clientLeft: 0, clientTop: 40, clientWidth: 200, clientHeight: 20, offsetWidth: 200, offsetHeight: 100 });
+  const W = installHelpers({ elementFromPoint: (x, y) => (y >= 40 && y < 60 ? s.elementFromPoint(x, y) : s.scroller), viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(s.row).hit, false, 'the scroller border is under every point of the row');
+  // A transformed (scaled 2x) scroller scales its scrollport too.
+  const t = nestedScroller({ rowY: 0 });
+  Object.assign(t.scroller, { clientLeft: 5, clientTop: 5, clientWidth: 90, clientHeight: 40, offsetWidth: 100, offsetHeight: 50 });
+  assert.deepEqual(JSON.parse(JSON.stringify(installHelpers({ viewport: { w: 800, h: 600 } }).visibleRect(t.row))),
+    { l: 10, t: 10, r: 190, b: 20 });
+});
+
+test('hitPoint: only the target or its composed descendants count, never an ancestor', () => {
+  const s = nestedScroller({ rowY: 40 });
+  const W = installHelpers({ elementFromPoint: () => s.scroller, viewport: { w: 800, h: 600 } });
+  assert.equal(W.hitPoint(s.row), null, 'the container under the point is not the row');
+  // A node inside the row's own shadow root (retargeting aside) is the row's.
+  const inner = { parentNode: { nodeType: 11, host: s.row } };
+  assert.ok(installHelpers({ elementFromPoint: () => inner, viewport: { w: 800, h: 600 } }).hitPoint(s.row));
+});
+
+test('scrollIntoViewIfNeeded: a scroll-behavior:smooth scroller is scrolled instantly', () => {
+  // The stub only moves for an instant scroll, as a smooth scroll lands later.
+  const s = nestedScroller({ rowY: 300, onScroll: (o, r) => { r.y = o.behavior === 'instant' ? 40 : 300; } });
+  s.scroller._style.scrollBehavior = 'smooth';
+  const W = installHelpers({ elementFromPoint: s.elementFromPoint, viewport: { w: 800, h: 600 } });
+  assert.equal(W.scrollIntoViewIfNeeded(s.row), true);
+  assert.equal(s.calls.length, 1, 'nearest landed at once; no centre scroll cancelled it');
+  assert.equal(s.calls[0].behavior, 'instant');
+});
+
 
 test('callFree drops the page-side backend call record', () => {
   const W = installHelpers();

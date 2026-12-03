@@ -135,11 +135,46 @@ export const PAGE_HELPERS = `(() => {
   };
   W.resolve = function (sel) { const a = W.resolveAll(sel); return a.length ? a[a.length - 1] : null; };
   W.pick = function (sel, idx) { var a = W.resolveAll(sel); if (!a.length) return null; return (idx === null || idx === undefined || idx < 0) ? a[a.length - 1] : a[idx]; };
+  // Flat-tree parent: a slotted node's slot, a shadow root's host, else the parent
+  // node; null at the document. Clipping ancestors can live inside a shadow root.
+  W.flatParent = function (n) {
+    if (n.assignedSlot) return n.assignedSlot;
+    var p = n.parentNode;
+    if (!p || p.nodeType === 9) return null;
+    return p.nodeType === 11 ? (p.host || null) : p;
+  };
+  // n is el or one of its composed (shadow-including) descendants.
+  W.owns = function (el, n) {
+    if (n === el || (typeof el.contains === 'function' && el.contains(n))) return true;
+    for (var x = n; x; x = x.parentNode || x.host) if (x === el) return true;
+    return false;
+  };
+  // Does this style make the element a containing block for position:fixed (and
+  // therefore also position:absolute) descendants?
+  var fixedContainer = function (cs) {
+    var set = function (v) { return !!v && v !== 'none'; };
+    return set(cs.transform) || set(cs.translate) || set(cs.rotate) || set(cs.scale) || set(cs.perspective)
+      || set(cs.filter) || set(cs.backdropFilter) || set(cs.webkitBackdropFilter)
+      || /paint|layout|strict|content/.test(cs.contain || '') || /transform|perspective|filter/.test(cs.willChange || '')
+      || (!!cs.containerType && cs.containerType !== 'normal');
+  };
+  // The box an overflow container clips to: its scrollport (padding box minus
+  // scrollbars), scaled like its border box when it is transformed.
+  var scrollport = function (p) {
+    var pr = p.getBoundingClientRect();
+    if (typeof p.clientWidth !== 'number' || typeof p.clientHeight !== 'number')
+      return { l: pr.left, t: pr.top, r: pr.left + pr.width, b: pr.top + pr.height };
+    var sx = p.offsetWidth ? pr.width / p.offsetWidth : 1, sy = p.offsetHeight ? pr.height / p.offsetHeight : 1;
+    var l = pr.left + (p.clientLeft || 0) * sx, t = pr.top + (p.clientTop || 0) * sy;
+    return { l: l, t: t, r: l + p.clientWidth * sx, b: t + p.clientHeight * sy };
+  };
   // The part of el's box a user can see: its rect clipped by the viewport and by
-  // every ancestor whose overflow clips it (a nested scroll container hides rows
-  // outside its own box even when they lie inside the viewport). An ancestor only
-  // clips el if it sits on el's containing-block chain: position:fixed escapes
-  // them all, position:absolute escapes those below its positioned ancestor.
+  // the scrollport of every overflow container that clips it (a nested scroll
+  // container hides rows outside it even when they lie inside the viewport). An
+  // ancestor clips el only if it contains el's containing block: walking up the
+  // flat tree, a position:fixed box skips ancestors until one that establishes a
+  // containing block for it (transform, filter, contain, ...), an absolute box
+  // until a positioned one or such an ancestor.
   W.visibleRect = function (el) {
     var de = document.documentElement;
     var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
@@ -147,18 +182,20 @@ export const PAGE_HELPERS = `(() => {
     var v = { l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height };
     if (vw && vh) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vw); v.b = Math.min(v.b, vh); }
     var pos = getComputedStyle(el).position;
-    var escaping = pos === 'absolute';
-    for (var p = pos === 'fixed' ? null : el.parentElement; p && p !== document.body && p !== de; p = p.parentElement) {
+    var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
+    for (var p = W.flatParent(el); p && p !== document.body && p !== de; p = W.flatParent(p)) {
       var cs = getComputedStyle(p);
-      var positioned = !!cs.position && cs.position !== 'static';
-      if (escaping && positioned) escaping = false; // p is the containing block
-      if (!escaping) {
-        var pr = p.getBoundingClientRect();
-        if (cs.overflowX && cs.overflowX !== 'visible') { v.l = Math.max(v.l, pr.left); v.r = Math.min(v.r, pr.left + pr.width); }
-        if (cs.overflowY && cs.overflowY !== 'visible') { v.t = Math.max(v.t, pr.top); v.b = Math.min(v.b, pr.top + pr.height); }
+      if (mode === 'abs' && ((!!cs.position && cs.position !== 'static') || fixedContainer(cs))) mode = 'flow';
+      else if (mode === 'fixed' && fixedContainer(cs)) mode = 'flow';
+      if (mode !== 'flow') continue;
+      var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
+      if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') {
+        var sp = scrollport(p);
+        if (clipX) { v.l = Math.max(v.l, sp.l); v.r = Math.min(v.r, sp.r); }
+        if (clipY) { v.t = Math.max(v.t, sp.t); v.b = Math.min(v.b, sp.b); }
       }
-      if (cs.position === 'fixed') break;
-      if (cs.position === 'absolute') escaping = true;
+      if (cs.position === 'absolute') mode = 'abs';
+      else if (cs.position === 'fixed') mode = 'fixed';
     }
     return v;
   };
@@ -166,9 +203,10 @@ export const PAGE_HELPERS = `(() => {
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
   // focus ring) a thin occluder over the centre pixel would otherwise read as
   // not-clickable even though the control is fully reachable. A real blocking
-  // overlay covers the whole box, so every probe point fails the same way. Points
-  // outside the visible part are never tried: there the topmost element is often
-  // the clipping container, an ancestor that would wrongly count as a hit.
+  // overlay covers the whole box, so every probe point fails the same way. Only
+  // the element itself or one of its composed descendants counts as a hit: an
+  // ancestor under the point (often the clipping container) means the pointer
+  // would land somewhere else.
   // Returns the first reachable point and the element under it, or null.
   W.hitPoint = function (el) {
     try {
@@ -179,7 +217,7 @@ export const PAGE_HELPERS = `(() => {
       for (var i = 0; i < pts.length; i++) {
         var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
         var top = document.elementFromPoint(x, y);
-        if (top && (top === el || el.contains(top) || top.contains(el))) return { x: x, y: y, top: top };
+        if (top && W.owns(el, top)) return { x: x, y: y, top: top };
       }
     } catch (e) {}
     return null;
@@ -188,8 +226,9 @@ export const PAGE_HELPERS = `(() => {
   // hit-test (elementFromPoint) is viewport-relative, so a clipped control would
   // otherwise never become actionable. 'nearest' first (the smallest move), then
   // 'center' when that still leaves it clipped or unreachable (e.g. under a sticky
-  // header). scrollIntoView scrolls every scrollable ancestor. Idempotent once
-  // revealed; an occluded but unclipped element is left alone.
+  // header). scrollIntoView scrolls every scrollable ancestor; 'instant' so a
+  // scroll-behavior:smooth container has arrived before the re-check. Idempotent
+  // once revealed; an occluded but unclipped element is left alone.
   W.scrollIntoViewIfNeeded = function (el) {
     try {
       var de = document.documentElement;
@@ -200,9 +239,9 @@ export const PAGE_HELPERS = `(() => {
         return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
       };
       if (!clipped()) return false;
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       if (!clipped() && W.hitPoint(el)) return true;
-      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       return true;
     } catch (e) { return false; }
   };
@@ -348,22 +387,26 @@ function keyToCode(key) {
     return '';
 }
 // Shared preamble for the pointer-sequence actions (click / hover / dblclick):
-// resolve + scroll into view, take the point the hit-test verified (the centre
-// only if none is reachable), pick the dispatch target, and
+// resolve + scroll into view, take the point the hit-test verified (if none is
+// reachable any more, report 'not-hittable' so the caller waits and retries),
+// pick the dispatch target, and
 // define ptr()/mse() dispatch helpers. isTrusted is still false (in-page JS), so
 // user-gesture-gated APIs remain out of reach — this only makes ordinary
 // interactions faithful for pointer-driven UIs (Radix, headless menus) that a
 // bare el.click() silently misses.
-// onEl (force): dispatch on the element itself, bypassing any overlay at the
-// point; otherwise hit the topmost element at the point like a real cursor.
+// onEl (force): dispatch on the element itself at its centre, bypassing any
+// overlay; otherwise hit the topmost element at the verified point like a real cursor.
 const pointerPreamble = (sel, idx, onEl) => `
   const el = window.__wvd.pick(${JSON.stringify(sel)}, ${idxArg(idx)});
   if (!el) return 'gone';
   window.__wvd.scrollIntoViewIfNeeded(el);
-  const hp = window.__wvd.hitPoint(el);
-  const r = el.getBoundingClientRect();
-  const cx = hp ? hp.x : r.left + r.width / 2, cy = hp ? hp.y : r.top + r.height / 2;
-  const target = ${onEl ? 'el' : '(hp ? hp.top : (document.elementFromPoint(cx, cy) || el))'};
+  ${onEl
+    ? `const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const target = el;`
+    : `const hp = window.__wvd.hitPoint(el);
+  if (!hp) return 'not-hittable';
+  const cx = hp.x, cy = hp.y, target = hp.top;`}
   const PE = window.PointerEvent;
   const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, view: window };
   const ptr = (type, buttons) => { if (PE) target.dispatchEvent(new PE(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons }, common))); };
@@ -1131,12 +1174,23 @@ export class Locator {
             return !!(ok && stable);
         }, timeout, what, { scroll: true });
     }
+    // Wait until actionable, then dispatch. The dispatch re-checks the hit point; if
+    // the target stopped being hittable in between (a re-render, an overlay), it
+    // reports 'not-hittable' and the wait starts over until the timeout.
+    async _pointerAction(what, code, { needEnabled = true, force, timeout }) {
+        const deadline = Date.now() + (timeout ?? this.page.defaultTimeout);
+        for (;;) {
+            await this._waitStable({ needEnabled, force, timeout: Math.max(deadline - Date.now(), 0), what });
+            const r = await this.page.session.evalWvd(code(!!force));
+            if (r === 'ok')
+                return;
+            if (r !== 'not-hittable' || Date.now() >= deadline)
+                throw new Error(`${what} failed on ${JSON.stringify(this.selector)}: ${r}`);
+        }
+    }
     async click({ timeout, force } = {}) {
         this.page.log(`click ${this.selector}${this.index != null ? `[${this.index}]` : ''}${force ? ' (force)' : ''}`);
-        await this._waitStable({ force, timeout, what: 'click' });
-        const r = await this.page.session.evalWvd(clickCode(this.selector, this.index, !!force));
-        if (r !== 'ok')
-            throw new Error(`click failed on ${JSON.stringify(this.selector)}: ${r}`);
+        await this._pointerAction('click', (onEl) => clickCode(this.selector, this.index, onEl), { force, timeout });
     }
     // enter: after setting the value, press Enter + blur so inputs that commit on
     // keydown/blur (not on every change) actually persist.
@@ -1154,18 +1208,12 @@ export class Locator {
         Hover doesn't require enabled: tooltips on disabled controls are legitimate. */
     async hover({ timeout, force } = {}) {
         this.page.log(`hover ${this.selector}${force ? ' (force)' : ''}`);
-        await this._waitStable({ needEnabled: false, force, timeout, what: 'hover' });
-        const r = await this.page.session.evalWvd(hoverCode(this.selector, this.index, !!force));
-        if (r !== 'ok')
-            throw new Error(`hover failed on ${JSON.stringify(this.selector)}: ${r}`);
+        await this._pointerAction('hover', (onEl) => hoverCode(this.selector, this.index, onEl), { needEnabled: false, force, timeout });
     }
     /** Double click (full single-click sequence twice + dblclick). */
     async dblclick({ timeout, force } = {}) {
         this.page.log(`dblclick ${this.selector}${force ? ' (force)' : ''}`);
-        await this._waitStable({ force, timeout, what: 'dblclick' });
-        const r = await this.page.session.evalWvd(dblclickCode(this.selector, this.index, !!force));
-        if (r !== 'ok')
-            throw new Error(`dblclick failed on ${JSON.stringify(this.selector)}: ${r}`);
+        await this._pointerAction('dblclick', (onEl) => dblclickCode(this.selector, this.index, onEl), { force, timeout });
     }
     /** Type char-by-char (per-key events) — for inputs that react to keydown, not
         just value changes. Use fill() for a one-shot set; type() for keystroke fidelity. */
