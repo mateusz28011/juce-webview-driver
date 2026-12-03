@@ -133,8 +133,16 @@ const RESOURCE_ROOTS: Record<string, string> = {
 const PROBE_FLOOR_MS = 200;
 /** The shortest page-side lease of an evaluateAsync slot (see W.asyncStart). */
 const ASYNC_LEASE_MS = 10000;
-/** How long the fire-and-forget evaluateAsync slot cleanup may take. */
+/** How long a fire-and-forget page-side cleanup (async slot, readBig buffer) may take. */
 const ASYNC_FREE_TIMEOUT_MS = 2000;
+/** The time left before the absolute deadline `end`, for the next request.
+    Throws the request-timeout error once it is spent, so no request is sent
+    after the deadline. */
+function remaining(end: number): number {
+  const left = end - Date.now();
+  if (left <= 0) throw new Error('bridge request timeout');
+  return left;
+}
 // JSON-read a small page expression. Parenthesized so `a || b` / `a, b` stay one
 // operand (bare `a || b ?? null` is a SyntaxError); `?? 'null'` covers values
 // JSON.stringify drops (functions/undefined) — an undefined eval result hangs WKWebView.
@@ -861,7 +869,7 @@ class Session {
       `opts.timeoutMs` bounds the whole exchange, re-injection and retry included. */
   async evalWvd<T = unknown>(code: string, opts?: RequestOptions): Promise<T> {
     const end = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
-    const left = (): RequestOptions | undefined => (end === undefined ? opts : { ...opts, timeoutMs: Math.max(1, end - Date.now()) });
+    const left = (): RequestOptions | undefined => (end === undefined ? opts : { ...opts, timeoutMs: remaining(end) });
     const r = await this.evalRaw<T>(needWvd(code), opts);
     if (r !== WVD_MISSING) return r;
     await this.injectHelpers(left());
@@ -1096,9 +1104,10 @@ export class Page {
       that fallback — `eval_big` picks its own. A slice never splits a surrogate
       pair, so emoji survive either path intact. */
   async readBig(expr: string, { chunk = 32000, timeoutMs: total }: { chunk?: number; timeoutMs?: number } = {}): Promise<string> {
-    // `timeoutMs` bounds the whole read: each request gets what is left of it.
+    // `timeoutMs` bounds the whole read: each request gets what is left of it,
+    // and none is sent once it is spent.
     const end = total !== undefined ? Date.now() + total : undefined;
-    const left = () => (end === undefined ? undefined : Math.max(1, end - Date.now()));
+    const left = () => (end === undefined ? undefined : remaining(end));
     if (this.caps?.ops.includes('eval_big')) {
       const run = () => this.session.request({ op: 'eval_big', code: needWvd(`(\n${expr}\n)`) }, { timeoutMs: left() });
       let r = await run();
@@ -1123,8 +1132,9 @@ export class Page {
       }
       return out;
     } finally {
+      // Sent on its own bound, not awaited: freeing must not stretch the read.
       if (!this.session.closed)
-        await this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: left() }).catch(() => {});
+        this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => {});
     }
   }
 

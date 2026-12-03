@@ -1350,7 +1350,7 @@ test('readBig: host value contract + surrogate-safe chunking, identical on both 
         // chunk:3 puts a slice boundary right after 'ab' + a high surrogate.
         assert.equal(await page.readBig(expr, { chunk: 3 }), want, `${native ? 'eval_big' : 'fallback'}: ${expr}`);
       }
-      assert.deepEqual(Object.keys(ctx.__wvd._big), [], 'fallback buffers are freed after each read');
+      assert.ok(await until(() => Object.keys(ctx.__wvd._big).length === 0), 'fallback buffers are freed after each read');
     } finally { server.close(); }
   }
 });
@@ -2007,4 +2007,53 @@ test('fetchResource page code, run against a stub fetch: text, json, bytes and a
     await assert.rejects(() => page.fetchResource('gone.txt'), /promise rejected: Error: HTTP 404 fetching juce:\/\/juce\.backend\/gone\.txt/);
     assert.deepEqual(p.requested, ['a.txt', 'a.json', 'a.bin', 'gone.txt'].map((f) => root + f));
   } finally { server.close(); }
+});
+
+// readBig carries ONE absolute deadline. The page's replies come back at once
+// here, but each one moves the client's clock (Date.now) forward, so a budget is
+// used up by successive replies without any request timing out on its own.
+async function withSkewedClock(fn) {
+  const realNow = Date.now;
+  const clock = { skew: 0 };
+  Date.now = () => realNow() + clock.skew;
+  try { return await fn(clock); } finally { Date.now = realNow; }
+}
+
+test('readBig (chunk fallback): successive chunks that use up the budget reject; the cleanup is still sent', async () => {
+  await withSkewedClock(async (clock) => {
+    const seen = { at: 0, free: 0 };
+    const value = 'abcdefghij';
+    const onEval = (code) => {
+      if (code.includes('window.__wvd =')) return 'ok';
+      if (code.includes('__wvd.bigInit(')) return value.length;
+      const m = code.match(/__wvd\.bigAt\("[^"]+", (\d+), (\d+)\)/);
+      if (m) { seen.at++; clock.skew += 4; return value.slice(+m[1], +m[1] + +m[2]); }
+      if (code.includes('__wvd.bigFree(')) { seen.free++; return 1; }
+      return 'ok';
+    };
+    const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
+    try {
+      const page = await openPage(port);
+      await assert.rejects(() => page.readBig('window.big', { chunk: 2, timeoutMs: 10 }), /timeout/);
+      assert.equal(seen.at, 3, 'no chunk is requested once the 10 ms are spent (3 x 4 ms)');
+      assert.ok(await until(() => seen.free === 1), 'the buffer is freed anyway');
+    } finally { server.close(); }
+  });
+});
+
+test('readBig (eval_big): a re-injection that uses up the budget rejects without a second transfer', async () => {
+  await withSkewedClock(async (clock) => {
+    let injections = 0, bigs = 0;
+    const onEval = (code) => {
+      if (code.includes('window.__wvd =') && ++injections > 1) clock.skew += 20;
+      return 'ok';
+    };
+    const onEvalBig = () => { bigs++; return '__wvd_helpers_missing__'; };
+    const { server, port } = await startMock({ onEval, onEvalBig });
+    try {
+      const page = await openPage(port);
+      await assert.rejects(() => page.readBig('window.big', { timeoutMs: 10 }), /timeout/);
+      assert.equal(bigs, 1);
+    } finally { server.close(); }
+  });
 });
