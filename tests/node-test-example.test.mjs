@@ -155,6 +155,34 @@ test('hangs', async () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('--timeout escalates to SIGKILL when a worker ignores SIGTERM, and verifies it exited', { skip: process.platform === 'win32' && 'Windows has no catchable SIGTERM: kill() always terminates' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
+  let pid = 0;
+  try {
+    const stubborn = path.join(dir, 'stubborn.test.mjs'), pidFile = path.join(dir, 'worker.pid');
+    fs.writeFileSync(stubborn, `import { test } from 'node:test';
+import fs from 'node:fs';
+process.on('SIGTERM', () => {});
+test('ignores SIGTERM', async () => {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});
+`);
+    const t0 = Date.now();
+    const r = runLive([stubborn, '--timeout', '1500'], { LIVE_KILL_GRACE_MS: '500' });
+    pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(pid > 0);
+    assert.equal(r.code, 1, r.out);
+    assert.ok(Date.now() - t0 < 30000, `the runner stopped on its own (${Date.now() - t0} ms)`);
+    assert.match(r.out, /SIGKILL/, 'the escalation is reported');
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the worker that ignored SIGTERM is gone');
+  } finally {
+    if (pid) try { process.kill(pid, 'SIGKILL'); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the exit status follows the node:test summary, and only leaf cases that ran count', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
   const file = (name, body) => { const p = path.join(dir, name); fs.writeFileSync(p, body); return p; };
