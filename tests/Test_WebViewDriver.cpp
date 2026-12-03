@@ -19,6 +19,7 @@
 #if WEBVIEW_DRIVER_ENABLED
 
 #include <juce_webview_driver/detail/Screenshot.h> // computeCropPx (pure crop geometry)
+#include <juce_webview_driver/detail/EvalEnvelope.h> // WebView2 undefined-vs-null envelope
 
 #include <catch2/catch_test_macros.hpp>
 #include <juce_core/juce_core.h>
@@ -440,6 +441,59 @@ TEST_CASE ("WebViewDriver eval of a top-level undefined result replies without a
     REQUIRE (nul.getDynamicObject()->hasProperty ("result"));
 
     bridge.stop();
+}
+
+TEST_CASE ("eval envelope wraps only code that reads the same as an expression", "[webview_driver][envelope]")
+{
+    using webview_driver::detail::canWrapAsExpression;
+    for (auto* expr : { "void 0", "null", "1 + 1", "  // note\n window.x", "/* c */ (() => 1)()", "async () => 1",
+                        "letters", "document.title // trailing comment", "functionName()" })
+    {
+        INFO (expr);
+        REQUIRE (canWrapAsExpression (expr));
+    }
+    for (auto* stmt : { "", "   ", "{ a: 1 }", "// only a comment", "function f() {}", "async function f() {}",
+                        "class A {}", "var a = 1; a", "const a = 1", "if (x) y", "for (;;) break", "throw 1",
+                        "/* unterminated", "; 1" })
+    {
+        INFO (stmt);
+        REQUIRE_FALSE (canWrapAsExpression (stmt));
+    }
+
+    const auto wrapped = webview_driver::detail::wrapEvalForEnvelope ("x // c", "N0NCE");
+    REQUIRE (wrapped.contains ("\nx // c\n"));
+    REQUIRE (wrapped.contains ("\"__wvdEnvelope\": \"N0NCE\""));
+    REQUIRE_FALSE (wrapped.contains ("@NONCE@"));
+    REQUIRE (webview_driver::detail::wrapEvalForEnvelope ("var a = 1", "N0NCE").isEmpty());
+}
+
+TEST_CASE ("eval envelope decodes undefined, values, exceptions and non-envelopes", "[webview_driver][envelope]")
+{
+    using webview_driver::detail::decodeEvalEnvelope;
+    using webview_driver::detail::EnvelopeResult;
+    const auto parse = [] (const char* json) { return juce::JSON::fromString (json); };
+    juce::var v;
+
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","undefined":true})"), "N", v) == EnvelopeResult::undefinedValue);
+
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","json":"null"})"), "N", v) == EnvelopeResult::value);
+    REQUIRE (v.isVoid());
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","json":"{\"a\":[1,2]}"})"), "N", v) == EnvelopeResult::value);
+    REQUIRE ((int) v.getProperty ("a", {})[1] == 2);
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","json":"\"s\""})"), "N", v) == EnvelopeResult::value);
+    REQUIRE (v.toString() == "s");
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","json":"42"})"), "N", v) == EnvelopeResult::value);
+    REQUIRE ((int) v == 42);
+
+    v = 7; // an exception reads as null, as a raw WebView2 script reports it
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"N","threw":true})"), "N", v) == EnvelopeResult::value);
+    REQUIRE (v.isVoid());
+
+    // The wrapper never ran (WebView2 reports a SyntaxError as null), or the value is
+    // the page's own object that only looks like an envelope.
+    REQUIRE (decodeEvalEnvelope (juce::var(), "N", v) == EnvelopeResult::notEnvelope);
+    REQUIRE (decodeEvalEnvelope (parse (R"({"__wvdEnvelope":"other","undefined":true})"), "N", v) == EnvelopeResult::notEnvelope);
+    REQUIRE (decodeEvalEnvelope (parse ("[1]"), "N", v) == EnvelopeResult::notEnvelope);
 }
 
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",
