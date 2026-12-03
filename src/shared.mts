@@ -231,10 +231,12 @@ export async function waitForInstance(selector: InstanceSelector = {}, { timeout
       hits = candidates.filter((_r, i) => ok[i]);
     } else {
       hits = [];
+      // One scan always covers every current candidate (timeout 0 = one full
+      // scan): an unconfirmable lower port must not hide a live higher one.
+      // Each probe is bounded (see budget), so a spent wait still ends soon.
       for (const r of candidates) {
         if (signal?.aborted) break;
         if (await probeInstance(r, budget(), signal)) { hits.push(r); break; }
-        if (Date.now() >= deadline) break; // the wait is spent: probe no further candidates
       }
     }
     signal?.throwIfAborted();
