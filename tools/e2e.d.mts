@@ -118,6 +118,17 @@ export type DragOptions = TimeoutOptions & {
     stepMs?: number;
     pointer?: boolean;
 };
+/** `timeout`: how long to wait for the promise to settle, in ms (default: the
+    connect() `timeout`). */
+export type EvaluateAsyncOptions = TimeoutOptions;
+/** How fetchResource() reads the response body. */
+export type ResourceBodyType = 'text' | 'json' | 'bytes';
+export type FetchResourceOptions = TimeoutOptions & {
+    /** 'text' (default) -> string, 'json' -> parsed value, 'bytes' -> Uint8Array. */
+    as?: ResourceBodyType;
+    /** Resolve `path` against this URL instead of the JUCE ResourceProvider root. */
+    baseUrl?: string;
+};
 export type WaitForOptions = TimeoutOptions & {
     state?: 'attached' | 'detached' | 'visible' | 'hidden';
 };
@@ -208,6 +219,39 @@ export declare class Page {
     getByTestId(id: string): Locator;
     /** Escape hatch: run arbitrary JS in the page and get the result (small results). */
     evaluate<T = unknown>(code: string, opts?: RequestOptions): Promise<T>;
+    /** Evaluate a promise-valued expression and wait for it to settle.
+  
+        `expr` is ONE JavaScript expression; its value is awaited (a plain value
+        works too). For statements, wrap them: `(async () => { ...; return x; })()`.
+        The resolved value comes back through JSON (read with readBig, so large
+        values are fine): a value JSON drops (`undefined`, a function) resolves to
+        `undefined`; a value it cannot encode (a BigInt, a cycle) rejects.
+  
+        Rejects when the page-side promise rejects (with its message), when it has
+        not settled within `timeout` ms (default: the connect() `timeout`), when a
+        page reload drops it, or when the connection closes. The page cannot
+        cancel a promise: on timeout the slot is freed and a late result is
+        ignored. Raw `evaluate` is unchanged and still does not await anything. */
+    evaluateAsync<T = unknown>(expr: string, { timeout }?: EvaluateAsyncOptions): Promise<T>;
+    /** Fetch a resource from the page with the page's own `fetch`, and return its body.
+  
+        `path` resolves against `baseUrl` when given, else against the JUCE
+        ResourceProvider root of the host platform (`juce://juce.backend/` on macOS
+        and Linux, `https://juce.backend/` on Windows), so a host that serves data
+        through WebBrowserComponent::Options::withResourceProvider can hand large
+        values to a test without a native-function round trip. An absolute URL is
+        used as is. `as`: 'text' (default) -> string, 'json' -> the parsed value,
+        'bytes' -> Uint8Array. A non-2xx status rejects. Built on evaluateAsync,
+        so `timeout` bounds the fetch the same way. */
+    fetchResource(path: string, options?: FetchResourceOptions & {
+        as?: 'text';
+    }): Promise<string>;
+    fetchResource<T = unknown>(path: string, options: FetchResourceOptions & {
+        as: 'json';
+    }): Promise<T>;
+    fetchResource(path: string, options: FetchResourceOptions & {
+        as: 'bytes';
+    }): Promise<Uint8Array>;
     /** Read a large JS value as a string without tripping WKWebView's
         evaluateJavascript stall on big (>~100KB) returns.
   

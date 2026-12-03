@@ -94,11 +94,28 @@ export type FillOptions = TimeoutOptions & { enter?: boolean };
 export type DragOptions = TimeoutOptions & {
   dx?: number; dy?: number; steps?: number; settleMs?: number; stepMs?: number; pointer?: boolean;
 };
+/** `timeout`: how long to wait for the promise to settle, in ms (default: the
+    connect() `timeout`). */
+export type EvaluateAsyncOptions = TimeoutOptions;
+/** How fetchResource() reads the response body. */
+export type ResourceBodyType = 'text' | 'json' | 'bytes';
+export type FetchResourceOptions = TimeoutOptions & {
+  /** 'text' (default) -> string, 'json' -> parsed value, 'bytes' -> Uint8Array. */
+  as?: ResourceBodyType;
+  /** Resolve `path` against this URL instead of the JUCE ResourceProvider root. */
+  baseUrl?: string;
+};
 export type WaitForOptions = TimeoutOptions & { state?: 'attached' | 'detached' | 'visible' | 'hidden' };
 export type PollExpectOptions = PollOptions & { message?: string };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 let readBigSeq = 0;
+let asyncSeq = 0;
+/** WebBrowserComponent::getResourceProviderRoot() per host platform (the same
+    split JUCE's own getBackendResourceAddress() makes on the page side). */
+const RESOURCE_ROOTS: Record<string, string> = {
+  mac: 'juce://juce.backend/', linux: 'juce://juce.backend/', windows: 'https://juce.backend/',
+};
 /** Minimum per-probe request timeout, so the last probe before a deadline still
     gets a realistic round-trip instead of an instant self-inflicted timeout. */
 const PROBE_FLOOR_MS = 200;
@@ -390,6 +407,33 @@ export const PAGE_HELPERS: string = `(() => {
     return s.slice(off, end);
   };
   W.bigFree = function (key) { delete W._big[key]; return 1; };
+  // --- evaluateAsync slots: eval is synchronous (WKWebView does not await a
+  //     returned promise), so a promise is parked in a keyed slot and polled.
+  //     State: 0 pending, 1 resolved (value = JSON text, '' for undefined),
+  //     2 rejected (value = message); a missing slot (-1) means a reload or a
+  //     free dropped it. A settlement after the slot was freed is ignored. ---
+  W._async = W._async || {};
+  W.asyncStart = function (key, thunk) {
+    var rec = { s: 0, v: '' }; W._async[key] = rec;
+    var why = function (e) { return (e && typeof e === 'object' && 'message' in e) ? (e.name ? e.name + ': ' : '') + e.message : String(e); };
+    var settle = function (s, v) { if (W._async[key] === rec) { rec.s = s; rec.v = v; } };
+    try {
+      Promise.resolve(thunk()).then(function (v) {
+        var j;
+        try { j = JSON.stringify(v); } catch (e) { settle(2, 'the result is not JSON-serialisable: ' + why(e)); return; }
+        settle(1, j === undefined ? '' : j);
+      }, function (e) { settle(2, why(e)); });
+    } catch (e) { settle(2, why(e)); }
+    return 1;
+  };
+  W.asyncPoll = function (key) { var r = W._async[key]; return r ? r.s : -1; };
+  W.asyncError = function (key) { var r = W._async[key]; return r && r.s === 2 ? String(r.v) : ''; };
+  W.asyncValue = function (key) {
+    var r = W._async[key];
+    if (!r || r.s !== 1) throw new Error('evaluateAsync result lost (page reloaded?)');
+    return r.v;
+  };
+  W.asyncFree = function (key) { delete W._async[key]; return 1; };
   // --- structured accessibility snapshot: a compact role/name tree (generic
   //     containers flattened away) — far cheaper to read back than outerHTML, and
   //     it surfaces what an agent acts on (roles, names, values, state). ---
@@ -848,6 +892,89 @@ export class Page {
   getByTestId(id: string): Locator { return new Locator(this, `[data-testid=${cssString(id)}]`); }
   /** Escape hatch: run arbitrary JS in the page and get the result (small results). */
   evaluate<T = unknown>(code: string, opts?: RequestOptions): Promise<T> { return this.session.evalRaw<T>(code, opts); }
+
+  /** Evaluate a promise-valued expression and wait for it to settle.
+
+      `expr` is ONE JavaScript expression; its value is awaited (a plain value
+      works too). For statements, wrap them: `(async () => { ...; return x; })()`.
+      The resolved value comes back through JSON (read with readBig, so large
+      values are fine): a value JSON drops (`undefined`, a function) resolves to
+      `undefined`; a value it cannot encode (a BigInt, a cycle) rejects.
+
+      Rejects when the page-side promise rejects (with its message), when it has
+      not settled within `timeout` ms (default: the connect() `timeout`), when a
+      page reload drops it, or when the connection closes. The page cannot
+      cancel a promise: on timeout the slot is freed and a late result is
+      ignored. Raw `evaluate` is unchanged and still does not await anything. */
+  async evaluateAsync<T = unknown>(expr: string, { timeout }: EvaluateAsyncOptions = {}): Promise<T> {
+    const ms = timeout ?? this.defaultTimeout;
+    const deadline = Date.now() + ms;
+    const key = JSON.stringify(`ea${Date.now().toString(36)}_${(++asyncSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+    const timedOut = (cause?: unknown) => new Error(`evaluateAsync timed out after ${ms}ms`, cause ? { cause } : undefined);
+    const req = () => ({ timeoutMs: Math.max(deadline - Date.now(), PROBE_FLOOR_MS) });
+    this.log(`evaluateAsync ${expr.length > 80 ? expr.slice(0, 77) + '...' : expr}`);
+    try {
+      try {
+        await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n))`, req());
+        for (;;) {
+          const s = await this.session.evalWvd<unknown>(`window.__wvd.asyncPoll(${key})`, req());
+          if (s === 1) break;
+          if (s === 2) {
+            const why = await this.session.evalWvd<unknown>(`window.__wvd.asyncError(${key})`, req());
+            throw new Error(`evaluateAsync: the promise rejected: ${String(why)}`);
+          }
+          if (s !== 0) throw new Error('evaluateAsync lost: the page reloaded before the promise settled');
+          const left = deadline - Date.now();
+          if (left <= 0) throw timedOut();
+          await sleep(Math.min(this.interval, left));
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message === 'bridge request timeout') throw timedOut(e);
+        throw e;
+      }
+      const raw = await this.readBig(`window.__wvd.asyncValue(${key})`);
+      return (raw === '' ? undefined : JSON.parse(raw)) as T;
+    } finally {
+      if (!this.session.closed)
+        await this.session.evalRaw(`(window.__wvd && window.__wvd.asyncFree ? window.__wvd.asyncFree(${key}) : 0)`).catch(() => {});
+    }
+  }
+
+  /** Fetch a resource from the page with the page's own `fetch`, and return its body.
+
+      `path` resolves against `baseUrl` when given, else against the JUCE
+      ResourceProvider root of the host platform (`juce://juce.backend/` on macOS
+      and Linux, `https://juce.backend/` on Windows), so a host that serves data
+      through WebBrowserComponent::Options::withResourceProvider can hand large
+      values to a test without a native-function round trip. An absolute URL is
+      used as is. `as`: 'text' (default) -> string, 'json' -> the parsed value,
+      'bytes' -> Uint8Array. A non-2xx status rejects. Built on evaluateAsync,
+      so `timeout` bounds the fetch the same way. */
+  fetchResource(path: string, options?: FetchResourceOptions & { as?: 'text' }): Promise<string>;
+  fetchResource<T = unknown>(path: string, options: FetchResourceOptions & { as: 'json' }): Promise<T>;
+  fetchResource(path: string, options: FetchResourceOptions & { as: 'bytes' }): Promise<Uint8Array>;
+  async fetchResource(path: string, { as = 'text', baseUrl, timeout }: FetchResourceOptions = {}): Promise<unknown> {
+    if (as !== 'text' && as !== 'json' && as !== 'bytes')
+      throw new TypeError(`fetchResource: as must be 'text', 'json' or 'bytes', got ${safeJson(as)}`);
+    const base = baseUrl ?? (this.caps ? RESOURCE_ROOTS[this.caps.platform] : undefined);
+    if (!base)
+      throw new Error(`fetchResource: no JUCE ResourceProvider root is known for platform ${safeJson(this.caps?.platform ?? null)}; pass { baseUrl }`);
+    const url = new URL(path, base).href;
+    this.log(`fetchResource ${url} (${as})`);
+    const body = await this.evaluateAsync<string | unknown>(`fetch(${JSON.stringify(url)}).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' fetching ' + ${JSON.stringify(url)});
+      var as = ${JSON.stringify(as)};
+      if (as === 'text') return r.text();
+      if (as === 'json') return r.json();
+      return r.arrayBuffer().then(function (b) {
+        var u = new Uint8Array(b), s = '';
+        for (var i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+        return btoa(s);
+      });
+    })`, { timeout });
+    if (as === 'bytes') return new Uint8Array(Buffer.from(String(body), 'base64'));
+    return body;
+  }
 
   /** Read a large JS value as a string without tripping WKWebView's
       evaluateJavascript stall on big (>~100KB) returns.

@@ -383,3 +383,46 @@ test('bigInit/bigAt/bigFree: host value contract, keyed buffers, surrogate-safe 
   assert.equal(W.bigAt('e', 0, 2), null, 'freed buffer is gone');
   assert.equal(W.bigAt('f', 0, 4), 'keep', 'other keys untouched');
 });
+
+// ---- evaluateAsync slots ------------------------------------------------------
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test('asyncStart/asyncPoll/asyncValue: a resolved promise comes back as JSON text', async () => {
+  const W = installHelpers();
+  assert.equal(W.asyncStart('k', () => Promise.resolve({ a: 1 })), 1);
+  assert.equal(W.asyncPoll('k'), 0, 'pending until the promise settles');
+  await settle();
+  assert.equal(W.asyncPoll('k'), 1);
+  assert.equal(W.asyncValue('k'), '{"a":1}');
+  W.asyncStart('plain', () => 42); // a plain value is awaited like a promise
+  W.asyncStart('undef', () => Promise.resolve(undefined));
+  await settle();
+  assert.equal(W.asyncValue('plain'), '42');
+  assert.equal(W.asyncValue('undef'), '', 'undefined -> empty text');
+});
+
+test('asyncStart: rejection, a throwing expression and an unserialisable value report state 2', async () => {
+  const W = installHelpers();
+  W.asyncStart('rej', () => Promise.reject(new TypeError('nope')));
+  W.asyncStart('throw', () => { throw new Error('sync'); });
+  W.asyncStart('big', () => Promise.resolve(10n));
+  W.asyncStart('str', () => Promise.reject('plain reason'));
+  await settle();
+  for (const k of ['rej', 'throw', 'big', 'str']) assert.equal(W.asyncPoll(k), 2, k);
+  assert.equal(W.asyncError('rej'), 'TypeError: nope');
+  assert.equal(W.asyncError('throw'), 'Error: sync');
+  assert.match(W.asyncError('big'), /not JSON-serialisable/);
+  assert.equal(W.asyncError('str'), 'plain reason');
+});
+
+test('asyncFree drops the slot; a late settlement is ignored; a lost slot is reported', async () => {
+  const W = installHelpers();
+  let resolve;
+  W.asyncStart('k', () => new Promise((r) => { resolve = r; }));
+  assert.equal(W.asyncFree('k'), 1);
+  resolve('late');
+  await settle();
+  assert.equal(W.asyncPoll('k'), -1, 'freed slots stay gone');
+  assert.throws(() => W.asyncValue('k'), /lost/);
+});
