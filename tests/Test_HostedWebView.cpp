@@ -490,6 +490,26 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     CHECK (page.describe ("delete Object.prototype.toJSON") == "true");
     CHECK (page.describe ("calls") == "9");
 
+    // A leading decrement, any ECMAScript whitespace before the code, and
+    // semicolons inside the trailing comments.
+    CHECK (page.describe ("--calls, void 0") == "undefined");
+    CHECK (page.describe ("calls") == "8");
+    int expectedCalls = 8;
+    for (const juce::juce_wchar ws : { 0xa0, 0xfeff, 0x1680, 0x2000, 0x202f, 0x205f, 0x3000, 0x2028, 0x2029, 0x0b, 0x0c })
+    {
+        INFO ("whitespace U+" << juce::String::toHexString ((int) ws));
+        CHECK (page.describe (juce::String::charToString (ws) + "calls += 1, void 0") == "undefined");
+        CHECK (page.describe ("calls") == juce::String (++expectedCalls));
+    }
+    CHECK (page.describe ("calls += 1, void 0; // ;;;;") == "undefined");
+    CHECK (page.describe ("calls") == juce::String (++expectedCalls));
+    CHECK (page.describe ("calls += 1, void 0; /* ;;;; */ // ;;;;\n// ;\n") == "undefined");
+    CHECK (page.describe ("calls") == juce::String (++expectedCalls));
+    CHECK (page.describe ("calls += 1, String(';//'); // ;") == "\";//\"");
+    CHECK (page.describe ("calls") == juce::String (++expectedCalls));
+    // An HTML-like comment at a line start hides a leading block from the scan.
+    CHECK (page.describe ("\n--> a comment\n{ label: 6 }") == "6");
+
     // Declarations stay declarations of the page (a statement script runs as written).
     CHECK (page.describe ("var declaredVar = 1; void 0") == "null");
     CHECK (page.describe ("declaredVar") == "1");

@@ -19,22 +19,27 @@
         `while (0) code` must parse (so it does not begin a declaration: function,
         class, async function, `let [`). A leading block is the one case these
         positions cannot tell from an object literal, so the leading trivia is
-        scanned lexically (whitespace, line and block comments): a script whose
-        first token is `{`, or that starts with anything the scan does not know
-        (`-`, `<`, non-ASCII), runs as written. If a probe fails, the whole
-        request is an early SyntaxError and none of it runs.
+        scanned lexically (ECMAScript whitespace and line terminators, line and
+        block comments): a script whose first token is `{`, or that starts with
+        anything the scan does not know (an HTML-like comment `-->` or `<!--`,
+        non-ASCII other than whitespace), runs as written. If a probe fails, the
+        whole request is an early SyntaxError and none of it runs.
       - The arrow maps undefined and null to per-request tags. A bare null means
         the code threw, its value serialises to null, or the script did not
         parse. A parse-only request (the same script inside `if (0) { }`) tells
         these apart: if it parses, the code already ran and the answer is null.
       - A script that is no expression may still be one expression statement
-        followed by `;` and trivia (`void 0; // done`). For each of its last few
-        semicolons, a parse-only request checks that the original parses as a
-        script, that the part before the semicolon passes the probes, and that
-        the rest is trivia: `(a.<rest>b)` parses only if the rest holds no token.
-        The first cut that passes runs tagged. If none does, the code runs once as
-        written, and such a statement script keeps WebView2's `null` for
-        `undefined`.
+        followed by `;` and trivia (`void 0; // done;`). One backward lexical pass
+        finds the semicolons that only whitespace and comments follow, so a
+        semicolon inside the trailing comments is never mistaken for the
+        terminator once an earlier one qualifies; a comment opener inside a string
+        can fool the scan, so the parser has the last word. For each of the first
+        kMaxTerminators of them, a parse-only request checks that the original
+        parses as a script, that the part before the semicolon passes the probes,
+        and that the rest is trivia: `(a.<rest>b)` parses only if the rest holds
+        no token. The first cut that passes runs tagged. If none does, the code
+        runs once as written, and such a statement script keeps WebView2's `null`
+        for `undefined`.
       - Evaluations run one at a time, in the order they arrive, so a script
         whose classification takes several requests is never overtaken by a
         later one. A plain expression takes one request. A request unanswered
@@ -57,26 +62,45 @@
 #include <functional>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace webview_driver::detail
 {
 
+inline bool isLineTerminator (juce::juce_wchar c)
+{
+    return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029;
+}
+
+/** ECMAScript WhiteSpace (TAB, VT, FF, ZWNBSP and every Zs space) or LineTerminator. */
+inline bool isWhiteSpaceOrLineTerminator (juce::juce_wchar c)
+{
+    switch (c)
+    {
+        case 0x09: case 0x0b: case 0x0c: case 0x20: case 0xa0: case 0x1680:
+        case 0x202f: case 0x205f: case 0x3000: case 0xfeff:
+            return true;
+        default:
+            return (c >= 0x2000 && c <= 0x200a) || isLineTerminator (c);
+    }
+}
+
 /** True if the first token after the leading whitespace and comments may start an
     expression statement as far as a lexical scan can tell: not `{`, and nothing
-    the scan does not know (HTML-like comments, non-ASCII whitespace). */
+    the scan does not know (HTML-like comments, other non-ASCII). */
 inline bool mayStartExpressionStatement (const juce::String& code)
 {
     auto p = code.getCharPointer();
     for (;;)
     {
         const auto c = *p;
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
+        if (isWhiteSpaceOrLineTerminator (c))
         {
             ++p;
         }
         else if (c == '/' && p[1] == '/')
         {
-            while (*p != 0 && *p != '\n' && *p != '\r' && *p != 0x2028 && *p != 0x2029)
+            while (*p != 0 && ! isLineTerminator (*p))
                 ++p;
         }
         else if (c == '/' && p[1] == '*')
@@ -90,9 +114,61 @@ inline bool mayStartExpressionStatement (const juce::String& code)
         }
         else
         {
-            return c != 0 && c < 0x80 && c != '{' && c != '-' && c != '<';
+            // `-->` at a line start and `<!--` anywhere open a comment (Annex B).
+            return c != 0 && c < 0x80 && c != '{' && c != '<' && ! (c == '-' && p[1] == '-' && p[2] == '>');
         }
     }
+}
+
+/** At most this many candidate terminators are tried for one statement script. */
+constexpr int kMaxTerminators = 4;
+
+/** The character indices of the semicolons that only whitespace and comments
+    follow, as far as a lexical scan can tell, first to last and at most
+    kMaxTerminators of them. One backward pass over the script. */
+inline juce::Array<int> trailingTerminators (const juce::String& code)
+{
+    std::vector<juce::juce_wchar> c;
+    for (auto p = code.getCharPointer(); ! p.isEmpty();)
+        c.push_back (p.getAndAdvance());
+
+    const auto n = (int) c.size();
+    std::vector<bool> trivia ((size_t) n + 1, false); // c[i..] holds whitespace and comments only
+    trivia[(size_t) n] = true;
+
+    int lineEnd = n;                        // the first line terminator at or after i
+    int closeAfter1 = -1, closeAfter2 = -1; // the first `*/` at or after i + 1, i + 2
+    std::vector<int> found;                 // last to first
+
+    for (int i = n - 1; i >= 0; --i)
+    {
+        const auto ch   = c[(size_t) i];
+        const auto next = i + 1 < n ? c[(size_t) i + 1] : 0;
+
+        if (isLineTerminator (ch))
+            lineEnd = i;
+
+        bool t = false;
+        if (isWhiteSpaceOrLineTerminator (ch))
+            t = trivia[(size_t) i + 1];
+        else if (ch == '/' && next == '/')
+            t = trivia[(size_t) lineEnd];
+        else if (ch == '/' && next == '*')
+            t = closeAfter2 >= 0 && trivia[(size_t) closeAfter2 + 2];
+        trivia[(size_t) i] = t;
+
+        if (ch == ';' && trivia[(size_t) i + 1])
+            found.push_back (i);
+
+        closeAfter2 = closeAfter1;
+        if (ch == '*' && next == '/')
+            closeAfter1 = i;
+    }
+
+    juce::Array<int> first;
+    for (auto it = found.rbegin(); it != found.rend() && first.size() < kMaxTerminators; ++it)
+        first.add (*it);
+    return first;
 }
 
 struct EvalCompletionScripts
@@ -151,7 +227,7 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
         juce::String code;
         Callback done;
         EvalCompletionScripts s;
-        juce::Array<int> cuts; // semicolon positions still to try, last first
+        juce::Array<int> cuts; // candidate terminators still to try, first first
         int request = 0;       // the request in flight; earlier answers and deadlines are stale
         bool settled = false;  // done has been called
     };
@@ -265,16 +341,8 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                     if (! probeOk)
                         return finish (q2, e, false, juce::var(), probeError);
 
-                    // Nothing ran. Try the last few semicolons as the statement's end.
-                    // One forward pass: String::operator[] walks UTF-8 from the start.
-                    int i = 0;
-                    for (auto c = e->code.getCharPointer(); ! c.isEmpty(); ++c, ++i)
-                        if (*c == ';')
-                        {
-                            e->cuts.insert (0, i);
-                            if (e->cuts.size() > 4)
-                                e->cuts.removeLast();
-                        }
+                    // Nothing ran. Try the semicolons before trailing trivia as the statement's end.
+                    e->cuts = trailingTerminators (e->code);
                     tryCut (q2, e);
                 });
             });
