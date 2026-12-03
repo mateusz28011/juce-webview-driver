@@ -239,7 +239,9 @@ const png = await page.fetchResource('snapshot.png', { as: 'bytes' });
 large value as a string without WKWebView's ~100 KB eval stall. `undefined`/`null`
 → `''`, a string as is, anything else `JSON.stringify`. Uses the host's `eval_big`
 op when advertised (one request), else client-side slices of `chunk` UTF-16 units.
-`timeoutMs` bounds the whole read, every slice and a helper re-injection included.
+`timeoutMs` bounds the whole read, every slice and a helper re-injection included:
+no request is sent once it is spent, and the read rejects with `bridge request
+timeout`. The fallback buffer is freed without waiting for the reply.
 
 ```js
 const state = JSON.parse(await page.readBig('JSON.stringify(window.store)'));
