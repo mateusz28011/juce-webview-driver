@@ -197,7 +197,8 @@ evaluate a promise-valued expression and wait for it to settle.
   helper re-injection and the value transfer included); `evaluateAsync lost: the
   page reloaded before the promise settled` on a reload; `bridge connection
   closed` on disconnect. A syntax error in `expr` rejects with `BridgeOpError`
-  (`EVAL_ERROR`).
+  (`EVAL_ERROR`), or, on a host that reports script errors as a `null` result
+  (WebView2), with `evaluateAsync could not start the expression`.
 - The page cannot cancel a promise: on timeout its slot is freed and a late result
   is dropped. The free is sent without waiting for its reply, so it does not
   extend the call. A slot nobody polls for 10 s (or four poll intervals, if longer)
