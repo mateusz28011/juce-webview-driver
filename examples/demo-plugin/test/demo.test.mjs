@@ -124,8 +124,10 @@ test('clicks reach targets in tricky scroll containers', async () => {
   }
 });
 
-test('an expression whose value is undefined evaluates to undefined', async () => {
-  assert.equal(await page.evaluate('void 0', { timeoutMs: 3000 }), undefined);
+test('an expression whose value is undefined evaluates without hanging', async () => {
+  // WebView2 serialises a top-level undefined as null; WKWebView and WebKitGTK keep it.
+  const expected = (await page.capabilities()).platform === 'windows' ? null : undefined;
+  assert.equal(await page.evaluate('void 0', { timeoutMs: 3000 }), expected);
   assert.equal(await page.evaluate('null'), null, 'null stays null');
   assert.equal(await page.evaluate('1 + 1'), 2);
 });

@@ -11,7 +11,8 @@ WebGL meter. The Debug build embeds `juce_webview_driver`, and
    bar must fill the left quarter at gain 0.25, the dark track the rest;
 4. clicks a preset button that its sideways-scrolling strip has clipped, so the
    click must scroll the strip first;
-5. evaluates an expression whose value is `undefined`.
+5. evaluates an expression whose value is `undefined` (on Windows, WebView2
+   reports it as `null`).
 
 Everything runs against the live plugin, not a copy of the frontend in a browser.
 
