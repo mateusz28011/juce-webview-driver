@@ -2112,3 +2112,34 @@ test('a click that times out after a retried dispatch reports the timeout it was
     assert.equal(dispatches, 1);
   } finally { server.close(); }
 });
+
+test('readBig without a timeout leases its fallback buffer past a slow slice request (fake clock)', async () => {
+  // The page side runs the real helper bundle on a fake clock and fake timers.
+  // The first slice request takes the per-request default (15 s) to answer: the
+  // buffer must still be there when it does.
+  let now = 1000;
+  const timers = [];
+  const advance = (ms) => {
+    now += ms;
+    for (const t of timers.splice(0).sort((a, b) => a.at - b.at)) { if (t.at <= now) t.fn(); else timers.push(t); }
+  };
+  const win = { document: {} };
+  win.window = win;
+  const ctx = vm.createContext({ window: win, document: win.document, getComputedStyle: () => ({}),
+    setTimeout: (fn, ms) => { timers.push({ fn, at: now + ms }); return timers.length; } });
+  let slow = true;
+  const onEval = (code) => {
+    if (code.includes('window.__wvd =')) {
+      vm.runInContext(PAGE_HELPERS, ctx);
+      win.__wvd._now = () => now;
+      return 'ok';
+    }
+    if (code.includes('__wvd.bigAt(') && slow) { slow = false; advance(15000); }
+    return vm.runInContext(code, ctx);
+  };
+  const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.readBig('"x".repeat(50)', { chunk: 20 }), 'x'.repeat(50));
+  } finally { server.close(); }
+});
