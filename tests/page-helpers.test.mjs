@@ -732,3 +732,59 @@ test('asyncStart: a slow synchronous expression or a late settlement does not lo
   assert.equal(W.asyncPoll('late'), 1, 'settling refreshes the lease');
   assert.throws(() => W.asyncValue('gone'), /slot lost: page reloaded, or not polled within the lease/);
 });
+
+test('an unpositioned click reveals a target in the corner of a rotated scroller\'s bounding box', () => {
+  // The 45deg diamond of the test above: a target at (0..30, 0..30) lies in
+  // its bounding box but outside the scrollport itself, so it is clipped.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const r = { x: 0, y: 0, w: 30, h: 30 };
+  const calls = [];
+  const corner = s.child(r, { scrollIntoView: (o) => { calls.push(o.block); r.x = 55; r.y = 55; } });
+  corner.getBoundingClientRect = () => ({ x: r.x, y: r.y, width: r.w, height: r.h, left: r.x, top: r.y });
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inDiamond(x, y) ? (inRect(r, x, y) ? corner : s.scroller) : s.body) });
+  assert.equal(W.hitAt(corner), null, 'clipped before');
+  assert.equal(W.revealAt(corner), true, 'the scrollport quad clips it, so it is revealed');
+  assert.deepEqual(calls, ['nearest']);
+  assert.ok(W.hitAt(corner), 'actionable after the reveal');
+  assert.equal(W.revealAt(corner), false, 'idempotent once revealed');
+});
+
+test('a display:contents ancestor\'s transform does not mirror the scroller below it', () => {
+  // A transform on a box-less wrapper applies to nothing (CSS Transforms:
+  // only transformable elements). The scroller is drawn unmirrored: its 40 px
+  // left border at x 0..40 and its scrollport at x 40..200.
+  for (const display of ['contents', 'inline']) {
+    const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+    const wrapper = el({ tag: 'SPAN', parentNode: body, style: { display, transform: 'matrix(-1, 0, 0, 1, 0, 0)' } });
+    const scroller = el({ rect: { x: 0, y: 0, w: 200, h: 100 }, parentNode: wrapper, style: { overflowX: 'hidden', overflowY: 'auto' },
+      offsetWidth: 200, offsetHeight: 100, clientLeft: 40, clientTop: 0, clientWidth: 160, clientHeight: 100 });
+    const right = el({ tag: 'BUTTON', rect: { x: 165, y: 40, w: 30, h: 20 }, parentNode: scroller });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
+    assert.deepEqual(plain(W.visibleRect(right)), { l: 165, t: 40, r: 195, b: 60 }, display);
+    assert.equal(W.state(right).hit, true, `${display}: the button inside the scrollport is hittable`);
+  }
+});
+
+test('getBoxQuads is used only when its quad spans the whole bounding rect', () => {
+  // The scroller has no computed transform, so the fallback sees it unmirrored
+  // (scrollport x 40..200); a quad that spans the box mirrors it (x 0..160).
+  const quads = {
+    full: { p1: { x: 200, y: 0 }, p2: { x: 0, y: 0 }, p3: { x: 0, y: 100 }, p4: { x: 200, y: 100 } },
+    // A first fragment: same left/top as the bounding rect, half its width.
+    fragment: { p1: { x: 100, y: 0 }, p2: { x: 0, y: 0 }, p3: { x: 0, y: 100 }, p4: { x: 100, y: 100 } },
+  };
+  for (const [kind, quad] of Object.entries(quads)) {
+    const s = transformedScroller({ transform: 'none', rect: { x: 0, y: 0, w: 200, h: 100 },
+      offset: { w: 200, h: 100 }, client: { l: 40, t: 0, w: 160, h: 100 } });
+    s.scroller.getBoxQuads = () => [quad];
+    const right = s.child({ x: 165, y: 40, w: 30, h: 20 });
+    const W = installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => right });
+    assert.equal(W.state(right).hit, kind === 'fragment', kind === 'full'
+      ? 'a quad that matches the box is accepted: the scroller is mirrored'
+      : 'a fragment quad is ignored: the unmirrored fallback applies');
+  }
+});
