@@ -42,7 +42,7 @@ limits, screenshot/TCC setup) — this file is the working map.
 npm test                                        # JS suites (node:test, zero deps)
 npm ci --ignore-scripts && npm run build        # maintainer: compile strict TypeScript + declarations
 npm run test:types                              # consumer-facing TypeScript API fixture
-cmake -S tests -B build/test                    # C++ suite; -DWVD_JUCE_DIR=<path> reuses a local JUCE
+cmake -S tests -B build/test                    # C++ suite (fetches JUCE 9.0.6); -DWVD_JUCE_DIR=<path> reuses a local JUCE
                                                 # (Linux: needs a decimal-comma locale, e.g. sudo locale-gen de_DE.UTF-8)
 cmake --build build/test && ctest --test-dir build/test --output-on-failure
 npm run release [patch|minor|major|X.Y.Z]       # recovery/local; normal releases use manual release.yml
@@ -66,6 +66,8 @@ Linux.
   built-ins. Cross-client facts (discovery, NDJSON framing, default port) have
   ONE owner: `src/shared.mts` — never re-copy them into a client. TypeScript and
   `@types/node` are development-only. Never edit generated `tools/*` by hand.
+- **JUCE 9 only** (tested with 9.0.6). JUCE 8 is not supported; do not add
+  version branches for it.
 - **Debug-only.** Gated to `JUCE_DEBUG` via `WEBVIEW_DRIVER_ENABLED`; never
   weaken that default or the `127.0.0.1` bind. The plaintext-token discovery
   file is `0600`; loopback is the trust boundary.
