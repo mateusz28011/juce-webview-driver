@@ -293,12 +293,22 @@ export const PAGE_HELPERS: string = `(() => {
   // element)? It is drawn above everything, positioned against the viewport:
   // no ancestor clips or transforms it. A selector this engine does not know
   // throws (an older WebKit has no :popover-open); that one does not apply.
+  // WebKit 15.4 and 15.5 have modal dialogs but no :modal: there an open
+  // <dialog> counts when a hit test at its centre lands on it (a modal one is
+  // drawn above everything; a modeless one that a box clips there is not).
   var TOP_LAYER = [':modal', ':popover-open', ':fullscreen'];
   var topLayer = function (n) {
     try { if (n === document.fullscreenElement || n === document.webkitFullscreenElement) return true; } catch (e) {}
     if (typeof n.matches !== 'function') return false;
-    for (var i = 0; i < TOP_LAYER.length; i++) { try { if (n.matches(TOP_LAYER[i])) return true; } catch (e) {} }
-    return false;
+    var knowsModal = false;
+    for (var i = 0; i < TOP_LAYER.length; i++) {
+      try { if (n.matches(TOP_LAYER[i])) return true; if (i === 0) knowsModal = true; } catch (e) {}
+    }
+    if (knowsModal || !/^dialog$/i.test(n.tagName || '') || !n.open) return false;
+    try {
+      var r = n.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!at && owns(n, at);
+    } catch (e) { return false; }
   };
   // Does this style make the element a containing block for position:fixed (and
   // therefore also position:absolute) descendants? root: the element is the
@@ -727,27 +737,44 @@ export const PAGE_HELPERS: string = `(() => {
     };
     setTimeout(check, rec.lease + 1);
   };
+  //     0.8.x clients' trio, unchanged from 0.8.1 (no lease):
   W._big = W._big || {};
-  W._bigLease = W._bigLease || {};
-  W.bigInit = function (key, v, lease) {
+  W.bigInit = function (key, v) {
     var s = (v == null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
     if (s === undefined) s = '';
-    W._big[key] = s;
-    var rec = { seen: W._now(), lease: +lease || 0 };
-    if (rec.lease > 0) {
-      W._bigLease[key] = rec;
-      expireLater(W._bigLease, key, rec, function () { delete W._big[key]; delete W._bigLease[key]; });
-    } else delete W._bigLease[key];
-    return s.length;
+    W._big[key] = s; return s.length;
   };
   W.bigAt = function (key, off, n) {
     var s = W._big[key]; if (typeof s !== 'string') return null;
-    var rec = W._bigLease[key]; if (rec) rec.seen = W._now();
     var end = Math.min(off + n, s.length);
     if (end < s.length && end - off > 1) { var c = s.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
     return s.slice(off, end);
   };
-  W.bigFree = function (key) { delete W._big[key]; delete W._bigLease[key]; return 1; };
+  W.bigFree = function (key) { delete W._big[key]; return 1; };
+  //     This client's trio, with a lease, under names and a store no 0.8.x
+  //     bundle writes: an older client that injects its bundle mid-read (it
+  //     reuses window.__wvd and redefines its own names) cannot swap them out.
+  W._buf = W._buf || {};
+  W._bufLease = W._bufLease || {};
+  W.bufInit = function (key, v, lease) {
+    var s = (v == null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
+    if (s === undefined) s = '';
+    W._buf[key] = s;
+    var rec = { seen: W._now(), lease: +lease || 0 };
+    if (rec.lease > 0) {
+      W._bufLease[key] = rec;
+      expireLater(W._bufLease, key, rec, function () { delete W._buf[key]; delete W._bufLease[key]; });
+    } else delete W._bufLease[key];
+    return s.length;
+  };
+  W.bufAt = function (key, off, n) {
+    var s = W._buf[key]; if (typeof s !== 'string') return null;
+    var rec = W._bufLease[key]; if (rec) rec.seen = W._now();
+    var end = Math.min(off + n, s.length);
+    if (end < s.length && end - off > 1) { var c = s.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
+    return s.slice(off, end);
+  };
+  W.bufFree = function (key) { delete W._buf[key]; delete W._bufLease[key]; return 1; };
   // --- evaluateAsync slots: eval is synchronous (WKWebView does not await a
   //     returned promise), so a promise is parked in a keyed slot and polled.
   //     State: 0 pending, 1 resolved (value = JSON text, '' for undefined),
@@ -1146,7 +1173,10 @@ class Session {
     });
   }
   async evalRaw<T = unknown>(code: string, opts?: RequestOptions): Promise<T> {
-    const r = await this.request({ op: 'eval', code }, opts);
+    // keepUndefined: ask the host to report a value of `undefined` as such (a
+    // missing `result`). Opt-in, so a 0.8.x client keeps WebView2's `null`; a host
+    // older than 0.9 ignores the field.
+    const r = await this.request({ op: 'eval', code, keepUndefined: true }, opts);
     if (!r.ok) throw new BridgeOpError(r.error, 'eval failed');
     return r.result as T;
   }
@@ -1436,12 +1466,12 @@ export class Page {
     // The buffer outlives the longest gap between two slice reads: a whole
     // `timeoutMs`, or without one a request's own default timeout, plus a margin.
     const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const len = await this.session.evalWvd<unknown>(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? REQUEST_TIMEOUT_MS) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
+    const len = await this.session.evalWvd<unknown>(`window.__wvd.bufInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? REQUEST_TIMEOUT_MS) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
     if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) throw new Error(`readBig: bad length ${safeJson(len)}`);
     try {
       let out = '';
       for (let off = 0; off < len;) {
-        const piece = await this.session.evalRaw<unknown>(`window.__wvd.bigAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
+        const piece = await this.session.evalRaw<unknown>(`window.__wvd.bufAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
         if (typeof piece !== 'string' || piece.length === 0)
           throw new Error(`readBig: buffer lost at offset ${off}/${len}: page reloaded, or not read within the lease`);
         out += piece;
@@ -1451,7 +1481,7 @@ export class Page {
     } finally {
       // Sent on its own bound, not awaited: freeing must not stretch the read.
       if (!this.session.closed)
-        this.session.evalRaw(`(window.__wvd && window.__wvd.bigFree ? window.__wvd.bigFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => {});
+        this.session.evalRaw(`(window.__wvd && window.__wvd.bufFree ? window.__wvd.bufFree(${JSON.stringify(key)}) : 0)`, { timeoutMs: ASYNC_FREE_TIMEOUT_MS }).catch(() => {});
     }
   }
 

@@ -102,7 +102,8 @@ async function request(obj, { timeoutMs = 15000 } = {}) {
     });
 }
 async function evalJs(code, timeoutMs = 15000) {
-    const r = await request({ op: 'eval', code }, { timeoutMs });
+    // keepUndefined: ask the host to report `undefined` (protocol 2, opt-in; older hosts ignore it).
+    const r = await request({ op: 'eval', code, keepUndefined: true }, { timeoutMs });
     if (!r.ok)
         throw new BridgeOpError(r.error, 'eval failed');
     return r.result;

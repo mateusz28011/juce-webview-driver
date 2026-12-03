@@ -337,6 +337,49 @@ test('a button inside a top-layer dialog is clipped by the dialog, not by the di
   assert.equal(W.state(btn).hit, false, 'the dialog still clips its own content');
 });
 
+test('without :modal (WebKit 15.4, 15.5) an open dialog is top layer only where a hit test lands on it', () => {
+  // The engine throws on :modal. A modal dialog is drawn above everything, so a
+  // hit test at its centre finds it: it escapes the clipping, transformed box.
+  // A modeless one (show()) inside that box is clipped there: it stays clipped.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  for (const modal of [true, false]) {
+    const s = nestedScroller({ rowY: 300 });
+    s.row.tagName = 'DIALOG';
+    s.row.open = true;
+    s.row.matches = noModal;
+    s.row._style.position = modal ? 'fixed' : 'absolute';
+    s.scroller._style.transform = 'translateZ(0)';
+    const efp = (x, y) => (modal && y >= 300 && y < 320 && x < 200 ? s.row : s.elementFromPoint(x, y));
+    const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+    assert.equal(W.state(s.row).hit, modal, modal ? 'modal: top layer, hittable' : 'modeless: clipped by the box');
+  }
+  // A closed dialog is never top layer.
+  const s = nestedScroller({ rowY: 300 });
+  Object.assign(s.row, { tagName: 'DIALOG', open: false, matches: noModal });
+  s.row._style.position = 'fixed';
+  s.scroller._style.transform = 'translateZ(0)';
+  const W = installHelpers({ elementFromPoint: () => s.row, viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(s.row).hit, false);
+});
+
+test('inside a top-layer dialog under a mirrored ancestor, the inner scroller clips as drawn, without the mirror', () => {
+  // The inner scroller's scrollport is its left half (a 50 px scrollbar on the
+  // right). The mirrored (scale: -1 1), clipping ancestor does not apply to the
+  // top layer: mapping the scrollport through it would show the right half.
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 20, h: 20 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', scale: '-1 1' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: outer,
+    style: { position: 'fixed' }, matches: (sel) => sel === ':modal' });
+  const inner = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: dialog, style: { overflowX: 'auto', overflowY: 'auto' },
+    offsetWidth: 100, offsetHeight: 100, clientLeft: 0, clientTop: 0, clientWidth: 50, clientHeight: 100 });
+  const left = el({ tag: 'BUTTON', rect: { x: 10, y: 10, w: 20, h: 20 }, parentNode: inner });
+  const right = el({ tag: 'BUTTON', rect: { x: 70, y: 10, w: 20, h: 20 }, parentNode: inner });
+  const efp = (x, y) => (y >= 10 && y < 30 ? (x >= 10 && x < 30 ? left : x >= 70 && x < 90 ? right : inner) : inner);
+  const W = installHelpers({ elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.state(left).hit, true, 'in the scrollport as drawn');
+  assert.equal(W.state(right).hit, false, 'under the scrollbar: the inner clip applies');
+});
+
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
   const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
   const host = el({ tag: 'X-LIST', rect: { x: 0, y: 0, w: 400, h: 400 }, parentNode: body });
@@ -575,21 +618,21 @@ test('leased async slots and transfer buffers expire on their own; polled ones s
   const W = installHelpers({ globals: { setTimeout } });
   W.asyncStart('abandoned', () => 'x'.repeat(1e6), 40);
   W.asyncStart('polled', () => new Promise(() => {}), 40);
-  W.bigInit('abandonedBuf', 'y'.repeat(1000), 40);
-  W.bigInit('readBuf', 'zz', 40);
+  W.bufInit('abandonedBuf', 'y'.repeat(1000), 40);
+  W.bufInit('readBuf', 'zz', 40);
   await settle();
   assert.equal(W._async.abandoned.s, 1, 'settled within its lease');
   const t0 = Date.now();
   while (Date.now() - t0 < 200) {
     assert.equal(W.asyncPoll('polled'), 0);
-    assert.equal(W.bigAt('readBuf', 0, 1), 'z');
+    assert.equal(W.bufAt('readBuf', 0, 1), 'z');
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal('abandoned' in W._async, false, 'an abandoned settled slot is dropped with no further call');
-  assert.equal(W.bigAt('abandonedBuf', 0, 1), null, 'an abandoned transfer buffer too');
+  assert.equal(W.bufAt('abandonedBuf', 0, 1), null, 'an abandoned transfer buffer too');
   assert.equal(W.asyncPoll('polled'), 0, 'a polled slot survives');
-  assert.equal(W.bigAt('readBuf', 1, 1), 'z', 'a buffer being read survives');
-  W.asyncFree('polled'); W.bigFree('readBuf');
+  assert.equal(W.bufAt('readBuf', 1, 1), 'z', 'a buffer being read survives');
+  W.asyncFree('polled'); W.bufFree('readBuf');
   // No lease (an older client): no timer, the buffer stays until freed.
   W.bigInit('legacy', 'q');
   await new Promise((r) => setTimeout(r, 60));

@@ -100,7 +100,8 @@ async function request(obj: ProtocolMessage, { timeoutMs = 15000 }: { timeoutMs?
 }
 
 async function evalJs(code: string, timeoutMs = 15000): Promise<unknown> {
-  const r = await request({ op: 'eval', code }, { timeoutMs });
+  // keepUndefined: ask the host to report `undefined` (protocol 2, opt-in; older hosts ignore it).
+  const r = await request({ op: 'eval', code, keepUndefined: true }, { timeoutMs });
   if (!r.ok) throw new BridgeOpError(r.error, 'eval failed');
   return r.result;
 }
