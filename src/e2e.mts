@@ -313,6 +313,14 @@ export const PAGE_HELPERS: string = `(() => {
     }
     return m.every(isFinite) ? m : [1, 0, 0, 1];
   };
+  // Does a transform on n apply? Only to a transformable element (CSS
+  // Transforms): not to a box-less one (display:contents/none), an inline
+  // non-replaced one, or a table column.
+  var transformable = function (n, cs) {
+    var d = cs.display || '';
+    if (d === 'contents' || d === 'none' || d === 'table-column' || d === 'table-column-group') return false;
+    return d !== 'inline' || /^(IMG|VIDEO|CANVAS|IFRAME|EMBED|OBJECT|AUDIO|INPUT|SELECT|TEXTAREA)$/i.test(n.tagName || '');
+  };
   // How p's border box (local CSS px, origin at its top-left) maps to the
   // viewport: [a, b, c, d, e, f], viewport = (a x + c y + e, b x + d y + f).
   // getBoxQuads gives it directly where a browser has it; else the linear part
@@ -325,14 +333,18 @@ export const PAGE_HELPERS: string = `(() => {
         if (q && w && h) {
           var fq = [(q.p2.x - q.p1.x) / w, (q.p2.y - q.p1.y) / w, (q.p4.x - q.p1.x) / h, (q.p4.y - q.p1.y) / h, q.p1.x, q.p1.y];
           var xs = [q.p1.x, q.p2.x, q.p3.x, q.p4.x], ys = [q.p1.y, q.p2.y, q.p3.y, q.p4.y];
-          if (Math.abs(Math.min.apply(null, xs) - pr.left) < 1 && Math.abs(Math.min.apply(null, ys) - pr.top) < 1) return fq;
+          // Only a quad that spans the whole bounding rect is p's border box: a
+          // first fragment can share its top-left and cover less.
+          if (Math.abs(Math.min.apply(null, xs) - pr.left) < 1 && Math.abs(Math.min.apply(null, ys) - pr.top) < 1
+              && Math.abs(Math.max.apply(null, xs) - (pr.left + pr.width)) < 1
+              && Math.abs(Math.max.apply(null, ys) - (pr.top + pr.height)) < 1) return fq;
         }
       } catch (e) {}
     }
     var L = [1, 0, 0, 1];
     for (var n = p; n && n.nodeType !== 9; n = flatParent(n)) {
       var cs = null; try { cs = getComputedStyle(n); } catch (e) {}
-      if (cs) L = mul(ownLinear(cs), L);
+      if (cs && transformable(n, cs)) L = mul(ownLinear(cs), L);
     }
     var span = function (m) {
       var xs = [0, m[0] * w, m[2] * h, m[0] * w + m[2] * h], ys = [0, m[1] * w, m[3] * h, m[1] * w + m[3] * h];
@@ -541,7 +553,21 @@ export const PAGE_HELPERS: string = `(() => {
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
         if (pos) return !shows(el, v, r.left + pos.x, r.top + pos.y);
-        return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
+        if (v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5) return true;
+        // visibleRect bounds a rotated or skewed scrollport by its bounding rect:
+        // the box is unclipped only if its corners (as drawn, half a pixel in)
+        // lie inside every scrollport quad.
+        var cl = clippers(el);
+        if (!cl.length) return false;
+        var w = el.offsetWidth, h = el.offsetHeight, m = null;
+        if (typeof w === 'number' && typeof h === 'number' && w > 1 && h > 1) m = frameOf(el, r, w, h);
+        else { w = r.width; h = r.height; m = [1, 0, 0, 1, r.left, r.top]; }
+        var ins = [[0.5, 0.5], [w - 0.5, 0.5], [0.5, h - 0.5], [w - 0.5, h - 0.5]];
+        for (var i = 0; i < 4; i++) {
+          var lx = ins[i][0], ly = ins[i][1];
+          if (!inClips(cl, m[0] * lx + m[2] * ly + m[4], m[1] * lx + m[3] * ly + m[5])) return true;
+        }
+        return false;
       };
       if (!clipped()) return false;
       if (pos) { revealPoint(el, pos); return true; }
