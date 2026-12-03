@@ -144,20 +144,21 @@ void runEval (const WebViewDriver::EvalFn& fn, const juce::String& code, bool re
 
 // An evaluator that was replaced or stopped: keepUndefined()'s is retired before
 // this returns, on any thread, so a late answer dispatches nothing (no eval_big
-// chunk read or cleanup); what it still owes fails with `why` on the message
-// thread. The posted cancellation holds it weakly: if JUCE refuses the post
-// during shutdown, or the evaluator is gone first, nothing is kept alive.
+// chunk read or cleanup through it) and no request reaches its WebView. What it
+// still owes fails with `why` on the message thread, where the posted
+// cancellation also lets go of it: its callbacks are settled and it is destroyed
+// there, never on the calling thread (unless JUCE refuses the post: no message
+// thread is left then).
 void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why)
 {
     auto* k = old != nullptr ? old.target<detail::KeepUndefined>() : nullptr;
     if (k == nullptr)
         return;
     k->retire (why);
-    std::weak_ptr<detail::KeepUndefinedQueue> retired = k->queue;
-    auto cancel = [retired, why]
+    auto cancel = [retired = std::move (old)]
     {
-        if (auto q = retired.lock())
-            q->cancel (why);
+        if (auto* r = retired.target<detail::KeepUndefined>())
+            r->queue->live();
     };
     if (juce::MessageManager::existsAndIsCurrentThread())
         cancel();

@@ -28,6 +28,7 @@
 #include <juce_events/juce_events.h>
 
 #include <atomic>
+#include <chrono>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
@@ -704,10 +705,10 @@ TEST_CASE ("WebViewDriver stop lets go of a stuck evaluation, and a late answer 
 
 // stop() or connect() again on a thread other than the message thread retires the
 // evaluator before it returns: a completion the WebView delivers before the
-// message loop runs the posted cancellation dispatches nothing (no chunk read, no
-// cleanup). Nothing posted keeps the retired evaluator alive either: once the
-// WebView lets go of its pending completion, the eval_big job and the evaluator
-// are freed, whether or not the posted cancellation ever runs.
+// message loop runs the posted cancellation dispatches nothing to it (no chunk
+// read, no cleanup). The eval_big job and the evaluator never own each other:
+// once the WebView lets go of its pending completion and the posted
+// cancellation has run, both are freed.
 TEST_CASE ("WebViewDriver retires the evaluator before an off-thread stop or replacement returns",
            "[webview_driver][bridge][eval_completion]")
 {
@@ -759,11 +760,125 @@ TEST_CASE ("WebViewDriver retires the evaluator before an off-thread stop or rep
         // The WebView lets go of its completions: nothing else holds the job or the evaluator.
         init = nullptr;
         waiting.clear();
-        CHECK (evaluator.expired());
-
         pumpMessages (20);
+        CHECK (evaluator.expired());
         CHECK (sent.size() == 1);
         bridge.stop();
+    }
+}
+
+// Retired on a worker that holds the last reference, the evaluator is still let go
+// of on the message thread: what it owes is settled there and it is destroyed
+// there, with whatever its WebView evaluator captured.
+TEST_CASE ("WebViewDriver destroys an evaluator retired off the message thread on the message thread",
+           "[webview_driver][bridge][eval_completion]")
+{
+    auto disc = tempDisc ("wvd_disc_eval_destroyed.json");
+    WebViewDriver bridge;
+    const int port = bridge.start (19341, disc);
+    REQUIRE (port != 0);
+
+    struct Probe
+    {
+        std::thread::id* where = nullptr;
+        ~Probe() { if (where != nullptr) *where = std::this_thread::get_id(); }
+    };
+    std::thread::id destroyedOn;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    {
+        auto probe = std::make_shared<Probe>();
+        probe->where = &destroyedOn;
+        bridge.setEvalFunction (webview_driver::detail::keepUndefined (
+            [probe, &waiting] (const juce::String&, WebViewDriver::EvalCallback cb) { waiting.push_back (std::move (cb)); },
+            [] { return juce::String ("N"); },
+            [] (int, std::function<void()>) {}));
+    }
+
+    auto c = authedClient (port, tokenOf (disc));
+    REQUIRE (sendLine (*c, R"j({"id":80,"op":"eval","code":"stuck()","keepUndefined":true})j"));
+    const auto start = juce::Time::getMillisecondCounter();
+    while (waiting.empty() && juce::Time::getMillisecondCounter() - start < 3000)
+        pumpMessages (5);
+    REQUIRE (waiting.size() == 1);
+    waiting.clear(); // the WebView lets go of the request: only the bridge holds the evaluator
+
+    std::thread other ([&] { bridge.setEvalFunction ([] (const juce::String&, WebViewDriver::EvalCallback cb) { cb (true, juce::var (1), {}); }); });
+    other.join();
+    CHECK (destroyedOn == std::thread::id()); // not on the worker
+
+    const auto reply = recvReply (*c, 3000); // pumps: the posted cancellation runs
+    CHECK (reply.getProperty ("error", {}).getProperty ("message", {}).toString().contains ("evaluator replaced"));
+    CHECK (destroyedOn == std::this_thread::get_id());
+    bridge.stop();
+}
+
+// retire() waits for a submission already under way on the message thread, and
+// once it returns nothing more is submitted: a completion that passed its own
+// check just before cannot send another request after the retirement.
+TEST_CASE ("keepUndefined's retire waits for a submission in progress, and nothing is submitted after it returns",
+           "[webview_driver][eval_completion]")
+{
+    std::vector<juce::String> sent;
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    std::thread worker;
+    std::atomic<bool> retireReturned { false };
+    bool returnedDuringSubmit = true;
+    WebViewDriver::EvalFn evaluate;
+    evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String& script, WebViewDriver::EvalCallback cb)
+    {
+        sent.push_back (script);
+        waiting.push_back (std::move (cb));
+        if (script == "b()")
+        {
+            // Retired from another thread while this request is being submitted.
+            auto* k = evaluate.target<webview_driver::detail::KeepUndefined>();
+            worker = std::thread ([k, &retireReturned] { k->retire ("not completed: evaluator replaced"); retireReturned = true; });
+            std::this_thread::sleep_for (std::chrono::milliseconds (200));
+            returnedDuringSubmit = retireReturned.load();
+        }
+    },
+    [] { return juce::String ("N"); },
+    [] (int, std::function<void()>) {});
+    auto* k = evaluate.target<webview_driver::detail::KeepUndefined>();
+    REQUIRE (k != nullptr);
+
+    std::vector<juce::String> results;
+    auto record = [&results] (bool ok, juce::var, juce::String e) { results.push_back (ok ? "ok" : e); };
+    k->asWritten ("b()", record);
+    worker.join();
+    CHECK_FALSE (returnedDuringSubmit);
+    CHECK (retireReturned.load());
+
+    k->asWritten ("c()", record); // after the retirement: refused, never sent
+    CHECK (sent == std::vector<juce::String> { "b()" });
+    REQUIRE (results.size() == 2);
+    CHECK (results[0] == "not completed: evaluator replaced"); // b: owed, failed by the retirement
+    CHECK (results[1] == "not run: evaluator replaced");
+}
+
+// Two threads retiring one evaluator at once (a host sharing it): the first
+// retirement's reason wins, whole.
+TEST_CASE ("keepUndefined keeps the first of two concurrent retirements",
+           "[webview_driver][eval_completion]")
+{
+    for (int round = 0; round < 200; ++round)
+    {
+        std::vector<WebViewDriver::EvalCallback> waiting;
+        auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String&, WebViewDriver::EvalCallback cb) { waiting.push_back (std::move (cb)); },
+                                                               [] { return juce::String ("N"); },
+                                                               [] (int, std::function<void()>) {});
+        auto* k = evaluate.target<webview_driver::detail::KeepUndefined>();
+        juce::String error;
+        k->asWritten ("x()", [&error] (bool, juce::var, juce::String e) { error = e; });
+
+        const juce::String a = "not completed: the bridge stopped " + juce::String::repeatedString ("a", 200);
+        const juce::String b = "not completed: evaluator replaced " + juce::String::repeatedString ("b", 200);
+        std::thread ta ([k, a] { k->retire (a); }), tb ([k, b] { k->retire (b); });
+        ta.join();
+        tb.join();
+        CHECK_FALSE (k->queue->live());
+        INFO ("round " << round);
+        REQUIRE ((error == a || error == b));
     }
 }
 
