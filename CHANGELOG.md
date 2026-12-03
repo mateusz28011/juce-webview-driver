@@ -192,11 +192,13 @@ together. What you may notice:
   transformed (or `contain`, `container-type`) box with `overflow` clipping is
   hittable again, as in 0.8.1: it is drawn in the top layer, so no ancestor
   clips or transforms it, and pointer actions no longer time out on it. Its
-  own overflow still clips its content. On an engine without `:modal` an open
-  `<dialog>` counts as top layer only when a hit test lands on it or its
-  content at a point outside its ancestors' clip: a modeless one stays
-  clipped, and a modal one whose centre is covered or off screen is still
-  reachable.
+  own overflow still clips its content. An engine without `:modal` cannot
+  tell a modal `<dialog>` from a modeless one, so there every open `<dialog>`
+  counts as top layer: a modal one is reachable wherever any part of it shows.
+  The hit-test still decides what is clicked, and an ancestor outside such a
+  dialog never counts as a hit, so content of a modeless dialog that its
+  ancestors hide gets no event (nor does the box hiding it); the action waits
+  until its timeout, and that content is not scrolled into view.
 - A 0.9 client no longer calls helpers missing from a 0.8.x helper bundle that
   another client injected after a reload: it injects its own first.
 - On Windows, a finished eval no longer keeps its callback and script (for
@@ -206,11 +208,16 @@ together. What you may notice:
   answered, and a late WebView2 answer to one of them dispatches nothing. When
   the bridge stops, the connections close first; the evaluator's work is
   dropped the same way. Both hold when `connect()` or `stop()` runs off the
-  message thread: the evaluator is retired before the call returns. An
-  `eval_big` value stored in the page is freed 60 s after its last chunk read
-  when the read is cut short and its cleanup cannot reach the page (the
-  evaluator was replaced mid-read), instead of staying until the page
-  navigates.
+  message thread: the evaluator is retired before the call returns, and no
+  request reaches its WebView after that; what it owed is failed, and it is
+  released, on the message thread. An `eval_big` read that `connect()` cuts
+  short frees its value in the page through the new evaluator, which after a
+  reconnect talks to the same page. When the bridge stops mid-read, or the new
+  evaluator serves another page, the value stays in the page until it
+  navigates, as in 0.8.1. A read is never cut off for pausing between chunks.
+- `eval_big` (so `readBig` on a host that has it) evaluates the expression in
+  the page's global scope: page globals named `v`, `s` or `g` are no longer
+  shadowed by the host's helper function.
 
 - Debug builds that call `webview_driver::withCapture` no longer trip JUCE's
   ASCII-only `juce::String` assertion at launch: the capture script and the
