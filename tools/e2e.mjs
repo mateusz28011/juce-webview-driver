@@ -304,6 +304,32 @@ export const PAGE_HELPERS = `(() => {
     }
     return true;
   };
+  // The part of the viewport rect v inside every clipper's scrollport, on its
+  // clipped axes: a convex polygon [[x, y], ...], exact under any 2D transform
+  // (visibleRect only bounds a rotated or skewed scrollport). Each scrollport
+  // edge is a half-plane, affine in viewport coordinates, cut off in turn.
+  // poly.cut: whether any clipper cut into v. Empty for a degenerate frame.
+  var clipPolygon = function (v, cl) {
+    var poly = [[v.l, v.t], [v.r, v.t], [v.r, v.b], [v.l, v.b]], cut = false;
+    var keep = function (f) {
+      var out = [];
+      for (var i = 0; i < poly.length; i++) {
+        var a = poly[i], b = poly[(i + 1) % poly.length], fa = f(a), fb = f(b);
+        if (fa >= 0) out.push(a); else cut = true;
+        if ((fa >= 0) !== (fb >= 0)) { var k = fa / (fa - fb); out.push([a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]); }
+      }
+      poly = out;
+    };
+    for (var i = 0; i < cl.length && poly.length; i++) {
+      var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
+      if (!toLocal(m, 0, 0)) return [];
+      var lx = function (pt) { return toLocal(m, pt[0], pt[1]).x; }, ly = function (pt) { return toLocal(m, pt[0], pt[1]).y; };
+      if (cl[i].x) { keep(function (pt) { return lx(pt) - bx.l; }); keep(function (pt) { return bx.r - lx(pt); }); }
+      if (cl[i].y) { keep(function (pt) { return ly(pt) - bx.t; }); keep(function (pt) { return bx.b - ly(pt); }); }
+    }
+    poly.cut = cut;
+    return poly;
+  };
   // The overflow ancestors that clip el, innermost first, and on which axes.
   // An ancestor clips el only if it contains el's containing block: walking up
   // the flat tree, a position:fixed box skips ancestors until one that
@@ -435,16 +461,21 @@ export const PAGE_HELPERS = `(() => {
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
-      // A rotated or skewed scroll container shows a quad, not a rect: a probe
-      // point outside it is skipped, and when one was, a finer grid follows.
-      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]], skipped = false;
+      // A rotated or skewed scroll container shows a polygon, not a rect: the
+      // probes are its centre and the points halfway from there to each vertex
+      // (for an unclipped rect: the centre and the quarter points), so even a
+      // small visible corner is probed. When a clipper cut into the rect, a
+      // grid over it follows; a grid point outside the polygon is skipped.
+      var poly = clipPolygon(v, cl), n = poly.length;
+      if (n < 3) return null;
+      var cx = 0, cy = 0;
+      for (var k = 0; k < n; k++) { cx += poly[k][0] / n; cy += poly[k][1] / n; }
+      var pts = [[cx, cy]];
+      for (var k2 = 0; k2 < n; k2++) pts.push([(cx + poly[k2][0]) / 2, (cy + poly[k2][1]) / 2]);
+      if (poly.cut) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([v.l + w * gx, v.t + h * gy]);
       for (var i = 0; i < pts.length; i++) {
-        var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
-        if (!inClips(cl, x, y)) {
-          if (!skipped) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([gx, gy]);
-          skipped = true;
-          continue;
-        }
+        var x = pts[i][0], y = pts[i][1];
+        if (!inClips(cl, x, y)) continue;
         var top = document.elementFromPoint(x, y);
         if (top && owns(el, top)) return { x: x, y: y, top: top };
       }

@@ -821,3 +821,25 @@ test('revealAt scrolls the window for a fixed target whose containing block is a
     } else assert.deepEqual(scrolls, [], 'untransformed: the viewport is the containing block, the window is not scrolled');
   }
 });
+
+test('an unpositioned hit finds a small visible corner of a target in a 45deg scrollport', () => {
+  // The 45deg diamond again (its upper-left edge is x + y = 70.7). A 38 px
+  // target at the top-left shows only a right triangle with 5.3 px legs at
+  // its bottom-right corner, between every probe of a uniform grid.
+  const c = Math.SQRT1_2, d = 100 * Math.SQRT2;
+  const inDiamond = (x, y) => Math.abs(x - d / 2) + Math.abs(y - d / 2) <= d / 2;
+  const s = transformedScroller({ transform: `matrix(${c}, ${c}, ${-c}, ${c}, 0, 0)`, rect: { x: 0, y: 0, w: d, h: d },
+    offset: { w: 100, h: 100 }, client: { l: 0, t: 0, w: 100, h: 100 } });
+  const r = { x: 0, y: 0, w: 38, h: 38 };
+  const target = s.child(r);
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inDiamond(x, y) ? (inRect(r, x, y) ? target : s.scroller) : s.body) });
+  assert.ok(W.hitAt(target, { x: 36, y: 36 }), 'the positioned hit at the visible corner succeeds');
+  const hit = W.hitAt(target);
+  assert.ok(hit, 'so does the unpositioned one');
+  assert.ok(inDiamond(hit.x, hit.y) && inRect(r, hit.x, hit.y), `the hit point ${hit.x},${hit.y} is on the visible corner`);
+  assert.equal(W.stateAt(target).hit, true);
+  // A target wholly outside the diamond is still not hittable.
+  const out = s.child({ x: 0, y: 0, w: 30, h: 30 });
+  assert.equal(installHelpers({ viewport: { w: 800, h: 600 }, elementFromPoint: () => out }).hitAt(out), null);
+});
