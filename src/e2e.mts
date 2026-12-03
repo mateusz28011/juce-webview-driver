@@ -1047,13 +1047,19 @@ export class Page {
   fetchResource(path: string, options?: FetchResourceOptions & { as?: 'text' }): Promise<string>;
   fetchResource<T = unknown>(path: string, options: FetchResourceOptions & { as: 'json' }): Promise<T>;
   fetchResource(path: string, options: FetchResourceOptions & { as: 'bytes' }): Promise<Uint8Array>;
+  /** Options whose `as` is only known at run time: the body type follows `as`. */
+  fetchResource(path: string, options?: FetchResourceOptions): Promise<unknown>;
   async fetchResource(path: string, { as = 'text', baseUrl, timeout }: FetchResourceOptions = {}): Promise<unknown> {
     if (as !== 'text' && as !== 'json' && as !== 'bytes')
       throw new TypeError(`fetchResource: as must be 'text', 'json' or 'bytes', got ${safeJson(as)}`);
-    const base = baseUrl ?? (this.caps ? RESOURCE_ROOTS[this.caps.platform] : undefined);
-    if (!base)
-      throw new Error(`fetchResource: no JUCE ResourceProvider root is known for platform ${safeJson(this.caps?.platform ?? null)}; pass { baseUrl }`);
-    const url = new URL(path, base).href;
+    let url: string;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(path)) url = new URL(path).href; // absolute: needs no root
+    else {
+      const base = baseUrl ?? (this.caps ? RESOURCE_ROOTS[this.caps.platform] : undefined);
+      if (!base)
+        throw new Error(`fetchResource: no JUCE ResourceProvider root is known for platform ${safeJson(this.caps?.platform ?? null)}; pass { baseUrl }`);
+      url = new URL(path, base).href;
+    }
     this.log(`fetchResource ${url} (${as})`);
     const body = await this.evaluateAsync<string | unknown>(`fetch(${JSON.stringify(url)}).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status + ' fetching ' + ${JSON.stringify(url)});

@@ -270,6 +270,8 @@ export declare class Page {
     fetchResource(path: string, options: FetchResourceOptions & {
         as: 'bytes';
     }): Promise<Uint8Array>;
+    /** Options whose `as` is only known at run time: the body type follows `as`. */
+    fetchResource(path: string, options?: FetchResourceOptions): Promise<unknown>;
     /** Read a large JS value as a string without tripping WKWebView's
         evaluateJavascript stall on big (>~100KB) returns.
   

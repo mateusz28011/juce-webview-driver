@@ -1961,3 +1961,50 @@ test('generated click code, run in a stub page: a point clipped by the viewport 
     assert.equal(p.events.length, 0, 'nothing dispatched past the viewport edge');
   } finally { server.close(); }
 });
+
+test('fetchResource takes an absolute URL even when the platform has no known root', async () => {
+  const m = asyncMock({ value: '"abs"' });
+  const { server, port } = await startMock({ onEval: m.onEval, onEvalBig: m.onEvalBig, hello: { platform: 'other' } });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.fetchResource('http://127.0.0.1:5173/x.txt'), 'abs');
+    assert.ok(m.seen.starts[0].includes('"http://127.0.0.1:5173/x.txt"'));
+  } finally { server.close(); }
+});
+
+// fetchResource's page code, run for real against a stub fetch in a vm page.
+function fetchPage(responses) {
+  const requested = [];
+  const fetch = (url) => {
+    requested.push(url);
+    const r = responses[url] ?? { status: 404, body: '' };
+    const bytes = typeof r.body === 'string' ? new TextEncoder().encode(r.body) : r.body;
+    return Promise.resolve({
+      ok: r.status >= 200 && r.status < 300, status: r.status,
+      text: () => Promise.resolve(new TextDecoder().decode(bytes)),
+      json: () => Promise.resolve(JSON.parse(new TextDecoder().decode(bytes))),
+      arrayBuffer: () => Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+    });
+  };
+  const { onEval } = vmPage({ fetch, btoa, Uint8Array });
+  return { onEval, onEvalBig: (code) => onEval(code), requested };
+}
+
+test('fetchResource page code, run against a stub fetch: text, json, bytes and a real non-2xx', async () => {
+  const root = 'juce://juce.backend/';
+  const p = fetchPage({
+    [root + 'a.txt']: { status: 200, body: 'héllo' },
+    [root + 'a.json']: { status: 200, body: '{"rows":[1,2]}' },
+    [root + 'a.bin']: { status: 200, body: Uint8Array.from([0, 1, 254, 255]) },
+    [root + 'gone.txt']: { status: 404, body: 'nope' },
+  });
+  const { server, port } = await startMock({ onEval: p.onEval, onEvalBig: p.onEvalBig });
+  try {
+    const page = await openPage(port);
+    assert.equal(await page.fetchResource('a.txt'), 'héllo');
+    assert.deepEqual(await page.fetchResource('a.json', { as: 'json' }), { rows: [1, 2] });
+    assert.deepEqual([...await page.fetchResource('a.bin', { as: 'bytes' })], [0, 1, 254, 255]);
+    await assert.rejects(() => page.fetchResource('gone.txt'), /promise rejected: Error: HTTP 404 fetching juce:\/\/juce\.backend\/gone\.txt/);
+    assert.deepEqual(p.requested, ['a.txt', 'a.json', 'a.bin', 'gone.txt'].map((f) => root + f));
+  } finally { server.close(); }
+});

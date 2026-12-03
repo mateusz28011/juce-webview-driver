@@ -88,6 +88,9 @@ async function asyncReads(page: Page): Promise<void> {
   const text: string = await page.fetchResource('state.txt');
   const json: { rows: number } = await page.fetchResource<{ rows: number }>('state.json', { as: 'json', baseUrl: 'http://127.0.0.1:5173/' });
   const bytes: Uint8Array = await page.fetchResource('meter.bin', { as: 'bytes', timeout: 5000 });
+  // Options built elsewhere, typed as the documented FetchResourceOptions.
+  const fetchOpts: FetchResourceOptions = { as: bytes.length ? 'json' : 'text', timeout: 5000 };
+  const body: unknown = await page.fetchResource('state.json', fetchOpts);
   const opts: FetchResourceOptions = { as: 'text' };
   const asyncOpts: EvaluateAsyncOptions = { timeout: 1 };
   const kind: ResourceBodyType = 'bytes';
