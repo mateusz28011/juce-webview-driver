@@ -31,7 +31,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BridgeOpError, DEFAULT_PORT, assertProtocolSupported, loadDiscovery, onJsonLines, parseHello, requireOp, waitForInstance } from './shared.mjs';
+import { BridgeOpError, DEFAULT_PORT, assertProtocolSupported, loadDiscovery, onJsonLines, parseHello, requireOp, validInstanceId, waitForInstance } from './shared.mjs';
 export { BridgeOpError } from './shared.mjs';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let readBigSeq = 0;
@@ -44,6 +44,8 @@ const RESOURCE_ROOTS = {
 /** Minimum per-probe request timeout, so the last probe before a deadline still
     gets a realistic round-trip instead of an instant self-inflicted timeout. */
 const PROBE_FLOOR_MS = 200;
+/** How long one bridge request waits for its reply unless told otherwise. */
+const REQUEST_TIMEOUT_MS = 15000;
 /** The shortest page-side lease of an evaluateAsync slot or readBig buffer (see expireLater). */
 const ASYNC_LEASE_MS = 10000;
 /** Added to a call's own timeout for its lease, so a poll delayed by a busy page
@@ -962,7 +964,7 @@ class Session {
         }
         this.closeListeners.clear();
     }
-    request(obj, { timeoutMs = 15000 } = {}) {
+    request(obj, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
         if (this.closedError)
             return Promise.reject(this.closedError);
         return new Promise((resolve, reject) => {
@@ -1052,6 +1054,8 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
         selected = typeof instance.port === 'number'
             ? instance
             : await waitForInstance(instance, { timeout: instanceTimeout });
+        if (!validInstanceId(selected.instanceId))
+            throw new TypeError('connect(): the instance record\'s instanceId must be a non-empty string, or absent for a host that predates it');
         resolvedPort = selected.port;
         resolvedToken = typeof selected.token === 'string' ? selected.token : '';
     }
@@ -1277,8 +1281,10 @@ export class Page {
             return r.result;
         }
         const size = Math.max(2, Math.floor(chunk)); // >= 2 so a surrogate pair always fits
+        // The buffer outlives the longest gap between two slice reads: a whole
+        // `timeoutMs`, or without one a request's own default timeout, plus a margin.
         const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? 0) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
+        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? REQUEST_TIMEOUT_MS) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
         if (typeof len !== 'number' || !Number.isFinite(len) || len < 0)
             throw new Error(`readBig: bad length ${safeJson(len)}`);
         try {

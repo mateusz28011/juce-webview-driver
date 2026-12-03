@@ -138,7 +138,12 @@ const isPid = (v: unknown): v is number => typeof v === 'number' && Number.isInt
 /** A record waitForInstance() may consider at all: a valid port, a pid, and a
  *  string token when it has one. A record without a pid cannot be confirmed. */
 const wellFormed = (r: InstanceRecord): boolean =>
-  isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string');
+  isPort(r.port) && isPid(r.pid) && (r.token === undefined || typeof r.token === 'string')
+  && validInstanceId(r.instanceId);
+
+/** A record's `instanceId` is either absent (an older host: the pid check is
+ *  all there is) or a non-empty string. Anything else cannot be confirmed. */
+export const validInstanceId = (v: unknown): boolean => v === undefined || (typeof v === 'string' && v !== '');
 
 /** How long one confirmation round-trip may take, in ms: at most PROBE_TIMEOUT_MS,
  *  and no longer than the wait has left, but at least PROBE_MIN_MS so a check

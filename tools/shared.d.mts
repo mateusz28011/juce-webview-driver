@@ -61,6 +61,9 @@ export declare class InstanceSelectionError extends Error {
     readonly code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS';
     constructor(code: 'INSTANCE_NOT_FOUND' | 'INSTANCE_AMBIGUOUS', message: string);
 }
+/** A record's `instanceId` is either absent (an older host: the pid check is
+ *  all there is) or a non-empty string. Anything else cannot be confirmed. */
+export declare const validInstanceId: (v: unknown) => boolean;
 /** Resolve the running bridge `selector` names, waiting up to `timeout` ms for it
  *  to appear. Resolves with ONE discovery record (port and token together).
  *

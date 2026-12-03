@@ -283,6 +283,20 @@ test('a matching instanceId connects; a record from an older host without one ke
   page2.close();
 });
 
+test('a malformed instanceId (empty or not a string) is refused, not treated as absent', async () => {
+  for (const [label, instanceId] of [['empty', ''], ['number', 7], ['null', null]]) {
+    // The bridge reports some id; a record whose own id is malformed cannot be
+    // confirmed against it, and must not fall back to the pid check alone.
+    const b = await startBridge({ pid: process.pid, token: 'T', instanceId: 'LIVE' });
+    register({ port: b.port, token: 'T', pid: process.pid, instanceId, label: `bad-${label}` });
+    await assert.rejects(() => waitForInstance({ label: `bad-${label}` }, { timeout: 0 }), { code: 'INSTANCE_NOT_FOUND' }, label);
+    await assert.rejects(() => connect({ instance: { port: b.port, token: 'T', pid: process.pid, instanceId }, log: () => {} }),
+      /instanceId/, label);
+    await settled(b.state);
+    assert.equal(b.state.closed, b.state.sockets, `${label}: every socket is closed`);
+  }
+});
+
 test('startedAfter accepts a startedAt written with a decimal comma', async () => {
   await live({ token: 'T', label: 'comma', startedAt: '2030-01-02T03:04:05,678+01:00' });
   assert.equal((await waitForInstance({ label: 'comma', startedAfter: Date.parse('2030-01-02T02:04:05.000Z') }, { timeout: 0 })).label, 'comma');
