@@ -46,6 +46,9 @@ const RESOURCE_ROOTS = {
 const PROBE_FLOOR_MS = 200;
 /** The shortest page-side lease of an evaluateAsync slot or readBig buffer (see expireLater). */
 const ASYNC_LEASE_MS = 10000;
+/** Added to a call's own timeout for its lease, so a poll delayed by a busy page
+    (or a slow synchronous expression) never loses a call that is still live. */
+const ASYNC_LEASE_MARGIN_MS = 5000;
 /** How long a fire-and-forget page-side cleanup (async slot, readBig buffer) may take. */
 const ASYNC_FREE_TIMEOUT_MS = 2000;
 /** The time left before the absolute deadline `end`, for the next request.
@@ -193,8 +196,72 @@ export const PAGE_HELPERS = `(() => {
       || /paint|layout|strict|content/.test(cs.contain || '') || /transform|perspective|filter/.test(cs.willChange || '')
       || (!!cs.containerType && cs.containerType !== 'normal');
   };
+  // The 2x2 linear part [a, b, c, d] (as in matrix(a, b, c, d, e, f)) of one
+  // element's own transform: its translate/rotate/scale properties, then its
+  // transform list. Translations drop out; 3D parts are projected onto the page.
+  var mul = function (m, n) {
+    return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3]];
+  };
+  var angle = function (t) {
+    var m = /^(-?[\\d.e+-]+)(deg|rad|turn|grad)?$/.exec(t); if (!m) return 0;
+    var v = parseFloat(m[1]);
+    return m[2] === 'rad' ? v : m[2] === 'turn' ? v * 2 * Math.PI : m[2] === 'grad' ? v * Math.PI / 200 : v * Math.PI / 180;
+  };
+  var ownLinear = function (cs) {
+    var m = [1, 0, 0, 1], set = function (v) { return !!v && v !== 'none'; }, n;
+    if (set(cs.rotate)) {
+      var parts = String(cs.rotate).trim().split(/\\s+/), th = angle(parts[parts.length - 1]), k = [0, 0, 1];
+      if (parts.length === 2) k = parts[0] === 'x' ? [1, 0, 0] : parts[0] === 'y' ? [0, 1, 0] : k;
+      else if (parts.length === 4) { k = parts.slice(0, 3).map(parseFloat); var len = Math.hypot(k[0], k[1], k[2]) || 1; k = k.map(function (x) { return x / len; }); }
+      var co = Math.cos(th), si = Math.sin(th);
+      m = mul(m, [co + (1 - co) * k[0] * k[0], si * k[2] + (1 - co) * k[0] * k[1], -si * k[2] + (1 - co) * k[0] * k[1], co + (1 - co) * k[1] * k[1]]);
+    }
+    if (set(cs.scale)) {
+      var sc = String(cs.scale).trim().split(/\\s+/).map(function (x) { return /%$/.test(x) ? parseFloat(x) / 100 : parseFloat(x); });
+      m = mul(m, [sc[0], 0, 0, sc.length > 1 ? sc[1] : sc[0]]);
+    }
+    if (set(cs.transform)) {
+      var t = String(cs.transform), g = /^matrix(3d)?\\(([^)]*)\\)$/.exec(t);
+      if (g) { n = g[2].split(',').map(parseFloat); m = mul(m, g[1] ? [n[0], n[1], n[4], n[5]] : [n[0], n[1], n[2], n[3]]); }
+      else if (typeof DOMMatrix === 'function') { try { var dm = new DOMMatrix(t); m = mul(m, [dm.a, dm.b, dm.c, dm.d]); } catch (e) {} }
+    }
+    return m.every(isFinite) ? m : [1, 0, 0, 1];
+  };
+  // How p's border box (local CSS px, origin at its top-left) maps to the
+  // viewport: [a, b, c, d, e, f], viewport = (a x + c y + e, b x + d y + f).
+  // getBoxQuads gives it directly where a browser has it; else the linear part
+  // is composed from p's and its ancestors' computed transforms, scaled to match
+  // the bounding rect (page zoom), and the offset solved from that rect.
+  var frameOf = function (p, pr, w, h) {
+    if (typeof p.getBoxQuads === 'function') {
+      try {
+        var q = p.getBoxQuads({ box: 'border' })[0];
+        if (q && w && h) {
+          var fq = [(q.p2.x - q.p1.x) / w, (q.p2.y - q.p1.y) / w, (q.p4.x - q.p1.x) / h, (q.p4.y - q.p1.y) / h, q.p1.x, q.p1.y];
+          var xs = [q.p1.x, q.p2.x, q.p3.x, q.p4.x], ys = [q.p1.y, q.p2.y, q.p3.y, q.p4.y];
+          if (Math.abs(Math.min.apply(null, xs) - pr.left) < 1 && Math.abs(Math.min.apply(null, ys) - pr.top) < 1) return fq;
+        }
+      } catch (e) {}
+    }
+    var L = [1, 0, 0, 1];
+    for (var n = p; n && n.nodeType !== 9; n = flatParent(n)) {
+      var cs = null; try { cs = getComputedStyle(n); } catch (e) {}
+      if (cs) L = mul(ownLinear(cs), L);
+    }
+    var span = function (m) {
+      var xs = [0, m[0] * w, m[2] * h, m[0] * w + m[2] * h], ys = [0, m[1] * w, m[3] * h, m[1] * w + m[3] * h];
+      return { x0: Math.min.apply(null, xs), x1: Math.max.apply(null, xs), y0: Math.min.apply(null, ys), y1: Math.max.apply(null, ys) };
+    };
+    var sp = span(L);
+    var kx = sp.x1 - sp.x0 > 0 ? pr.width / (sp.x1 - sp.x0) : 1, ky = sp.y1 - sp.y0 > 0 ? pr.height / (sp.y1 - sp.y0) : 1;
+    L = [L[0] * kx, L[1] * ky, L[2] * kx, L[3] * ky];
+    sp = span(L);
+    return [L[0], L[1], L[2], L[3], pr.left - sp.x0, pr.top - sp.y0];
+  };
   // The box an overflow container clips to: its scrollport (padding box minus
-  // scrollbars), scaled like its border box when it is transformed.
+  // scrollbars) in its own border-box coordinates, with the frame that maps
+  // them to the viewport (see frameOf), so a mirrored, rotated or skewed
+  // container clips on the side it is drawn on.
   var scrollport = function (p) {
     var pr = p.getBoundingClientRect();
     // Only an HTML element has a scrollport. A non-HTML clipper (an <svg> with
@@ -202,10 +269,26 @@ export const PAGE_HELPERS = `(() => {
     // and may report a 0x0 client box: it clips to its own border box.
     if (typeof p.clientWidth !== 'number' || typeof p.clientHeight !== 'number'
         || typeof p.offsetWidth !== 'number' || typeof p.offsetHeight !== 'number')
-      return { l: pr.left, t: pr.top, r: pr.left + pr.width, b: pr.top + pr.height };
-    var sx = p.offsetWidth ? pr.width / p.offsetWidth : 1, sy = p.offsetHeight ? pr.height / p.offsetHeight : 1;
-    var l = pr.left + (p.clientLeft || 0) * sx, t = pr.top + (p.clientTop || 0) * sy;
-    return { l: l, t: t, r: l + p.clientWidth * sx, b: t + p.clientHeight * sy };
+      return { m: [1, 0, 0, 1, 0, 0], box: { l: pr.left, t: pr.top, r: pr.left + pr.width, b: pr.top + pr.height } };
+    var l = p.clientLeft || 0, t = p.clientTop || 0;
+    return { m: frameOf(p, pr, p.offsetWidth, p.offsetHeight), box: { l: l, t: t, r: l + p.clientWidth, b: t + p.clientHeight } };
+  };
+  // A viewport point in a frame's local coordinates; null for a degenerate frame.
+  var toLocal = function (m, x, y) {
+    var det = m[0] * m[3] - m[1] * m[2]; if (!det) return null;
+    var dx = x - m[4], dy = y - m[5];
+    return { x: (m[3] * dx - m[2] * dy) / det, y: (-m[1] * dx + m[0] * dy) / det };
+  };
+  var EPS = 1e-6;
+  // Is the viewport point inside every clipper's scrollport, on its clipped axes?
+  var inClips = function (cl, x, y) {
+    for (var i = 0; i < cl.length; i++) {
+      var sp = scrollport(cl[i].p), lp = toLocal(sp.m, x, y);
+      if (!lp) return false;
+      if (cl[i].x && !(lp.x > sp.box.l - EPS && lp.x < sp.box.r + EPS)) return false;
+      if (cl[i].y && !(lp.y > sp.box.t - EPS && lp.y < sp.box.b + EPS)) return false;
+    }
+    return true;
   };
   // The overflow ancestors that clip el, innermost first, and on which axes.
   // An ancestor clips el only if it contains el's containing block: walking up
@@ -235,6 +318,9 @@ export const PAGE_HELPERS = `(() => {
       if (cs.position === 'absolute') mode = 'abs';
       else if (cs.position === 'fixed') mode = 'fixed';
     }
+    // Still fixed at the root: the viewport is its containing block, so
+    // scrolling the window does not move it.
+    out.fixed = mode === 'fixed';
     return out;
   };
   var viewportSize = function () {
@@ -244,6 +330,9 @@ export const PAGE_HELPERS = `(() => {
   // The part of el's box a user can see: its rect clipped by the viewport and by
   // the scrollport of every overflow container that clips it (a nested scroll
   // container hides rows outside it even when they lie inside the viewport).
+  // Axis-aligned: the bounds of a container's scrollport as drawn (mirrored and
+  // quarter-turned ones included). A rotated or skewed one clips this rect by
+  // those bounds only when it clips both axes; inClips() is the exact test.
   var visibleRect = W.visibleRect = function (el) {
     var vp = viewportSize();
     var r = el.getBoundingClientRect();
@@ -251,16 +340,28 @@ export const PAGE_HELPERS = `(() => {
     if (vp.w && vp.h) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vp.w); v.b = Math.min(v.b, vp.h); }
     var cl = clippers(el);
     for (var i = 0; i < cl.length; i++) {
-      var sp = scrollport(cl[i].p);
-      if (cl[i].x) { v.l = Math.max(v.l, sp.l); v.r = Math.min(v.r, sp.r); }
-      if (cl[i].y) { v.t = Math.max(v.t, sp.t); v.b = Math.min(v.b, sp.b); }
+      var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
+      var xs = [], ys = [], cs = [[bx.l, bx.t], [bx.r, bx.t], [bx.l, bx.b], [bx.r, bx.b]];
+      for (var j = 0; j < 4; j++) { xs.push(m[0] * cs[j][0] + m[2] * cs[j][1] + m[4]); ys.push(m[1] * cs[j][0] + m[3] * cs[j][1] + m[5]); }
+      var q = { l: Math.min.apply(null, xs), r: Math.max.apply(null, xs), t: Math.min.apply(null, ys), b: Math.max.apply(null, ys) };
+      var straight = Math.abs(m[1]) < EPS && Math.abs(m[2]) < EPS, swapped = Math.abs(m[0]) < EPS && Math.abs(m[3]) < EPS;
+      var clipVX = straight ? cl[i].x : swapped ? cl[i].y : cl[i].x && cl[i].y;
+      var clipVY = straight ? cl[i].y : swapped ? cl[i].x : cl[i].x && cl[i].y;
+      if (clipVX) { v.l = Math.max(v.l, q.l); v.r = Math.min(v.r, q.r); }
+      if (clipVY) { v.t = Math.max(v.t, q.t); v.b = Math.min(v.b, q.b); }
     }
     return v;
   };
+  // Is the viewport point (x, y) on the visible part of el? (v: visibleRect(el))
+  var shows = function (el, v, x, y) {
+    return x >= v.l && x < v.r && y >= v.t && y < v.b && inClips(clippers(el), x, y);
+  };
   // Scroll so the point pos of el is visible: each clipping container, innermost
-  // first, centres the point in its scrollport on the axes where it is outside,
-  // then the viewport does the same. Instant, so a scroll-behavior:smooth
-  // container has arrived before the re-check.
+  // first, centres the point in its scrollport on the axes where it is outside
+  // (in the container's own coordinates, which is what its scroll offsets
+  // move), then the viewport does the same: not for a fixed target, which the
+  // window does not move, and undone when the point did not move (stuck sticky).
+  // Instant, so a scroll-behavior:smooth container has arrived before the re-check.
   var scrollBy = function (target, dx, dy) {
     if (!dx && !dy) return;
     if (typeof target.scrollBy === 'function') target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
@@ -270,15 +371,20 @@ export const PAGE_HELPERS = `(() => {
     var at = function () { var r = el.getBoundingClientRect(); return { x: r.left + pos.x, y: r.top + pos.y }; };
     var cl = clippers(el);
     for (var i = 0; i < cl.length; i++) {
-      var p = cl[i].p, sp = scrollport(p), pt = at(), pr = p.getBoundingClientRect();
-      var sx = p.offsetWidth ? pr.width / p.offsetWidth : 1, sy = p.offsetHeight ? pr.height / p.offsetHeight : 1;
-      var dx = cl[i].x && (pt.x < sp.l || pt.x >= sp.r) ? (pt.x - (sp.l + sp.r) / 2) / (sx || 1) : 0;
-      var dy = cl[i].y && (pt.y < sp.t || pt.y >= sp.b) ? (pt.y - (sp.t + sp.b) / 2) / (sy || 1) : 0;
+      var p = cl[i].p, sp = scrollport(p), pt = at(), lp = toLocal(sp.m, pt.x, pt.y), b = sp.box;
+      if (!lp) continue;
+      var dx = cl[i].x && (lp.x < b.l || lp.x >= b.r) ? lp.x - (b.l + b.r) / 2 : 0;
+      var dy = cl[i].y && (lp.y < b.t || lp.y >= b.b) ? lp.y - (b.t + b.b) / 2 : 0;
       scrollBy(p, dx, dy);
     }
     var vp = viewportSize(), q = at();
-    if (vp.w && vp.h)
-      scrollBy(window, q.x < 0 || q.x >= vp.w ? q.x - vp.w / 2 : 0, q.y < 0 || q.y >= vp.h ? q.y - vp.h / 2 : 0);
+    if (!vp.w || !vp.h || cl.fixed) return;
+    var dwx = q.x < 0 || q.x >= vp.w ? q.x - vp.w / 2 : 0, dwy = q.y < 0 || q.y >= vp.h ? q.y - vp.h / 2 : 0;
+    if (!dwx && !dwy) return;
+    var sx0 = window.scrollX || window.pageXOffset || 0, sy0 = window.scrollY || window.pageYOffset || 0;
+    scrollBy(window, dwx, dwy);
+    var q2 = at();
+    if (q2.x === q.x && q2.y === q.y && typeof window.scrollTo === 'function') window.scrollTo(sx0, sy0);
   };
   // Hit-test several points across the VISIBLE part of the element box, not just
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
@@ -300,20 +406,27 @@ export const PAGE_HELPERS = `(() => {
   // W.scrollIntoViewIfNeeded/W.state names stay for page-side callers.
   var hitAt = W.hitAt = W.hitPoint = function (el, pos) {
     try {
-      var v = visibleRect(el);
+      var v = visibleRect(el), cl = clippers(el);
       if (pos) {
         var b = el.getBoundingClientRect();
         if (!(pos.x >= 0 && pos.y >= 0 && pos.x < b.width && pos.y < b.height)) return null;
         var px = b.left + pos.x, py = b.top + pos.y;
-        if (!(px >= v.l && px < v.r && py >= v.t && py < v.b)) return null;
+        if (!(px >= v.l && px < v.r && py >= v.t && py < v.b && inClips(cl, px, py))) return null;
         var at = document.elementFromPoint(px, py);
         return at && owns(el, at) ? { x: px, y: py, top: at } : null;
       }
       var w = v.r - v.l, h = v.b - v.t;
       if (!(w > 0 && h > 0)) return null;
-      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      // A rotated or skewed scroll container shows a quad, not a rect: a probe
+      // point outside it is skipped, and when one was, a finer grid follows.
+      var pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]], skipped = false;
       for (var i = 0; i < pts.length; i++) {
         var x = v.l + w * pts[i][0], y = v.t + h * pts[i][1];
+        if (!inClips(cl, x, y)) {
+          if (!skipped) for (var gx = 0.1; gx < 1; gx += 0.2) for (var gy = 0.1; gy < 1; gy += 0.2) pts.push([gx, gy]);
+          skipped = true;
+          continue;
+        }
         var top = document.elementFromPoint(x, y);
         if (top && owns(el, top)) return { x: x, y: y, top: top };
       }
@@ -332,20 +445,21 @@ export const PAGE_HELPERS = `(() => {
     try {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
-      if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
+      if (!vw || !vh) return false;
+      // Already actionable (perhaps partly clipped): leave every container,
+      // overflow:hidden ones included, where it is.
+      if (hitAt(el, pos)) return false;
       // With pos, only that point has to be visible, and it is that point that
       // is scrolled into view: revealing the whole element can leave the point
       // clipped (a row wider than its scrollport) or move it away.
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
-        if (pos) {
-          var px = r.left + pos.x, py = r.top + pos.y;
-          return !(px >= v.l && px < v.r && py >= v.t && py < v.b);
-        }
+        if (pos) return !shows(el, v, r.left + pos.x, r.top + pos.y);
         return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
       };
       if (!clipped()) return false;
       if (pos) { revealPoint(el, pos); return true; }
+      if (typeof el.scrollIntoView !== 'function') return false;
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       if (!clipped() && hitAt(el, pos)) return true;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -448,25 +562,30 @@ export const PAGE_HELPERS = `(() => {
     var rec = { s: 0, v: '', seen: W._now(), lease: +lease || 0 }; W._async[key] = rec;
     expireLater(W._async, key, rec, function () { delete W._async[key]; });
     var why = function (e) { return (e && typeof e === 'object' && 'message' in e) ? (e.name ? e.name + ': ' : '') + e.message : String(e); };
+    // A settlement refreshes the lease, so a client still polling finds it.
     var settle = function (s, v) {
       if (W._async[key] !== rec) return;
       if (asyncOverdue(rec)) { delete W._async[key]; return; }
-      rec.s = s; rec.v = v;
+      rec.s = s; rec.v = v; rec.seen = W._now();
     };
     try {
-      Promise.resolve(thunk()).then(function (v) {
+      var started = thunk();
+      // The lease runs from when the expression returned: a synchronous one can
+      // hold the page (and so the client's polls) for longer than the lease.
+      rec.seen = W._now();
+      Promise.resolve(started).then(function (v) {
         var j;
         try { j = JSON.stringify(v); } catch (e) { settle(2, 'the result is not JSON-serialisable: ' + why(e)); return; }
         settle(1, j === undefined ? '' : j);
       }, function (e) { settle(2, why(e)); });
-    } catch (e) { settle(2, why(e)); }
+    } catch (e) { rec.seen = W._now(); settle(2, why(e)); }
     return 1;
   };
   W.asyncPoll = function (key) { var r = asyncTouch(key); return r ? r.s : -1; };
   W.asyncError = function (key) { var r = asyncTouch(key); return r && r.s === 2 ? String(r.v) : ''; };
   W.asyncValue = function (key) {
     var r = asyncTouch(key);
-    if (!r || r.s !== 1) throw new Error('evaluateAsync result lost (page reloaded?)');
+    if (!r || r.s !== 1) throw new Error('evaluateAsync slot lost: page reloaded, or not polled within the lease');
     return r.v;
   };
   W.asyncFree = function (key) { delete W._async[key]; return 1; };
@@ -956,6 +1075,13 @@ export async function connect({ host = '127.0.0.1', port, token, timeout = 5000,
             if (caps.pid !== selected.pid)
                 throw new Error(`port ${resolvedPort} is served by pid ${caps.pid}, not the selected instance's pid ${selected.pid} `
                     + '(the instance exited and its port was reused); select the instance again');
+            // Same process, same port, and (without a token) any token accepted: only
+            // the per-start id tells a later editor's bridge from the selected one.
+            // A record from an older host has no id; then the pid check is all there is.
+            const id = typeof selected.instanceId === 'string' && selected.instanceId ? selected.instanceId : null;
+            if (id !== null && caps.instanceId !== id)
+                throw new Error(`port ${resolvedPort} is served by another bridge instance (instanceId ${caps.instanceId ?? 'not reported'}, `
+                    + `not ${id}) in the same process: the selected instance stopped and its port was reused; select the instance again`);
         }
         requireOp(caps, 'eval', 'connect()'); // the helpers below, and every locator, ride on it
         await session.injectHelpers(); // once here; evalWvd re-injects after a page reload
@@ -1022,8 +1148,9 @@ export class Page {
             return { timeoutMs: left };
         };
         // A slot nobody polls for this long is dropped page-side, so a client that
-        // disconnects mid-call cannot pin a (possibly large) late result.
-        const lease = Math.max(ASYNC_LEASE_MS, 4 * this.interval);
+        // disconnects mid-call cannot pin a (possibly large) late result. It outlasts
+        // the call's own timeout, so a live call is never dropped for a late poll.
+        const lease = Math.max(ASYNC_LEASE_MS, ms + ASYNC_LEASE_MARGIN_MS, 4 * this.interval);
         this.log(`evaluateAsync ${expr.length > 80 ? expr.slice(0, 77) + '...' : expr}`);
         try {
             const started = await this.session.evalWvd(`window.__wvd.asyncStart(${key}, () => (\n${expr}\n), ${lease})`, req());
@@ -1041,7 +1168,7 @@ export class Page {
                     throw new Error(`evaluateAsync: the promise rejected: ${String(why)}`);
                 }
                 if (s !== 0)
-                    throw new Error('evaluateAsync lost: the page reloaded before the promise settled');
+                    throw new Error('evaluateAsync slot lost: page reloaded, or not polled within the lease');
                 const left = deadline - Date.now();
                 if (left <= 0)
                     throw timedOut();
@@ -1125,7 +1252,7 @@ export class Page {
         }
         const size = Math.max(2, Math.floor(chunk)); // >= 2 so a surrogate pair always fits
         const key = `rb${Date.now().toString(36)}_${(++readBigSeq).toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, 4 * this.interval)})`, { timeoutMs: left() });
+        const len = await this.session.evalWvd(`window.__wvd.bigInit(${JSON.stringify(key)}, (\n${expr}\n), ${Math.max(ASYNC_LEASE_MS, (total ?? 0) + ASYNC_LEASE_MARGIN_MS, 4 * this.interval)})`, { timeoutMs: left() });
         if (typeof len !== 'number' || !Number.isFinite(len) || len < 0)
             throw new Error(`readBig: bad length ${safeJson(len)}`);
         try {
@@ -1133,7 +1260,7 @@ export class Page {
             for (let off = 0; off < len;) {
                 const piece = await this.session.evalRaw(`window.__wvd.bigAt(${JSON.stringify(key)}, ${off}, ${size})`, { timeoutMs: left() });
                 if (typeof piece !== 'string' || piece.length === 0)
-                    throw new Error(`readBig: buffer lost at offset ${off}/${len} (page reloaded?)`);
+                    throw new Error(`readBig: buffer lost at offset ${off}/${len}: page reloaded, or not read within the lease`);
                 out += piece;
                 off += piece.length; // a slice may be one short (surrogate boundary): advance by what came back
             }
@@ -1456,11 +1583,13 @@ export class Page {
     /** Bring THIS host's window to the foreground, targeting the process id the
         host reported in its authenticated `hello` reply — so with several copies of
         an app running, the one this page drives is the one raised (activateApp(name)
-        cannot tell them apart). macOS only: resolves false on other platforms, and
-        when the app could not be activated. Throws when the host does not report
-        its pid (a module older than this feature). connect({ activateHost: true })
+        cannot tell them apart). macOS only: resolves false on other platforms
+        (before any pid check), and when the app could not be activated. On macOS,
+        throws when the host does not report its pid (a module older than this feature). connect({ activateHost: true })
         calls it right after the handshake. */
     async activate() {
+        if (process.platform !== 'darwin')
+            return false; // a documented no-op elsewhere
         const pid = this.caps?.pid;
         if (typeof pid !== 'number')
             throw new Error('page.activate() needs the host pid from the hello handshake, which this host does not report '
@@ -1499,7 +1628,7 @@ export class Locator {
     // hit-test would otherwise see as occluded.
     // Probes scroll the target into view first (Playwright-style): the hit-test is
     // viewport-relative, so an off-screen control would otherwise never pass.
-    _waitStable({ needEnabled = true, force, timeout, what, position = null }) {
+    _waitStable({ needEnabled = true, force, timeout, what, position = null, deadline }) {
         let prevBox = null;
         return this._waitUntil((p) => {
             if (force)
@@ -1509,7 +1638,7 @@ export class Locator {
             const stable = box && prevBox && box.x === prevBox.x && box.y === prevBox.y && box.w === prevBox.w && box.h === prevBox.h;
             prevBox = box;
             return !!(ok && stable);
-        }, timeout, what, { scroll: true, position });
+        }, timeout, what, { scroll: true, position, deadline });
     }
     // Wait until actionable, then dispatch. The dispatch re-checks the hit point (the
     // explicit `position`, when given); if the target stopped being hittable in
@@ -1518,7 +1647,8 @@ export class Locator {
     async _pointerAction(what, code, { needEnabled = true, force, timeout, position = null }) {
         const deadline = Date.now() + (timeout ?? this.page.defaultTimeout);
         for (;;) {
-            await this._waitStable({ needEnabled, force, timeout: Math.max(deadline - Date.now(), 0), what, position });
+            // The wait keeps the caller's timeout for its message; the deadline is shared.
+            await this._waitStable({ needEnabled, force, timeout, what, position, deadline });
             const r = await this.page.session.evalWvd(code(!!force));
             if (r === 'ok')
                 return;
@@ -1685,11 +1815,14 @@ export class Locator {
     }
     /** Poll the probe until pred(probe) holds, or throw a descriptive timeout.
         Each probe gets the time left (floored at PROBE_FLOOR_MS) as its request
-        timeout, so a stalled host cannot stretch the wait past `timeout`.
+        timeout, so a stalled host cannot stretch the wait past `timeout` (or the
+        shared `deadline` a retrying action passes).
         @internal */
-    async _waitUntil(pred, timeout, what, { scroll = false, position = null } = {}) {
+    async _waitUntil(pred, timeout, what, { scroll = false, position = null, deadline: until } = {}) {
         const ms = timeout ?? this.page.defaultTimeout;
-        const deadline = Date.now() + ms;
+        // `until`: an absolute deadline a retrying caller shares across waits; `ms`
+        // stays the caller's own timeout, for the message.
+        const deadline = until ?? Date.now() + ms;
         const notReady = (last, cause) => new Error(`locator(${JSON.stringify(this.selector)}) not ready for "${what}" within ${ms}ms `
             + (last ? `(n=${last.n}, state=${JSON.stringify(last.state)})` : '(no probe reply)'), cause ? { cause } : undefined);
         let last = null;
