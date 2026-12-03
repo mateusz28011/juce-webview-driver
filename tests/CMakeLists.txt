@@ -74,3 +74,56 @@ endif()
 
 enable_testing()
 add_test(NAME webview_driver_tests COMMAND webview_driver_tests)
+
+# --- hosted WebView fixture ---------------------------------------------------
+# A real WebBrowserComponent with the driver attached, driven over the loopback
+# protocol (Test_HostedWebView.cpp). Needs a WebView backend: WKWebView on macOS,
+# WebKitGTK on Linux (and a display: xvfb-run in CI), WebView2 on Windows, whose
+# SDK comes from NuGet (pass -DJUCE_WEBVIEW2_PACKAGE_LOCATION=<dir> if it is not
+# in the default NuGet folder).
+set(wvd_hosted_args "")
+set(wvd_hosted_skip "")
+if(WIN32)
+    list(APPEND CMAKE_MODULE_PATH "${JUCE_CMAKE_UTILS_DIR}")
+    find_package(WebView2 QUIET)
+    if(WebView2_FOUND)
+        set(wvd_hosted_args NEEDS_WEBVIEW2 TRUE)
+    else()
+        set(wvd_hosted_skip "the WebView2 SDK was not found (install the Microsoft.Web.WebView2 NuGet package)")
+    endif()
+endif()
+
+if(wvd_hosted_skip)
+    message(STATUS "juce_webview_driver tests: hosted WebView fixture not built: ${wvd_hosted_skip}")
+else()
+    juce_add_console_app(webview_driver_hosted_tests
+        PRODUCT_NAME "webview_driver_hosted_tests"
+        ${wvd_hosted_args})
+
+    target_sources(webview_driver_hosted_tests PRIVATE
+        HostedMain.cpp
+        Test_HostedWebView.cpp)
+
+    target_compile_features(webview_driver_hosted_tests PRIVATE cxx_std_17)
+
+    target_compile_definitions(webview_driver_hosted_tests PRIVATE
+        JUCE_WEB_BROWSER=1
+        JUCE_USE_CURL=0
+        JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
+        WEBVIEW_DRIVER_ENABLED=1
+        JUCE_MODAL_LOOPS_PERMITTED=1)
+
+    target_link_libraries(webview_driver_hosted_tests PRIVATE
+        juce_webview_driver
+        Catch2::Catch2
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
+        set_target_properties(webview_driver_hosted_tests PROPERTIES JUCE_NEEDS_WEB_BROWSER TRUE)
+        target_link_libraries(webview_driver_hosted_tests PRIVATE juce::pkgconfig_JUCE_BROWSER_LINUX_DEPS)
+    endif()
+
+    add_test(NAME webview_driver_hosted_tests COMMAND webview_driver_hosted_tests)
+    set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 4)
+endif()

@@ -47,7 +47,8 @@ jobs:
           git diff --exit-code -- tools/
           npm run test:types
 
-  # C++ bridge suite against a real loopback server, on all three platforms.
+  # C++ bridge suite against a real loopback server, on all three platforms, and
+  # the hosted WebView fixture (a real WKWebView / WebView2 / WebKitGTK under xvfb).
   # All required: the suite went green on Windows/Linux in CI run 2, so those
   # columns gate the build like macOS does (live-app usage on them is still
   # unverified — see README "Status" — but the suite itself must stay green).
@@ -70,6 +71,14 @@ jobs:
             libxcursor-dev libfreetype6-dev libfontconfig1-dev libgtk-3-dev \
             libwebkit2gtk-4.1-dev pkg-config ninja-build xvfb
 
+      # The hosted WebView fixture links WebView2 statically from the NuGet package.
+      - name: Install WebView2 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Web.WebView2 -OutputDirectory "$env:RUNNER_TEMP\webview2"
+          "WEBVIEW2_DIR=$env:RUNNER_TEMP\webview2" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       # JUCE + Catch2 are FetchContent'd on first configure — cache the sources
       # so re-runs skip the ~200MB JUCE clone.
       - name: Cache FetchContent deps
@@ -79,7 +88,11 @@ jobs:
           key: deps-${{ runner.os }}-${{ hashFiles('tests/CMakeLists.txt') }}
 
       - name: Configure
-        run: cmake -S tests -B build/test -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        run: |
+          extra=()
+          if [ -n "${WEBVIEW2_DIR:-}" ]; then extra+=("-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$WEBVIEW2_DIR"); fi
+          cmake -S tests -B build/test -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
 
       - name: Build
         run: cmake --build build/test --config Release --parallel 4
