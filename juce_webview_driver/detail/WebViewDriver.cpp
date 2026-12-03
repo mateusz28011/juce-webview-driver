@@ -26,6 +26,7 @@
 #if WEBVIEW_DRIVER_ENABLED
 
 #include "CaptureScript.h"
+#include "EvalCompletion.h"
 #include "LayerDebug.h"
 #include "Screenshot.h"
 
@@ -1859,7 +1860,7 @@ void connect (WebViewDriver& bridge, juce::WebBrowserComponent& webView, juce::C
     juce::Component::SafePointer<juce::WebBrowserComponent> wv (&webView);
     juce::Component::SafePointer<juce::Component>           bc (&boundsComponent);
 
-    bridge.setEvalFunction ([wv] (const juce::String& code, WebViewDriver::EvalCallback cb) mutable
+    WebViewDriver::EvalFn evaluate = [wv] (const juce::String& code, WebViewDriver::EvalCallback cb) mutable
     {
         if (auto* w = wv.getComponent())
         {
@@ -1877,7 +1878,13 @@ void connect (WebViewDriver& bridge, juce::WebBrowserComponent& webView, juce::C
         {
             cb (false, juce::var(), "webview gone");
         }
-    });
+    };
+
+   #if JUCE_WINDOWS
+    // WebView2 reports a top-level undefined as null; recover it where the script allows.
+    evaluate = detail::keepUndefined (std::move (evaluate));
+   #endif
+    bridge.setEvalFunction (std::move (evaluate));
 
     bridge.setBoundsFunction ([bc]() mutable -> juce::Rectangle<int>
     {

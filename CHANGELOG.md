@@ -114,9 +114,12 @@ commit comparisons are available from the linked GitHub Releases.
   scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the
   request times out: the host omits `result` from the reply, so
-  `page.evaluate` resolves to `undefined` on macOS and Linux. On Windows,
-  WebView2 serialises a top-level `undefined` as `null`, so `page.evaluate`
-  resolves to `null` there.
+  `page.evaluate` resolves to `undefined`. On Windows, where WebView2
+  serialises a top-level `undefined` as `null`, this holds for a script that is
+  one expression (`void 0`, `void 0;`, `f()`); the script still runs once, as a
+  script of the page, and works under a CSP without `'unsafe-eval'`. A script
+  of several statements or a declaration (`var x = 1; void 0`) still resolves to
+  `null` there.
 
 ## [0.8.1] - 2026-10-13
 
