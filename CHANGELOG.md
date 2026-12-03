@@ -19,6 +19,16 @@ commit comparisons are available from the linked GitHub Releases.
   refuses to post to the message thread (a quit is under way) no longer
   completes its pending evals, or sends an `eval_big` cleanup to the WebView,
   from that thread.
+- `connect({ instance })` with a record that has no token (a host started with
+  `allowUnauthenticatedLoopback`) now authenticates as well, so a port since
+  taken by a bridge that requires a token is reported as port reuse, not as a
+  module older than the client.
+- A pointer action with a `position` outside the element's box no longer
+  scrolls containers or the window on every retry.
+- Undoing a window scroll that did not move a sticky target is instant, also
+  under `html { scroll-behavior: smooth }`.
+- The CLI's `hello` prints the bridge's `instanceId` (or `(not reported)`), as
+  the skill describes.
 
 ## [0.9.0] - 2026-12-03
 
@@ -48,8 +58,9 @@ together. What you may notice:
   scrolled with `nearest` first and `center` only when that is not enough.
 - **`evaluate` of `undefined`.** On macOS and Linux an eval whose value is
   `undefined` used to time out (the host's reply was not JSON); a 0.9 host
-  answers it, to every client, so `page.evaluate` resolves to `undefined`. A
-  0.9 client against a 0.8.x macOS or Linux host still times out. On Windows,
+  answers it, to every client, so `page.evaluate` resolves to `undefined`.
+  Against a 0.8.x macOS or Linux host a 0.9 client rejects such an eval at once
+  with `unparseable bridge line`. On Windows,
   where WebView2 gives `null`, telling `undefined` apart is opt-in: an `eval`
   request asks for it with `keepUndefined: true`, and the 0.9 clients
   (`page.evaluate`, the CLI) always ask. A request without it, as a 0.8.x
@@ -268,7 +279,8 @@ together. What you may notice:
   page, in the order evaluations were sent, and works under a CSP without
   `'unsafe-eval'`. A script of several statements or a
   declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
-  host now runs evals one at a time: a request that asks for `undefined` takes
+  host now runs the evals that ask for `undefined` one at a time (any other
+  request goes to WebView2 at once): a request that asks for `undefined` takes
   one WebView2 `ExecuteScript` call for a plain expression (two when it throws
   or its value serialises to `null`), up to nine for a statement script; any
   other request takes one. A request unanswered for 30 s fails its eval and the

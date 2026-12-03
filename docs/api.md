@@ -190,8 +190,8 @@ top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webv
 On Windows this is opt-in: the client asks for it in each request
 (`keepUndefined`, see [the protocol](protocol.md)), and a request that does not
 ask, as a 0.8.x client sends, keeps `null`. Against a host built with a 0.8.x
-module an `undefined` value times out on macOS and Linux and is `null` on
-Windows. On Windows a single WebView2 request of an eval that asks also fails
+module an `undefined` value is rejected at once on macOS and Linux (`unparseable
+bridge line`: that host's reply is not JSON) and is `null` on Windows. On Windows a single WebView2 request of an eval that asks also fails
 after 30 s whatever `timeoutMs` says (see the known limits below). Values over ~100 KB stall WKWebView: use
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
