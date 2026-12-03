@@ -484,9 +484,11 @@ using ScheduleFn = std::function<void (int ms, std::function<void()> f)>;
     undefined as var::undefined(). Every code path runs the code at most once, and
     evaluations run one at a time in arrival order. A request still unanswered after
     kEvalDeadlineMs fails its evaluation and every one queued behind it (those never
-    ran); a late answer is ignored and later evaluations run as usual. Call it on the
-    message thread. `nonce` makes each request's tags unguessable and `schedule`
-    arms the deadline; tests pass their own. */
+    ran); a late answer is ignored and later evaluations run as usual. Dropping the
+    returned function (connect() run again, the bridge stopped) fails the evaluation
+    in flight and every queued one. Call it on the message thread. `nonce` makes
+    each request's tags unguessable and `schedule` arms the deadline; tests pass
+    their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                                             std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); },
                                             ScheduleFn schedule = [] (int ms, std::function<void()> f)
@@ -502,6 +504,22 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
         juce::Array<int> cuts; // candidate terminators still to try, first first
         int request = 0;       // the request in flight; earlier answers and deadlines are stale
         bool settled = false;  // done has been called
+
+        // Answers once, then lets go of the callback (an eval_big job and the
+        // result it has read so far) and the script: the deadline timer keeps
+        // this object until it fires, up to kEvalDeadlineMs after the answer.
+        void settle (bool ok, juce::var value, juce::String error)
+        {
+            if (settled)
+                return;
+            settled = true;
+            auto callback = std::move (done);
+            done = nullptr;
+            code = {};
+            s    = {};
+            cuts.clear();
+            callback (ok, std::move (value), std::move (error));
+        }
     };
 
     struct Serial
@@ -509,7 +527,19 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
         WebViewDriver::EvalFn run;
         ScheduleFn schedule;
         std::deque<std::shared_ptr<Evaluation>> queue;
+        std::shared_ptr<Evaluation> current; // the evaluation in flight, if any
         bool busy = false;
+
+        // The evaluator was dropped (connect() replaced it, or the bridge
+        // stopped): answers to what it still owes would go nowhere, so answer now.
+        ~Serial()
+        {
+            auto owed = std::move (queue);
+            if (current != nullptr)
+                owed.push_front (std::move (current));
+            for (auto& e : owed)
+                e->settle (false, juce::var(), "not completed: evaluator replaced (connected again, or the bridge stopped)");
+        }
     };
 
     // Callbacks hold the queue weakly: once the evaluator is dropped (the bridge
@@ -527,6 +557,7 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
             q->busy = true;
             auto e = q->queue.front();
             q->queue.pop_front();
+            q->current = e;
 
             if (mayStartExpressionStatement (e->code))
                 tryExpression (q, e, e->code, false);
@@ -534,15 +565,10 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                 runAsWritten (q, e);
         }
 
-        static void settle (const E& e, bool ok, juce::var value, juce::String error)
-        {
-            e->settled = true;
-            e->done (ok, std::move (value), std::move (error));
-        }
-
         static void finish (const Q& q, const E& e, bool ok, juce::var value, juce::String error)
         {
-            settle (e, ok, std::move (value), std::move (error));
+            q->current = nullptr;
+            e->settle (ok, std::move (value), std::move (error));
             q->busy = false;
             next (q);
         }
@@ -552,10 +578,11 @@ inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
         {
             auto behind = std::move (q->queue);
             q->queue.clear();
-            settle (e, false, juce::var(), "WebView2 did not complete the evaluation within "
+            q->current = nullptr;
+            e->settle (false, juce::var(), "WebView2 did not complete the evaluation within "
                                                + juce::String (kEvalDeadlineMs / 1000) + " s");
             for (auto& b : behind)
-                settle (b, false, juce::var(), "not run: an earlier WebView2 evaluation did not complete");
+                b->settle (false, juce::var(), "not run: an earlier WebView2 evaluation did not complete");
             q->busy = false;
             next (q);
         }

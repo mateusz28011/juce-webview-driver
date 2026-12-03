@@ -1129,9 +1129,11 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     //     truncated ok — if a chunk is missing or shorter than that.
     //
     // Each eval completion fires on the message thread, so the whole state machine
-    // runs there. The job holds no reference to its own callbacks: the evaluator
-    // holds the only strong refs (via the pending completion), so a finished — or
-    // abandoned — job is freed rather than leaking its accumulated result.
+    // runs there. The job holds no reference to its own callbacks: only the
+    // evaluator's pending completion does (on Windows also keepUndefined's queue
+    // and deadline timer, which let go of it the moment that evaluation settles),
+    // so a finished job is freed at once rather than holding its accumulated
+    // result, and an abandoned one when its evaluation fails or is dropped.
     struct EvalBigJob : public std::enable_shared_from_this<EvalBigJob>
     {
         EvalBigJob (EvalFn f, std::weak_ptr<Connection> c, juce::var requestId, juce::String k)

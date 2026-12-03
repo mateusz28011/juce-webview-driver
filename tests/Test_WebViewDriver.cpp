@@ -818,6 +818,75 @@ TEST_CASE ("keepUndefined fails a stuck evaluation and the queue behind it at it
     REQUIRE (first.size() == 1);
 }
 
+TEST_CASE ("keepUndefined lets go of a finished evaluation's callback and script before its deadline fires",
+           "[webview_driver][eval_completion]")
+{
+    // The deadline timer outlives the evaluation by up to kEvalDeadlineMs; what
+    // the callback holds (an eval_big job and its accumulated result) and the
+    // script must not live that long.
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    std::vector<std::function<void()>> timers;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String&, WebViewDriver::EvalCallback cb)
+    {
+        waiting.push_back (std::move (cb));
+    },
+    [] { return juce::String ("N"); },
+    [&] (int, std::function<void()> f) { timers.push_back (std::move (f)); });
+
+    auto held = std::make_shared<int> (0);
+    std::weak_ptr<int> watch = held;
+    bool done = false;
+    evaluate ("6 * 7", [&done, held] (bool, juce::var, juce::String) { done = true; });
+    held.reset();
+    REQUIRE (waiting.size() == 1);
+    REQUIRE (timers.size() == 1);
+    REQUIRE_FALSE (watch.expired()); // in flight: the callback is needed
+
+    auto answer = std::move (waiting[0]);
+    waiting.clear();
+    answer (true, juce::var (42), {});
+    answer = nullptr; // the WebView lets go of its completion handler
+    REQUIRE (done);
+    CHECK (watch.expired()); // the deadline timer (still pending) holds nothing of it
+    for (auto& t : timers)
+        t();
+}
+
+TEST_CASE ("keepUndefined answers the evaluations in flight and queued when the evaluator is replaced",
+           "[webview_driver][eval_completion]")
+{
+    // connect() run again replaces the bridge's evaluator; what the old one had
+    // not answered gets an error, not silence until the client's own timeout.
+    std::vector<WebViewDriver::EvalCallback> waiting;
+    std::vector<std::function<void()>> timers;
+    auto evaluate = webview_driver::detail::keepUndefined ([&] (const juce::String&, WebViewDriver::EvalCallback cb)
+    {
+        waiting.push_back (std::move (cb));
+    },
+    [] { return juce::String ("N"); },
+    [&] (int, std::function<void()> f) { timers.push_back (std::move (f)); });
+
+    std::vector<std::pair<bool, juce::String>> results;
+    evaluate ("inFlight()", [&] (bool ok, juce::var, juce::String e) { results.emplace_back (ok, e); });
+    evaluate ("queued()",   [&] (bool ok, juce::var, juce::String e) { results.emplace_back (ok, e); });
+    REQUIRE (waiting.size() == 1);
+    REQUIRE (results.empty());
+
+    evaluate = nullptr; // replaced
+    REQUIRE (results.size() == 2);
+    for (const auto& r : results)
+    {
+        CHECK_FALSE (r.first);
+        CHECK (r.second.contains ("evaluator replaced"));
+    }
+
+    // A late answer and the deadline change nothing.
+    waiting[0] (true, juce::var ("N:u"), {});
+    for (auto& t : timers)
+        t();
+    CHECK (results.size() == 2);
+}
+
 TEST_CASE ("keepUndefined finds the terminator of a large statement script in linear time",
            "[webview_driver][eval_completion]")
 {
