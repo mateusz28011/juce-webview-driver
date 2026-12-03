@@ -135,6 +135,8 @@ test('the example rejects a malformed LIVE_WAIT_MS instead of waiting forever', 
  *  not leave it running past the test). */
 const reap = (pid) => { if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch {} };
 const readPid = (file) => { try { return Number(fs.readFileSync(file, 'utf8')) || 0; } catch { return 0; } };
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const waitFor = async (ok, ms) => { const until = Date.now() + ms; while (!ok() && Date.now() < until) await new Promise((r) => setTimeout(r, 25)); return ok(); };
 
 test('--timeout stops a hanging live file and leaves no worker behind', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
@@ -166,16 +168,22 @@ test('hangs', async () => {
 });
 
 // Every platform: the runner owns its workers' process tree and needs no
-// process listing to stop it. A `ps` that hangs comes first on PATH. Only the
-// SIGKILL escalation is POSIX: on Windows the first kill cannot be ignored.
-test('--timeout stops a worker that ignores SIGTERM, without relying on ps', () => {
+// process listing to stop it. A `ps` that hangs comes first on PATH; it records
+// the pid of the helper it hangs in (sleep, or a node process on Windows), so a
+// regression that calls it leaks nothing past this test. Only the SIGKILL
+// escalation is POSIX: on Windows the first kill cannot be ignored.
+test('--timeout stops a worker that ignores SIGTERM, without relying on ps', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-files-'));
-  const pidFile = path.join(dir, 'worker.pid');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wvd-live-'));
+  const pidFile = path.join(dir, 'worker.pid'), helperFile = path.join(dir, 'helper.pid');
+  let proc = null, watchdog = null;
   try {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nsleep 600\n', { mode: 0o755 });
-    fs.writeFileSync(path.join(bin, 'ps.cmd'), '@ping -n 600 127.0.0.1 >nul\r\n');
+    fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\necho $$ > '${helperFile}'\nexec sleep 600\n`, { mode: 0o755 });
+    const helper = path.join(dir, 'ps-helper.mjs');
+    fs.writeFileSync(helper, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(helperFile)}, String(process.pid)); setInterval(() => {}, 1000);\n`);
+    fs.writeFileSync(path.join(bin, 'ps.cmd'), `@"${process.execPath}" "${helper}"\r\n`);
     const stubborn = path.join(dir, 'stubborn.test.mjs');
     fs.writeFileSync(stubborn, `import { test } from 'node:test';
 import fs from 'node:fs';
@@ -187,21 +195,31 @@ test('ignores SIGTERM', async () => {
 });
 `);
     const t0 = Date.now();
-    const r = runLive([stubborn, '--timeout', '1500'], { LIVE_KILL_GRACE_MS: '500', PATH: bin + path.delimiter + process.env.PATH });
+    proc = spawn(process.execPath, [runner, stubborn, '--timeout', '1500'],
+      { env: liveEnv(home, { LIVE_KILL_GRACE_MS: '500', PATH: bin + path.delimiter + process.env.PATH }) });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { out += d; });
+    // Independent of the runner under test: after 30 s it, the worker and the
+    // helper are killed whatever the runner did.
+    watchdog = setTimeout(() => { for (const pid of [proc.pid, readPid(pidFile), readPid(helperFile)]) reap(pid); }, 30000);
+    const code = await new Promise((r) => proc.on('close', r));
     const pid = readPid(pidFile);
-    assert.ok(pid > 0, r.out);
-    assert.equal(r.code, 1, r.out);
+    assert.ok(pid > 0, out);
+    assert.equal(code, 1, out);
     assert.ok(Date.now() - t0 < 30000, `the runner stopped on its own (${Date.now() - t0} ms)`);
-    if (process.platform !== 'win32') assert.match(r.out, /SIGKILL/, 'the escalation is reported');
+    if (process.platform !== 'win32') assert.match(out, /SIGKILL/, 'the escalation is reported');
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the worker that ignored SIGTERM is gone');
+    assert.equal(readPid(helperFile), 0, 'the runner never ran ps');
   } finally {
-    reap(readPid(pidFile));
+    clearTimeout(watchdog);
+    const left = [proc && proc.exitCode === null && proc.signalCode === null ? proc.pid : 0, readPid(pidFile), readPid(helperFile)].filter((pid) => pid > 0);
+    for (const pid of left) reap(pid);
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+    assert.ok(await waitFor(() => !left.some(alive), 5000), `the worker and the ps helper are gone (pids ${left})`);
   }
 });
-
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-const waitFor = async (ok, ms) => { const until = Date.now() + ms; while (!ok() && Date.now() < until) await new Promise((r) => setTimeout(r, 25)); return ok(); };
 
 // POSIX: the workers live in the inner runner's process group, which outlives
 // it. Windows has no such group: once the inner runner is gone, taskkill /T can
