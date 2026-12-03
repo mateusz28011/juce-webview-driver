@@ -289,19 +289,13 @@ export const PAGE_HELPERS: string = `(() => {
     var l = pr.left + (p.clientLeft || 0) * sx, t = pr.top + (p.clientTop || 0) * sy;
     return { l: l, t: t, r: l + p.clientWidth * sx, b: t + p.clientHeight * sy };
   };
-  // The part of el's box a user can see: its rect clipped by the viewport and by
-  // the scrollport of every overflow container that clips it (a nested scroll
-  // container hides rows outside it even when they lie inside the viewport). An
-  // ancestor clips el only if it contains el's containing block: walking up the
-  // flat tree, a position:fixed box skips ancestors until one that establishes a
-  // containing block for it (transform, filter, contain, ...), an absolute box
-  // until a positioned one or such an ancestor.
-  var visibleRect = W.visibleRect = function (el) {
-    var de = document.documentElement;
-    var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
-    var r = el.getBoundingClientRect();
-    var v = { l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height };
-    if (vw && vh) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vw); v.b = Math.min(v.b, vh); }
+  // The overflow ancestors that clip el, innermost first, and on which axes.
+  // An ancestor clips el only if it contains el's containing block: walking up
+  // the flat tree, a position:fixed box skips ancestors until one that
+  // establishes a containing block for it (transform, filter, contain, ...), an
+  // absolute box until a positioned one or such an ancestor.
+  var clippers = function (el) {
+    var de = document.documentElement, out = [];
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
     // The root element's overflow always applies to the viewport (clipped above).
@@ -319,15 +313,54 @@ export const PAGE_HELPERS: string = `(() => {
       else if (mode === 'fixed' && fixedContainer(cs)) mode = 'flow';
       if (mode !== 'flow') continue;
       var clipX = !!cs.overflowX && cs.overflowX !== 'visible', clipY = !!cs.overflowY && cs.overflowY !== 'visible';
-      if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') {
-        var sp = scrollport(p);
-        if (clipX) { v.l = Math.max(v.l, sp.l); v.r = Math.min(v.r, sp.r); }
-        if (clipY) { v.t = Math.max(v.t, sp.t); v.b = Math.min(v.b, sp.b); }
-      }
+      if ((clipX || clipY) && cs.display !== 'inline' && cs.display !== 'contents') out.push({ p: p, x: clipX, y: clipY });
       if (cs.position === 'absolute') mode = 'abs';
       else if (cs.position === 'fixed') mode = 'fixed';
     }
+    return out;
+  };
+  var viewportSize = function () {
+    var de = document.documentElement;
+    return { w: window.innerWidth || (de && de.clientWidth) || 0, h: window.innerHeight || (de && de.clientHeight) || 0 };
+  };
+  // The part of el's box a user can see: its rect clipped by the viewport and by
+  // the scrollport of every overflow container that clips it (a nested scroll
+  // container hides rows outside it even when they lie inside the viewport).
+  var visibleRect = W.visibleRect = function (el) {
+    var vp = viewportSize();
+    var r = el.getBoundingClientRect();
+    var v = { l: r.left, t: r.top, r: r.left + r.width, b: r.top + r.height };
+    if (vp.w && vp.h) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vp.w); v.b = Math.min(v.b, vp.h); }
+    var cl = clippers(el);
+    for (var i = 0; i < cl.length; i++) {
+      var sp = scrollport(cl[i].p);
+      if (cl[i].x) { v.l = Math.max(v.l, sp.l); v.r = Math.min(v.r, sp.r); }
+      if (cl[i].y) { v.t = Math.max(v.t, sp.t); v.b = Math.min(v.b, sp.b); }
+    }
     return v;
+  };
+  // Scroll so the point pos of el is visible: each clipping container, innermost
+  // first, centres the point in its scrollport on the axes where it is outside,
+  // then the viewport does the same. Instant, so a scroll-behavior:smooth
+  // container has arrived before the re-check.
+  var scrollBy = function (target, dx, dy) {
+    if (!dx && !dy) return;
+    if (typeof target.scrollBy === 'function') target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    else { target.scrollLeft += dx; target.scrollTop += dy; }
+  };
+  var revealPoint = function (el, pos) {
+    var at = function () { var r = el.getBoundingClientRect(); return { x: r.left + pos.x, y: r.top + pos.y }; };
+    var cl = clippers(el);
+    for (var i = 0; i < cl.length; i++) {
+      var p = cl[i].p, sp = scrollport(p), pt = at(), pr = p.getBoundingClientRect();
+      var sx = p.offsetWidth ? pr.width / p.offsetWidth : 1, sy = p.offsetHeight ? pr.height / p.offsetHeight : 1;
+      var dx = cl[i].x && (pt.x < sp.l || pt.x >= sp.r) ? (pt.x - (sp.l + sp.r) / 2) / (sx || 1) : 0;
+      var dy = cl[i].y && (pt.y < sp.t || pt.y >= sp.b) ? (pt.y - (sp.t + sp.b) / 2) / (sy || 1) : 0;
+      scrollBy(p, dx, dy);
+    }
+    var vp = viewportSize(), q = at();
+    if (vp.w && vp.h)
+      scrollBy(window, q.x < 0 || q.x >= vp.w ? q.x - vp.w / 2 : 0, q.y < 0 || q.y >= vp.h ? q.y - vp.h / 2 : 0);
   };
   // Hit-test several points across the VISIBLE part of the element box, not just
   // the exact centre. In dense layouts (compact columns, a Radix indicator span, a
@@ -382,8 +415,9 @@ export const PAGE_HELPERS: string = `(() => {
       var de = document.documentElement;
       var vw = window.innerWidth || (de && de.clientWidth) || 0, vh = window.innerHeight || (de && de.clientHeight) || 0;
       if (!vw || !vh || typeof el.scrollIntoView !== 'function') return false;
-      // With pos, only that point has to be visible: scrolling a partly clipped
-      // element whose point is already in view would move the point away.
+      // With pos, only that point has to be visible, and it is that point that
+      // is scrolled into view: revealing the whole element can leave the point
+      // clipped (a row wider than its scrollport) or move it away.
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
         if (pos) {
@@ -393,6 +427,7 @@ export const PAGE_HELPERS: string = `(() => {
         return v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5;
       };
       if (!clipped()) return false;
+      if (pos) { revealPoint(el, pos); return true; }
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       if (!clipped() && hitAt(el, pos)) return true;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });

@@ -518,8 +518,7 @@ test('revealAt with a position leaves a partly clipped element alone when that p
   assert.equal(W.revealAt(s.row, { x: 20, y: 5 }), false);
   assert.equal(s.calls.length, 0, 'no scroll for a visible point');
   assert.equal(W.stateAt(s.row, { x: 20, y: 5 }).hit, true);
-  assert.equal(W.revealAt(s.row, { x: 300, y: 5 }), true, 'a clipped point is still revealed');
-  assert.equal(s.calls.length > 0, true);
+  assert.equal(W.revealAt(s.row, { x: 300, y: 5 }), true, 'a clipped point is still revealed (by scrolling to it, see below)');
 });
 
 test('leased async slots and transfer buffers expire on their own; polled ones survive', async () => {
@@ -547,4 +546,32 @@ test('leased async slots and transfer buffers expire on their own; polled ones s
   W.bigInit('legacy', 'q');
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(W.bigAt('legacy', 0, 1), 'q');
+});
+
+test('revealAt with a position scrolls that point into view, not the whole element', () => {
+  // A 400 px row in a 200 px horizontal scrollport. x:380 is clipped; scrolling
+  // the row "into view" (nearest or centre) cannot show it, scrolling to the point can.
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const rowRect = { x: 0, y: 40, w: 400, h: 20 };
+  const scroller = el({ rect: box, style: { overflowX: 'auto', overflowY: 'hidden' },
+    clientWidth: 200, clientHeight: 100, offsetWidth: 200, offsetHeight: 100, clientLeft: 0, clientTop: 0 });
+  let left = 0;
+  Object.defineProperty(scroller, 'scrollLeft', { get: () => left, set: (v) => { left = Math.max(0, Math.min(200, v)); rowRect.x = -left; } });
+  Object.defineProperty(scroller, 'scrollTop', { get: () => 0, set: () => {} });
+  const intoView = [];
+  const row = el({ tag: 'DIV', rect: rowRect, parentNode: scroller,
+    // the browser's own element reveal: aligns the row's start (nearest) or centre
+    scrollIntoView: (o) => { intoView.push(o); scroller.scrollLeft = o.inline === 'center' ? 100 : 0; } });
+  scroller.parentNode = body;
+  scroller.contains = (o) => o === scroller || o === row;
+  const inside = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+  const W = installHelpers({ viewport: { w: 800, h: 600 },
+    elementFromPoint: (x, y) => (inside(box, x, y) ? (inside(rowRect, x, y) ? row : scroller) : body) });
+  assert.equal(W.stateAt(row, { x: 380, y: 5 }).hit, false, 'clipped before');
+  assert.equal(W.revealAt(row, { x: 380, y: 5 }), true);
+  const hit = W.hitAt(row, { x: 380, y: 5 });
+  assert.ok(hit, `the point is visible and hittable after the reveal (scrollLeft ${left})`);
+  assert.equal(hit.x, rowRect.x + 380);
+  assert.deepEqual(intoView, [], 'the element itself was not scrolled into view');
 });
