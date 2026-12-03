@@ -5,19 +5,24 @@
     Drives a real juce::WebBrowserComponent (WKWebView on macOS, WebView2 on
     Windows, WebKitGTK on Linux) with the driver attached the way a host attaches
     it (withCapture + connect), over the real loopback protocol. The pages come
-    from the component's resource provider; the tests wait for its
-    pageFinishedLoading callback.
+    from the component's resource provider. A page counts as ready once the
+    component's pageFinishedLoading callback has fired and the page's own script
+    has sent a native `fixtureReady` event; the message loop is pumped until those
+    callbacks arrive, with a watchdog that reports which one never came.
 
     The window is click-through, takes no keyboard focus, has no taskbar entry and
-    sits beyond every display; it is never brought to the front or activated, so a
-    run on a developer machine shows nothing and steals no focus. A run whose
-    window lands on a display fails before loading anything.
+    sits beyond every display. Its placement is checked on the hidden peer before
+    it is shown, it is never brought to the front, and every case asserts through
+    JUCE that no fixture component ever held the keyboard focus.
 
     The `[webview2_serialisation]` cases run keepUndefined over an evaluator that
     reports undefined, a throw and a SyntaxError as null, the way WebView2's
     ExecuteScript does. On Windows that is the driver's own evaluator; elsewhere
     the test builds one from the WebView's, so each engine's parser checks the
     same scripts.
+
+    With WVD_HOSTED_REQUIRED (the CI configuration) a missing display or WebView2
+    runtime fails a case; otherwise it is skipped with the reason.
   ==============================================================================
 */
 
@@ -34,6 +39,18 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+
+#if JUCE_LINUX || JUCE_BSD
+ #include <csignal>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+#endif
+
+#ifndef WVD_HOSTED_REQUIRED
+ #define WVD_HOSTED_REQUIRED 0
+#endif
 
 using webview_driver::WebViewDriver;
 
@@ -41,7 +58,21 @@ namespace
 {
 using Files = std::map<juce::String, juce::String>; // resource path -> content
 
-void pump (int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); }
+constexpr int watchdogMs = 30000;
+
+/** Pumps the message loop until `done` holds (set by a callback) or the watchdog fires. */
+template <typename Condition>
+bool pumpUntil (Condition done, int timeoutMs = watchdogMs)
+{
+    const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
+    while (! done())
+    {
+        if (juce::Time::getMillisecondCounter() >= deadline)
+            return false;
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+    }
+    return true;
+}
 
 class FixtureBrowser : public juce::WebBrowserComponent
 {
@@ -69,47 +100,101 @@ WebViewDriver::EvalFn webView2StyleEvaluator (juce::WebBrowserComponent& browser
     };
 }
 
+#if JUCE_LINUX || JUCE_BSD
+// Every live process below `root`, read from /proc.
+std::set<pid_t> descendantsOf (pid_t root)
+{
+    std::multimap<pid_t, pid_t> children;
+    for (const auto& entry : juce::RangedDirectoryIterator (juce::File ("/proc"), false, "*", juce::File::findDirectories))
+    {
+        const auto pid = entry.getFile().getFileName().getIntValue();
+        if (pid <= 0) continue;
+        const auto stat = entry.getFile().getChildFile ("stat").loadFileAsString();
+        const auto afterName = stat.fromLastOccurrenceOf (")", false, false).trim(); // "S ppid ..."
+        const auto fields = juce::StringArray::fromTokens (afterName, " ", "");
+        if (fields.size() > 1)
+            children.emplace ((pid_t) fields[1].getIntValue(), (pid_t) pid);
+    }
+
+    std::set<pid_t> out;
+    std::vector<pid_t> todo { root };
+    while (! todo.empty())
+    {
+        const auto p = todo.back();
+        todo.pop_back();
+        auto [b, e] = children.equal_range (p);
+        for (auto it = b; it != e; ++it)
+            if (out.insert (it->second).second)
+                todo.push_back (it->second);
+    }
+    return out;
+}
+
+bool processExists (pid_t pid)
+{
+    const auto stat = juce::File ("/proc/" + juce::String (pid) + "/stat").loadFileAsString();
+    return stat.isNotEmpty();
+}
+
+// WebBrowserComponent's WebKitGTK child, if this process has one.
+pid_t webKitChild()
+{
+    for (auto pid : descendantsOf (getpid()))
+        if (juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().contains ("--juce-gtkwebkitfork-child"))
+            return pid;
+    return 0;
+}
+#endif
+
 enum class Evaluator { asConnected, webView2Style };
 
-class HostedPage
+class HostedPage : private juce::FocusChangeListener
 {
 public:
     HostedPage (Files filesIn, Evaluator evaluator)
         : files (std::move (filesIn)),
           bridge (std::make_shared<WebViewDriver>()),
-          browser (webview_driver::withCapture (options(), bridge))
+          browser (std::make_unique<FixtureBrowser> (webview_driver::withCapture (options(), bridge)))
     {
-        holder.addAndMakeVisible (browser);
+        juce::Desktop::getInstance().addFocusChangeListener (this);
+
+        holder.addAndMakeVisible (*browser);
         holder.setSize (480, 320);
-        browser.setBounds (holder.getLocalBounds());
+        browser->setBounds (holder.getLocalBounds());
         holder.setWantsKeyboardFocus (false);
-        browser.setWantsKeyboardFocus (false);
+        browser->setWantsKeyboardFocus (false);
 
         const auto& displays = juce::Desktop::getInstance().getDisplays();
         if (displays.displays.isEmpty())
-            return;
-
-        const auto screens = displays.getTotalBounds (false);
-        holder.setTopLeftPosition (screens.getRight() + 2000, screens.getBottom() + 2000);
-        holder.addToDesktop (juce::ComponentPeer::windowIsTemporary
-                             | juce::ComponentPeer::windowIgnoresKeyPresses
-                             | juce::ComponentPeer::windowIgnoresMouseClicks);
-        holder.setVisible (true);
-
-        if (auto* peer = holder.getPeer(); peer == nullptr || displays.getRectangleList (false).intersectsRectangle (peer->getBounds()))
         {
-            holder.setVisible (false);
-            placementProblem = "the fixture window landed on a display";
+            setupProblem = "no display to host a WebView (Linux: run under xvfb-run)";
             return;
         }
 
-        webview_driver::connect (*bridge, browser, holder);
+        const auto screens = displays.getTotalBounds (false);
+        holder.setTopLeftPosition (screens.getRight() + 2000, screens.getBottom() + 2000);
+
+        // Create the native window hidden and check where it is before showing it.
+        holder.setVisible (false);
+        holder.addToDesktop (juce::ComponentPeer::windowIsTemporary
+                             | juce::ComponentPeer::windowIgnoresKeyPresses
+                             | juce::ComponentPeer::windowIgnoresMouseClicks);
+
+        auto* peer = holder.getPeer();
+        if (peer == nullptr || displays.getRectangleList (false).intersectsRectangle (peer->getBounds()))
+        {
+            setupProblem = "the fixture window would land on a display";
+            return;
+        }
+        holder.setVisible (true);
+
+        webview_driver::connect (*bridge, *browser, holder);
         if (evaluator == Evaluator::webView2Style)
         {
            #if JUCE_WINDOWS
             // connect() already wraps WebView2's own evaluator.
            #else
-            bridge->setEvalFunction (webview_driver::detail::keepUndefined (webView2StyleEvaluator (browser)));
+            bridge->setEvalFunction (webview_driver::detail::keepUndefined (webView2StyleEvaluator (*browser)));
            #endif
         }
 
@@ -117,27 +202,32 @@ public:
                         .getChildFile ("wvd_hosted_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)) + ".json");
         port = bridge->start (19400 + juce::Random::getSystemRandom().nextInt (400), discovery);
 
-        browser.goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
+        browser->goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
     }
 
-    ~HostedPage()
+    ~HostedPage() override
     {
         bridge->stop();
+        browser.reset();
         holder.removeFromDesktop();
+        juce::Desktop::getInstance().removeFocusChangeListener (this);
         discovery.deleteFile();
+
+       #if JUCE_LINUX || JUCE_BSD
+        // Reap whatever the WebKitGTK child left behind (JUCE reaps the child itself).
+        for (int status = 0; waitpid (-1, &status, WNOHANG) > 0;) {}
+       #endif
     }
 
-    /** Empty when the page is loaded and the client is authenticated; else why not. */
+    /** Empty when the page is ready and the client is authenticated; else why not. */
     juce::String open()
     {
-        if (placementProblem.isNotEmpty()) return placementProblem;
-        if (port == 0)                     return "the bridge did not start";
+        if (setupProblem.isNotEmpty()) return setupProblem;
+        if (port == 0)                 return "the bridge did not start";
 
-        const auto deadline = juce::Time::getMillisecondCounter() + 30000;
-        while (browser.loads == 0 && juce::Time::getMillisecondCounter() < deadline)
-            pump (20);
-        if (browser.loads == 0)
-            return "the page did not finish loading within 30 s";
+        if (! pumpUntil ([this] { return browser->loads > 0 && pageReady; }))
+            return browser->loads == 0 ? "pageFinishedLoading never fired"
+                                       : "the page's script never sent fixtureReady";
 
         if (! socket.connect ("127.0.0.1", port, 2000))
             return "could not connect to the bridge";
@@ -147,17 +237,21 @@ public:
         if (! (bool) auth.getProperty ("ok", false))
             return "auth failed: " + juce::JSON::toString (auth, true);
 
-        // pageFinishedLoading can precede the document's own scripts on some backends.
-        while (juce::Time::getMillisecondCounter() < deadline)
-        {
-            if (eval ("document.readyState === 'complete' && window.fixtureReady === true").getProperty ("result", {}) == juce::var (true))
-                return {};
-            pump (20);
-        }
-        return "the page's script did not run";
+       #if JUCE_WINDOWS
+        if (! describe ("navigator.userAgent").contains ("Edg/"))
+            return "WebView2 runtime unavailable: JUCE fell back to another backend";
+       #endif
+        return {};
     }
 
-    juce::var request (const juce::String& op, std::initializer_list<std::pair<juce::String, juce::var>> fields, int timeoutMs = 20000)
+    /** True if any fixture component held the keyboard focus at any point. */
+    bool tookFocus() const
+    {
+        auto* peer = holder.getPeer();
+        return focusTaken || holder.hasKeyboardFocus (true) || (peer != nullptr && peer->isFocused());
+    }
+
+    int send (const juce::String& op, std::initializer_list<std::pair<juce::String, juce::var>> fields)
     {
         juce::DynamicObject::Ptr msg (new juce::DynamicObject());
         const int id = ++lastId;
@@ -167,40 +261,52 @@ public:
             msg->setProperty (k, v);
 
         const auto line = juce::JSON::toString (juce::var (msg.get()), true) + "\n";
-        if (socket.write (line.toRawUTF8(), (int) line.getNumBytesAsUTF8()) < 0)
-            return {};
+        socket.write (line.toRawUTF8(), (int) line.getNumBytesAsUTF8());
+        return id;
+    }
 
+    /** The first frame matching `wanted` (replies are kept for later waits). */
+    template <typename Predicate>
+    juce::var waitForFrame (Predicate wanted, int timeoutMs = watchdogMs)
+    {
         const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
-        while (juce::Time::getMillisecondCounter() < deadline)
+        for (;;)
         {
-            for (int nl; (nl = pending.indexOfChar ('\n')) >= 0;)
-            {
-                const auto frame = pending.substring (0, nl);
-                pending = pending.substring (nl + 1);
-                const auto parsed = juce::JSON::parse (frame);
-                if ((int) parsed.getProperty ("id", -1) == id)
-                    return parsed;
-                received.add (frame); // sink frames and anything else
-            }
+            for (auto it = frames.begin(); it != frames.end(); ++it)
+                if (wanted (*it))
+                {
+                    auto f = *it;
+                    frames.erase (it);
+                    return f;
+                }
 
-            pump (2);
-            if (socket.waitUntilReady (true, 2) > 0)
+            if (juce::Time::getMillisecondCounter() >= deadline)
+                return {};
+
+            // Socket bytes or a marshalled eval completion, whichever comes first.
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (1);
+            if (socket.waitUntilReady (true, 1) > 0)
             {
                 char buf[16384];
                 const int n = socket.read (buf, sizeof (buf), false);
                 if (n <= 0) return {};
                 pending += juce::String::fromUTF8 (buf, n);
+                for (int nl; (nl = pending.indexOfChar ('\n')) >= 0; pending = pending.substring (nl + 1))
+                    frames.push_back (juce::JSON::parse (pending.substring (0, nl)));
             }
         }
-        return {};
     }
 
-    juce::var eval (const juce::String& code) { return request ("eval", { { "code", code } }); }
+    juce::var reply (int id) { return waitForFrame ([id] (const juce::var& f) { return (int) f.getProperty ("id", -1) == id; }); }
+
+    juce::var request (const juce::String& op, std::initializer_list<std::pair<juce::String, juce::var>> fields)
+    {
+        return reply (send (op, fields));
+    }
 
     /** "undefined", the result as compact JSON, or "error: <message>". */
-    juce::String describe (const juce::String& code)
+    static juce::String describeReply (const juce::var& r)
     {
-        const auto r = eval (code);
         if (! r.isObject())                  return "no reply";
         if (! (bool) r.getProperty ("ok", false))
             return "error: " + r.getProperty ("error", {}).getProperty ("message", {}).toString();
@@ -212,14 +318,21 @@ public:
         return juce::JSON::toString (result, true);
     }
 
-    juce::StringArray received;
+    juce::String describe (const juce::String& code) { return describeReply (request ("eval", { { "code", code } })); }
 
 private:
+    void globalFocusChanged (juce::Component* focused) override
+    {
+        if (focused != nullptr && (focused == &holder || holder.isParentOf (focused)))
+            focusTaken = true;
+    }
+
     juce::WebBrowserComponent::Options options()
     {
         auto o = juce::WebBrowserComponent::Options{}
                      .withNativeIntegrationEnabled()
                      .withKeepPageLoadedWhenBrowserIsHidden()
+                     .withEventListener ("fixtureReady", [this] (juce::var) { pageReady = true; })
                      .withResourceProvider ([this] (const juce::String& path) -> std::optional<juce::WebBrowserComponent::Resource>
                      {
                          const auto key = path == "/" ? juce::String ("/index.html") : path;
@@ -241,22 +354,25 @@ private:
     juce::Component holder;
     Files files;
     std::shared_ptr<WebViewDriver> bridge;
-    FixtureBrowser browser;
+    std::unique_ptr<FixtureBrowser> browser;
     juce::File discovery;
     juce::StreamingSocket socket;
-    juce::String pending, placementProblem;
+    juce::String pending, setupProblem;
+    std::vector<juce::var> frames;
     int port = 0, lastId = 0;
+    bool pageReady = false, focusTaken = false;
 };
 
 // Globals named like anything a wrapper might use, plus a side-effect counter.
+// The page reports itself ready through JUCE's native event channel.
 const juce::String pageGlobals = "var v = 10, json = 'page json', calls = 0, nonce = 'page nonce', probe = 'page probe';\n"
-                                 "window.fixtureReady = true;\n";
+                                 "window.__JUCE__.backend.emitEvent('fixtureReady', {});\n";
 
 Files plainPage()
 {
-    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd fixture</title>"
-                              "<script>" + pageGlobals + "</script></head>"
-                              "<body><button id=\"b\" onclick=\"this.dataset.clicked = 'yes'\">b</button></body></html>" } };
+    return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\"><title>wvd fixture</title></head>"
+                              "<body><button id=\"b\" onclick=\"this.dataset.clicked = 'yes'\">b</button>"
+                              "<script>" + pageGlobals + "</script></body></html>" } };
 }
 
 // script-src 'self' without 'unsafe-eval' (and without 'unsafe-inline'): the
@@ -265,31 +381,25 @@ Files cspPage()
 {
     return { { "/index.html", "<!doctype html><html><head><meta charset=\"utf-8\">"
                               "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'\">"
-                              "<title>wvd csp fixture</title><script>window.inlineRan = true;</script>"
-                              "<script src=\"page.js\"></script></head><body></body></html>" },
+                              "<title>wvd csp fixture</title><script>window.inlineRan = true;</script></head>"
+                              "<body><script src=\"page.js\"></script></body></html>" },
              { "/page.js", "try { eval('1'); window.pageEval = 'allowed'; } catch (e) { window.pageEval = 'blocked'; }\n" + pageGlobals } };
 }
 
-#define OPEN_OR_SKIP(page)                                                     \
-    if (juce::Desktop::getInstance().getDisplays().displays.isEmpty())        \
-        SKIP ("no display to host a WebView (Linux: run under xvfb-run)");    \
-    {                                                                          \
-        const auto problem = (page).open();                                    \
-        INFO (problem);                                                        \
-        REQUIRE (problem.isEmpty());                                           \
-    }                                                                          \
-    if (! webViewIsReal (page))                                                \
-        SKIP ("WebView2 runtime unavailable: JUCE fell back to another backend");
+#if WVD_HOSTED_REQUIRED
+ #define WVD_UNAVAILABLE(reason) FAIL (reason)
+#else
+ #define WVD_UNAVAILABLE(reason) SKIP (reason)
+#endif
 
-bool webViewIsReal (HostedPage& page)
-{
-   #if JUCE_WINDOWS
-    return page.describe ("navigator.userAgent").contains ("Edg/");
-   #else
-    juce::ignoreUnused (page);
-    return true;
-   #endif
-}
+#define OPEN_PAGE(page)                                                                         \
+    {                                                                                           \
+        const auto problem = (page).open();                                                     \
+        if (problem.startsWith ("no display") || problem.startsWith ("WebView2 runtime"))       \
+            WVD_UNAVAILABLE (problem.toStdString());                                            \
+        INFO (problem);                                                                         \
+        REQUIRE (problem.isEmpty());                                                            \
+    }
 } // namespace
 
 //==============================================================================
@@ -297,7 +407,7 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
            "[hosted]")
 {
     HostedPage page (plainPage(), Evaluator::asConnected);
-    OPEN_OR_SKIP (page)
+    OPEN_PAGE (page)
 
     CHECK (page.describe ("void 0") == "undefined");
     CHECK (page.describe ("null") == "null");
@@ -324,18 +434,27 @@ TEST_CASE ("A hosted WebView answers eval, bounds, eval_big and sink through the
 
     // The capture script injected by withCapture streams the page's console.
     CHECK (page.describe ("console.log('wvd sink probe'), 1") == "1");
-    page.describe ("1"); // a round trip, so the sink frame has arrived
-    CHECK (page.received.joinIntoString ("\n").contains ("wvd sink probe"));
+    const auto sink = page.waitForFrame ([] (const juce::var& f)
+    {
+        return f.getProperty ("op", {}).toString() == "sink"
+            && juce::JSON::toString (f.getProperty ("event", {}), true).contains ("wvd sink probe");
+    });
+    CHECK (sink.isObject());
+
+    CHECK_FALSE (page.tookFocus());
 }
 
 TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each script once",
            "[hosted][webview2_serialisation]")
 {
     HostedPage page (plainPage(), Evaluator::webView2Style);
-    OPEN_OR_SKIP (page)
+    OPEN_PAGE (page)
 
     CHECK (page.describe ("void 0") == "undefined");
     CHECK (page.describe ("void 0;") == "undefined");
+    CHECK (page.describe ("void 0; // a comment") == "undefined");
+    CHECK (page.describe ("void 0 /* a */ ; /* b; */ // c;\n") == "undefined");
+    CHECK (page.describe ("true ? void 0 : () => {}") == "undefined");
     CHECK (page.describe ("(() => {})()") == "undefined");
     CHECK (page.describe ("null") == "null");
     CHECK (page.describe ("null;  ") == "null");
@@ -359,12 +478,16 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     CHECK (page.describe ("calls") == "5");
     page.describe ("++calls, NaN");                             // a value that serialises to null
     CHECK (page.describe ("calls") == "6");
+    CHECK (page.describe ("calls += 1, void 0; // a comment") == "undefined");
+    CHECK (page.describe ("calls") == "7");
+    CHECK (page.describe ("(calls += 1) ? void 0 : () => {}") == "undefined");
+    CHECK (page.describe ("calls") == "8");
 
     // An envelope-style replay trap: objects that serialise to null.
     CHECK (page.describe ("Object.prototype.toJSON = function () { return null; }, 0") == "0");
     page.describe ("++calls, {}");
     CHECK (page.describe ("delete Object.prototype.toJSON") == "true");
-    CHECK (page.describe ("calls") == "7");
+    CHECK (page.describe ("calls") == "9");
 
     // Declarations stay declarations of the page (a statement script runs as written).
     CHECK (page.describe ("var declaredVar = 1; void 0") == "null");
@@ -381,9 +504,30 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
     // A block is a block, not an object literal; ASI keeps statements apart.
     CHECK (page.describe ("{} + 1") == "1");
     CHECK (page.describe ("{ label: 3 }") == "3");
+    CHECK (page.describe ("/* lead */ { label: 4 }") == "4");
     CHECK (page.describe ("declaredVar = 2\ndeclaredVar + 1") == "3");
+    CHECK (page.describe ("declaredVar = 5; if (1) declaredVar") == "5");
     CHECK (page.describe ("// a leading comment\nvoid 0") == "undefined");
     CHECK (page.describe ("void 0 // a trailing comment;") == "undefined");
+
+    CHECK_FALSE (page.tookFocus());
+}
+
+TEST_CASE ("A hosted WebView runs pipelined evals in the order they were sent",
+           "[hosted][webview2_serialisation]")
+{
+    HostedPage page (plainPage(), Evaluator::webView2Style);
+    OPEN_PAGE (page)
+
+    // The first is a statement script, whose fallback takes several requests; the
+    // second must still run after it.
+    const int first  = page.send ("eval", { { "code", "v = 1; void 0" } });
+    const int second = page.send ("eval", { { "code", "v = 2" } });
+    CHECK (HostedPage::describeReply (page.reply (first)) == "null");
+    CHECK (HostedPage::describeReply (page.reply (second)) == "2");
+    CHECK (page.describe ("v") == "2");
+
+    CHECK_FALSE (page.tookFocus());
 }
 
 TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and keeps undefined apart",
@@ -392,7 +536,7 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
     for (auto evaluator : { Evaluator::asConnected, Evaluator::webView2Style })
     {
         HostedPage page (cspPage(), evaluator);
-        OPEN_OR_SKIP (page)
+        OPEN_PAGE (page)
 
         // The policy is in force: the page's own script may not eval, and an inline
         // script does not run. (Code run by the host itself is not bound by it.)
@@ -400,18 +544,59 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
         CHECK (page.describe ("typeof inlineRan") == "\"undefined\"");
 
         CHECK (page.describe ("void 0") == "undefined");
+        CHECK (page.describe ("void 0; // a comment") == "undefined");
         CHECK (page.describe ("null") == "null");
         CHECK (page.describe ("v + 1") == "11");
         CHECK (page.describe ("++calls") == "1");
         CHECK (page.describe ("calls") == "1");
-               #if JUCE_WINDOWS
+       #if JUCE_WINDOWS
         const bool collapsesStatements = true; // connect() wraps WebView2's evaluator
        #else
         const bool collapsesStatements = evaluator == Evaluator::webView2Style;
        #endif
         CHECK (page.describe ("var fromStatement = 2; void 0") == (collapsesStatements ? "null" : "undefined"));
         CHECK (page.describe ("fromStatement") == "2");
+
+        CHECK_FALSE (page.tookFocus());
     }
 }
+
+#if JUCE_LINUX || JUCE_BSD
+TEST_CASE ("A forced teardown of a hosted WebKitGTK page leaves no fixture processes behind",
+           "[hosted][teardown]")
+{
+    std::set<pid_t> tree;
+    {
+        HostedPage page (plainPage(), Evaluator::asConnected);
+        OPEN_PAGE (page)
+        CHECK (page.describe ("1 + 1") == "2");
+
+        const auto child = webKitChild();
+        REQUIRE (child != 0);
+        tree = descendantsOf (getpid());
+        REQUIRE (tree.count (child) == 1);
+
+        // The child dies without a goodbye, as when it crashes or a CI job is cancelled.
+        REQUIRE (kill (child, SIGKILL) == 0);
+    } // the page is torn down here; JUCE must not hang on the signalled child
+
+    std::set<pid_t> left;
+    pumpUntil ([&]
+    {
+        left.clear();
+        for (auto pid : tree)
+            if (processExists (pid))
+                left.insert (pid);
+        return left.empty();
+    }, 15000);
+
+    juce::StringArray names;
+    for (auto pid : left)
+        names.add (juce::String (pid) + " " + juce::File ("/proc/" + juce::String (pid) + "/cmdline").loadFileAsString().replaceCharacter ('\0', ' '));
+    INFO (names.joinIntoString ("; "));
+    CHECK (left.empty());
+    CHECK (descendantsOf (getpid()).empty());
+}
+#endif
 
 #endif // WEBVIEW_DRIVER_ENABLED
