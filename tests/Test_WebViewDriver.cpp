@@ -20,6 +20,8 @@
 
 #include <juce_webview_driver/detail/EvalCompletion.h> // keepUndefined (WebView2 undefined vs null)
 #include <juce_webview_driver/detail/Screenshot.h> // computeCropPx (pure crop geometry)
+#include "EvalCompletionCorpus.h"
+#include "reference/EvalCompletion_afd313f.h" // keepUndefined as of commit afd313f
 
 #include <catch2/catch_test_macros.hpp>
 #include <juce_core/juce_core.h>
@@ -988,55 +990,57 @@ TEST_CASE ("keepUndefined only accepts a cut whose expression ends outside any c
 TEST_CASE ("keepUndefined runs exactly the code before the real terminator, for a corpus of statement scripts",
            "[webview_driver][eval_completion]")
 {
-    // Even a page that accepts every cut probe runs the expression before the real
-    // terminator: what runs is the original minus only trailing trivia.
-    const std::vector<std::pair<juce::String, juce::String>> corpus {
-        { "void 0; // ;;;;",                          "void 0" },
-        { "f(';', \";\", `;${';'}`); /* ; */ // ;",  "f(';', \";\", `;${';'}`)" },
-        { "a = /;\\//g; // ;",                      "a = /;\\//g" },
-        { "x = y / 2; // ;",                          "x = y / 2" },
-        { "x = typeof /;/; // ;",                     "x = typeof /;/" },
-        { "x = `${ `;//${';'}` }`;\n// ;\n",          "x = `${ `;//${';'}` }`" },
-        { "void 0;\n--> ;\n<!-- ;",                    "void 0" },
-        { "void 0 /*;*/ ; //;",                       "void 0 /*;*/ " },
-        { "x = 'it\\'s;//'; // ;",                    "x = 'it\\'s;//'" },
-        { "x = a\n/ b; // ;",                         "x = a\n/ b" },
-        // A regular expression where a statement starts: after a control-flow
-        // header, else, do, a label and a block.
-        { "(() => { if (true) /\"/.test(\";//;//;//;//\") })();",            "(() => { if (true) /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { if (true) /'/; })(); /*\n*/ --> done",                  "(() => { if (true) /'/; })()" },
-        { "(() => { if (0) ; else /\"/.test(\";//;//;//;//\") })();",        "(() => { if (0) ; else /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { do /\"/.test(\";//;//;//;//\"); while (0) })();",        "(() => { do /\"/.test(\";//;//;//;//\"); while (0) })()" },
-        { "(() => { for (const s of [1]) /\"/.test(\";//;//;//;//\") })();", "(() => { for (const s of [1]) /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { while (0) /\"/.test(\";//;//;//;//\") })();",            "(() => { while (0) /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { l: /\"/.test(\";//;//;//;//\") })();",                   "(() => { l: /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { {} /\"/.test(\";//;//;//;//\") })();",                   "(() => { {} /\"/.test(\";//;//;//;//\") })()" },
-        { "(() => { if (1) {} else {} /\"/.test(\";//;//;//;//\") })();",    "(() => { if (1) {} else {} /\"/.test(\";//;//;//;//\") })()" },
-        // ... but division after a call, an object literal and a function expression.
-        { "x = f(a) / 2 / 3; // ;",                                        "x = f(a) / 2 / 3" },
-        { "x = {} / 2 / 3; // ;",                                          "x = {} / 2 / 3" },
-        { "x = function () {} / 2 / 3; // ;",                              "x = function () {} / 2 / 3" },
-    };
-    for (const auto& [code, expected] : corpus)
+    // The page answers like a parser: only the cut at the real terminator passes
+    // its probe. Whatever the candidates, that cut is among them and what runs is
+    // the original minus only its trailing trivia.
+    for (const auto& [code, expected] : eval_completion_corpus::statementScripts())
     {
         INFO (code);
-        ScriptedEvaluator page;
-        page.answers = { answer ({}), answer ({}), answer ("N:p"), ranWith (page, "N:u") };
-        evaluateKeepingUndefined (page, code);
-        REQUIRE (page.scripts.size() == 4);
-        REQUIRE (page.scripts[3].endsWith (taggedCall (expected)));
         REQUIRE (code.startsWith (expected + ";"));
+        ScriptedEvaluator page;
+        const auto parser = [&page, cut = expected] (const WebViewDriver::EvalCallback& cb)
+        {
+            const auto& script = page.scripts.back();
+            if (script.startsWith ("if (0) {"))
+                return cb (true, script.endsWith ("(() => { ((\n" + cut + ")) });\n} else \"N:p\"") ? juce::var ("N:p") : juce::var(), {});
+            if (! script.endsWith (taggedCall (cut)))
+                return cb (true, juce::var(), {}); // the whole statement script is no expression
+            ++page.ran;
+            cb (true, "N:u", {});
+        };
+        page.answers.assign (9, parser);
+        auto out = evaluateKeepingUndefined (page, code);
+        REQUIRE (out.value.isUndefined());
+        REQUIRE (page.scripts.back().endsWith (taggedCall (expected)));
         REQUIRE (page.ran == 1);
     }
 }
 
-TEST_CASE ("keepUndefined still finds the terminator when the lexer misreads a slash, at the cost of one request",
+TEST_CASE ("keepUndefined tries every cut that commit afd313f tried, first and in the same order",
+           "[webview_driver][eval_completion]")
+{
+    // A script that afd313f reported as undefined must still be: its cuts come
+    // first, unchanged, and at most two others after them.
+    using webview_driver::detail::terminatorCandidates;
+    for (const auto& [code, expected] : eval_completion_corpus::statementScripts())
+    {
+        INFO (code);
+        const auto before = webview_driver::reference_afd313f::terminatorCandidates (code);
+        const auto now    = terminatorCandidates (code);
+        REQUIRE (now.size() <= before.size() + 2);
+        for (int i = 0; i < before.size(); ++i)
+            REQUIRE (now[i] == before[i]);
+        REQUIRE (now.contains (expected.length()));
+    }
+}
+
+TEST_CASE ("keepUndefined still finds the terminator when the lexer misreads a slash, at the cost of requests",
            "[webview_driver][eval_completion]")
 {
     // The lexer takes the `}` of a function declaration for an object literal's, so
     // it reads the regular expression after it as a division and the string's
-    // `;//` as a terminator and a comment. The last semicolon that only trivia
-    // follows comes next, before any other candidate.
+    // `;//` as a terminator and a comment. afd313f's four cuts are all in the
+    // string; the last semicolon that only trivia follows comes right after them.
     const juce::String expected = "(() => { function f() {} /\"/.test(\";//;//;//;//\") })()";
     const auto code = expected + ";";
     ScriptedEvaluator page;
@@ -1044,11 +1048,12 @@ TEST_CASE ("keepUndefined still finds the terminator when the lexer misreads a s
     {
         cb (true, page.scripts.back().contains ("(a.\n\nb)") ? juce::var ("N:p") : juce::var(), {});
     };
-    page.answers = { answer ({}), answer ({}), acceptOnlyTheRealCut, acceptOnlyTheRealCut, ranWith (page, "N:u") };
+    page.answers = { answer ({}), answer ({}), acceptOnlyTheRealCut, acceptOnlyTheRealCut, acceptOnlyTheRealCut,
+                     acceptOnlyTheRealCut, acceptOnlyTheRealCut, ranWith (page, "N:u") };
     auto out = evaluateKeepingUndefined (page, code);
     REQUIRE (out.value.isUndefined());
-    REQUIRE (page.scripts.size() == 5);
-    REQUIRE (page.scripts[4].endsWith (taggedCall (expected)));
+    REQUIRE (page.scripts.size() == 8);
+    REQUIRE (page.scripts[7].endsWith (taggedCall (expected)));
     REQUIRE (page.ran == 1);
 }
 

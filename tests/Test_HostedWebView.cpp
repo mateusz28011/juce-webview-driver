@@ -32,6 +32,8 @@
 #if WEBVIEW_DRIVER_ENABLED
 
 #include <juce_webview_driver/detail/EvalCompletion.h>
+#include "EvalCompletionCorpus.h"
+#include "reference/EvalCompletion_afd313f.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -150,7 +152,8 @@ pid_t webKitChild()
 }
 #endif
 
-enum class Evaluator { asConnected, webView2Style };
+// webView2StyleAfd313f: the same, through keepUndefined as of commit afd313f.
+enum class Evaluator { asConnected, webView2Style, webView2StyleAfd313f };
 
 class HostedPage : private juce::FocusChangeListener
 {
@@ -193,16 +196,18 @@ public:
         holder.setVisible (true);
 
         webview_driver::connect (*bridge, *browser, holder);
-        if (evaluator == Evaluator::webView2Style)
+        if (evaluator != Evaluator::asConnected)
         {
             // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
             // as connect() wires it), with every request it sends recorded.
-            bridge->setEvalFunction (webview_driver::detail::keepUndefined (
-                [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
-                {
-                    sentScripts.push_back (script);
-                    inner (script, std::move (cb));
-                }));
+            WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
+            {
+                sentScripts.push_back (script);
+                inner (script, std::move (cb));
+            };
+            bridge->setEvalFunction (evaluator == Evaluator::webView2Style
+                                         ? webview_driver::detail::keepUndefined (std::move (recorded))
+                                         : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
         }
 
         discovery = juce::File::getSpecialLocation (juce::File::tempDirectory)
@@ -518,12 +523,22 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
 {
     HostedPage page (plainPage(), Evaluator::webView2Style);
     OPEN_PAGE (page)
+    // The same scripts, in the same order, on a page of its own through the
+    // keepUndefined of commit afd313f: whatever it reports as undefined, the
+    // module's must too.
+    HostedPage reference (plainPage(), Evaluator::webView2StyleAfd313f);
+    OPEN_PAGE (reference)
 
-    const auto describe = [&page] (const juce::String& code)
+    const auto describe = [&page, &reference] (const juce::String& code)
     {
         const auto first = page.sentScripts.size();
         const auto result = page.describe (code);
         checkRanOnlyTheCode (page, first, code);
+        if (reference.describe (code) == "undefined")
+        {
+            INFO ("afd313f reported undefined for: " << code);
+            CHECK (result == "undefined");
+        }
         return result;
     };
 
@@ -626,6 +641,16 @@ TEST_CASE ("A hosted WebView keeps undefined and null apart, and runs each scrip
         CHECK (describe (form) == "undefined");
         CHECK (describe ("calls").getIntValue() == before + 1);
     }
+
+    // The unit tests' corpus of statement scripts, on a real parser.
+    for (const auto& [code, expected] : eval_completion_corpus::statementScripts())
+    {
+        INFO (code);
+        describe (code);
+    }
+    CHECK (describe ("(() => { ++calls; function f() {} /\"/.test(\";//;//;//\") })(); // ;") == "undefined");
+    CHECK (describe ("(() => { ++calls; function f() {} /'/; })(), void \"/*\";\n--> done") == "undefined");
+    CHECK (describe ("(() => { ++calls; function f() {} /'/; })(), void \"/*\"; /*\n*/ --> done") == "undefined");
 
     // Declarations stay declarations of the page (a statement script runs as written).
     CHECK (describe ("var declaredVar = 1; void 0") == "null");

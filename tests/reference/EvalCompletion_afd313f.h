@@ -1,0 +1,598 @@
+/*
+  ==============================================================================
+    The keepUndefined of commit afd313f (detail/EvalCompletion.h), frozen for the
+    hosted corpus check: every script it reports as `undefined` must still be
+    reported so by the module's current keepUndefined. Only the namespace and the
+    include of WebViewDriver.h differ from the original. Do not edit otherwise.
+  ==============================================================================
+*/
+/*
+  ==============================================================================
+
+    EvalCompletion.h  (module: juce_webview_driver)
+
+    WebView2's ExecuteScript returns a script's completion value as JSON, so a
+    top-level `undefined` arrives as `null`, like a thrown exception or a script
+    that does not parse. keepUndefined() wraps such an evaluator so that a script
+    made of one expression statement reports `undefined` and `null` apart, while
+    the code keeps running as a script of the page:
+
+      - A tagged request is one script: parse-only probes inside a function that
+        is never called, then the expression once, as the argument of an arrow
+        function at the top level. The code is not inside any helper scope, so it
+        reads and writes the page's globals (none of them are shadowed), and no
+        eval or Function is involved, so a CSP without 'unsafe-eval' is fine.
+      - The engine's parser decides what is wrapped. The probes append nothing
+        after the code: `((code))` must parse (one expression), and
+        `while (0) code` must parse (so it does not begin a declaration: function,
+        class, async function, `let [`). A leading block is the one case these
+        positions cannot tell from an object literal, so the leading trivia is
+        scanned lexically (ECMAScript whitespace and line terminators, line and
+        block comments): a script whose first token is `{`, or that starts with
+        anything the scan does not know (an HTML-like comment `-->` or `<!--`,
+        non-ASCII other than whitespace), runs as written. If a probe fails, the
+        whole request is an early SyntaxError and none of it runs.
+      - The arrow maps undefined and null to per-request tags. A bare null means
+        the code threw, its value serialises to null, or the script did not
+        parse. A parse-only request (the same script inside `if (0) { }`) tells
+        these apart: if it parses, the code already ran and the answer is null.
+      - A script that is no expression may still be one expression statement
+        followed by `;` and trivia (`void 0; // done;`). A forward lexical pass
+        that reads comments (Annex B's HTML-like ones included), strings,
+        template literals and regular expressions names the last `;` token that
+        only trivia follows; after it come the other semicolons that a backward
+        pass finds followed only by trivia, first to last, in case the lexer read
+        a `/` the wrong way. For each of the first kMaxTerminators of these, a
+        parse-only request checks that the original parses as a script, that the
+        part before the semicolon passes the probes, that the rest is trivia
+        (`(a.<rest>b)` parses only if the rest holds no token), and that the part
+        before it ends outside any comment or literal: it must parse with `))`
+        right after it on its last line, as the last check of the request, so the `;`
+        is a token of the original and what runs is the original minus only its
+        trailing trivia. The first cut that passes runs tagged. If none does, the
+        code runs once as written, and such a statement script keeps WebView2's
+        `null` for `undefined`.
+      - Evaluations run one at a time, in the order they arrive, so a script
+        whose classification takes several requests is never overtaken by a
+        later one. A plain expression takes one request. A request unanswered
+        for kEvalDeadlineMs fails its evaluation and the ones queued behind it,
+        so a lost WebView2 callback cannot hold the bridge up for good.
+
+    Header-only so the hosted fixture can drive it against WKWebView and
+    WebKitGTK as well (tests/Test_HostedWebView.cpp).
+
+  ==============================================================================
+*/
+
+#pragma once
+
+#if WEBVIEW_DRIVER_ENABLED
+
+#include <juce_webview_driver/juce_webview_driver.h>
+
+#include <deque>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace webview_driver::reference_afd313f
+{
+
+inline bool isLineTerminator (juce::juce_wchar c)
+{
+    return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029;
+}
+
+/** ECMAScript WhiteSpace (TAB, VT, FF, ZWNBSP and every Zs space) or LineTerminator. */
+inline bool isWhiteSpaceOrLineTerminator (juce::juce_wchar c)
+{
+    switch (c)
+    {
+        case 0x09: case 0x0b: case 0x0c: case 0x20: case 0xa0: case 0x1680:
+        case 0x202f: case 0x205f: case 0x3000: case 0xfeff:
+            return true;
+        default:
+            return (c >= 0x2000 && c <= 0x200a) || isLineTerminator (c);
+    }
+}
+
+/** True if the first token after the leading whitespace and comments may start an
+    expression statement as far as a lexical scan can tell: not `{`, and nothing
+    the scan does not know (HTML-like comments, other non-ASCII). */
+inline bool mayStartExpressionStatement (const juce::String& code)
+{
+    auto p = code.getCharPointer();
+    for (;;)
+    {
+        const auto c = *p;
+        if (isWhiteSpaceOrLineTerminator (c))
+        {
+            ++p;
+        }
+        else if (c == '/' && p[1] == '/')
+        {
+            while (*p != 0 && ! isLineTerminator (*p))
+                ++p;
+        }
+        else if (c == '/' && p[1] == '*')
+        {
+            p += 2;
+            while (*p != 0 && ! (*p == '*' && p[1] == '/'))
+                ++p;
+            if (*p == 0)
+                return false;
+            p += 2;
+        }
+        else
+        {
+            // `-->` at a line start and `<!--` anywhere open a comment (Annex B).
+            return c != 0 && c < 0x80 && c != '{' && c != '<' && ! (c == '-' && p[1] == '-' && p[2] == '>');
+        }
+    }
+}
+
+/** At most this many candidate terminators are tried for one statement script. */
+constexpr int kMaxTerminators = 4;
+
+inline std::vector<juce::juce_wchar> scriptChars (const juce::String& code)
+{
+    std::vector<juce::juce_wchar> c;
+    for (auto p = code.getCharPointer(); ! p.isEmpty();)
+        c.push_back (p.getAndAdvance());
+    return c;
+}
+
+/** Identifier and number characters, escapes and non-ASCII letters included. */
+inline bool isWordChar (juce::juce_wchar ch)
+{
+    return ch == '$' || ch == '_' || ch == '\\'
+        || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        || (ch >= 0x80 && ! isWhiteSpaceOrLineTerminator (ch));
+}
+
+/** The index of the last `;` token that only whitespace and comments follow, or -1.
+    One forward pass that reads comments (Annex B's `<!--` anywhere and `-->` at a
+    line start included), strings, template literals with their substitutions and
+    regular expressions, so a semicolon inside any of them is no candidate. As in
+    other tokenisers, the previous token decides whether `/` starts a regular
+    expression; the parser checks the result. -1 as well when a literal or comment
+    does not end. */
+inline int lexedTerminator (const std::vector<juce::juce_wchar>& c)
+{
+    const auto n = (int) c.size();
+    const auto at = [&] (int i) -> juce::juce_wchar { return i < n ? c[(size_t) i] : 0; };
+
+    int i = 0, last = -1;
+    bool tokenAfterLast = false, regexAllowed = true, lineStart = true, afterDot = false;
+    std::vector<int> substitutions; // the `{` still open inside each `${` being read
+
+    const auto skipLine = [&] { while (i < n && ! isLineTerminator (c[(size_t) i])) ++i; };
+
+    // From just after a backtick or a substitution's `}` to the closing backtick or the next `${`.
+    const auto readTemplate = [&]
+    {
+        while (i < n)
+        {
+            const auto ch = c[(size_t) i];
+            if (ch == '\\')                     { i += 2; }
+            else if (ch == '`')                  { ++i; regexAllowed = false; return true; }
+            else if (ch == '$' && at (i + 1) == '{') { i += 2; substitutions.push_back (0); regexAllowed = true; return true; }
+            else                                 { ++i; }
+        }
+        return false;
+    };
+
+    static const juce::StringArray keywordsBeforeExpression { "await", "case", "delete", "do", "else", "extends", "in",
+                                                              "instanceof", "new", "of", "return", "throw", "typeof",
+                                                              "void", "yield" };
+
+    while (i < n)
+    {
+        const auto ch = c[(size_t) i], next = at (i + 1);
+
+        if (isLineTerminator (ch))                { lineStart = true; ++i; continue; }
+        if (isWhiteSpaceOrLineTerminator (ch))    { ++i; continue; }
+        if (ch == '/' && next == '/')             { skipLine(); continue; }
+        if (ch == '<' && next == '!' && at (i + 2) == '-' && at (i + 3) == '-') { skipLine(); continue; }
+        if (ch == '-' && next == '-' && at (i + 2) == '>' && lineStart)         { skipLine(); continue; }
+        if (ch == '/' && next == '*')
+        {
+            auto j = i + 2;
+            for (; j < n && ! (c[(size_t) j] == '*' && at (j + 1) == '/'); ++j)
+                if (isLineTerminator (c[(size_t) j]))
+                    lineStart = true; // a comment across lines counts as a line break
+            if (j >= n)
+                return -1;
+            i = j + 2;
+            continue;
+        }
+
+        lineStart = false;
+        const auto wasAfterDot = std::exchange (afterDot, false);
+
+        if (ch == ';')
+        {
+            last = i++;
+            tokenAfterLast = false;
+            regexAllowed = true;
+            continue;
+        }
+        tokenAfterLast = true;
+
+        if (ch == '"' || ch == '\'')
+        {
+            for (++i; i < n && c[(size_t) i] != ch;)
+            {
+                if (c[(size_t) i] == '\\')
+                    i += (at (i + 1) == '\r' && at (i + 2) == '\n') ? 3 : 2;
+                else if (c[(size_t) i] == '\n' || c[(size_t) i] == '\r')
+                    return -1;
+                else
+                    ++i;
+            }
+            if (i++ >= n)
+                return -1;
+            regexAllowed = false;
+        }
+        else if (ch == '`')
+        {
+            ++i;
+            if (! readTemplate())
+                return -1;
+        }
+        else if (ch == '}' && ! substitutions.empty() && substitutions.back() == 0)
+        {
+            substitutions.pop_back();
+            ++i;
+            if (! readTemplate())
+                return -1;
+        }
+        else if (ch == '/' && regexAllowed)
+        {
+            bool inClass = false;
+            for (++i; i < n && (inClass || c[(size_t) i] != '/');)
+            {
+                const auto r = c[(size_t) i];
+                if (isLineTerminator (r))
+                    return -1;
+                if (r == '[') inClass = true;
+                if (r == ']') inClass = false;
+                i += r == '\\' ? 2 : 1;
+            }
+            if (i++ >= n)
+                return -1;
+            while (i < n && isWordChar (c[(size_t) i]))
+                ++i; // flags
+            regexAllowed = false;
+        }
+        else if ((ch >= '0' && ch <= '9') || (ch == '.' && next >= '0' && next <= '9'))
+        {
+            for (++i; i < n; ++i)
+            {
+                const auto d = c[(size_t) i], prev = c[(size_t) i - 1];
+                if (! (isWordChar (d) || d == '.' || ((d == '+' || d == '-') && (prev == 'e' || prev == 'E'))))
+                    break;
+            }
+            regexAllowed = false;
+        }
+        else if (isWordChar (ch))
+        {
+            const auto start = i;
+            while (i < n && isWordChar (c[(size_t) i]))
+                ++i;
+            const juce::String word (juce::CharPointer_UTF32 (c.data() + start), (size_t) (i - start));
+            regexAllowed = ! wasAfterDot && keywordsBeforeExpression.contains (word);
+        }
+        else if ((ch == '+' || ch == '-') && next == ch)
+        {
+            i += 2;
+            regexAllowed = false;
+        }
+        else
+        {
+            if (ch == '{' && ! substitutions.empty()) ++substitutions.back();
+            if (ch == '}' && ! substitutions.empty()) --substitutions.back();
+            afterDot = ch == '.' && next != '.';
+            regexAllowed = ch != ')' && ch != ']' && ch != '}';
+            i += (ch == '.' && next == '.' && at (i + 2) == '.') ? 3 : 1;
+        }
+    }
+
+    return last >= 0 && ! tokenAfterLast ? last : -1;
+}
+
+/** The character indices of the semicolons that only whitespace and comments
+    follow, as far as a scan that knows no literals can tell, first to last. One
+    backward pass. A semicolon inside a literal or comment may pass; the parser
+    rejects such a cut. */
+inline std::vector<int> triviaTerminators (const std::vector<juce::juce_wchar>& c)
+{
+    const auto n = (int) c.size();
+    const auto at = [&] (int i) -> juce::juce_wchar { return i < n ? c[(size_t) i] : 0; };
+
+    // Only whitespace since the start or the last line terminator: where `-->` opens a comment.
+    std::vector<bool> lineStart ((size_t) n, false);
+    for (int i = 0, onLineStart = 1; i < n; ++i)
+    {
+        lineStart[(size_t) i] = onLineStart != 0;
+        if (isLineTerminator (c[(size_t) i]))                  onLineStart = 1;
+        else if (! isWhiteSpaceOrLineTerminator (c[(size_t) i])) onLineStart = 0;
+    }
+
+    std::vector<bool> trivia ((size_t) n + 1, false); // c[i..] holds whitespace and comments only
+    trivia[(size_t) n] = true;
+
+    int lineEnd = n;                        // the first line terminator at or after i
+    int closeAfter1 = -1, closeAfter2 = -1; // the first `*/` at or after i + 1, i + 2
+    std::vector<int> found;                 // last to first
+
+    for (int i = n - 1; i >= 0; --i)
+    {
+        const auto ch   = c[(size_t) i];
+        const auto next = at (i + 1);
+
+        if (isLineTerminator (ch))
+            lineEnd = i;
+
+        bool t = false;
+        if (isWhiteSpaceOrLineTerminator (ch))
+            t = trivia[(size_t) i + 1];
+        else if ((ch == '/' && next == '/')
+                 || (ch == '<' && next == '!' && at (i + 2) == '-' && at (i + 3) == '-')
+                 || (ch == '-' && next == '-' && at (i + 2) == '>' && lineStart[(size_t) i]))
+            t = trivia[(size_t) lineEnd];
+        else if (ch == '/' && next == '*')
+            t = closeAfter2 >= 0 && trivia[(size_t) closeAfter2 + 2];
+        trivia[(size_t) i] = t;
+
+        if (ch == ';' && trivia[(size_t) i + 1])
+            found.push_back (i);
+
+        closeAfter2 = closeAfter1;
+        if (ch == '*' && next == '/')
+            closeAfter1 = i;
+    }
+
+    return { found.rbegin(), found.rend() };
+}
+
+/** The cuts to try for a statement script, at most kMaxTerminators: the lexer's
+    terminator first, then the other semicolons that only trivia follows, first to
+    last, in case the lexer read a `/` the wrong way. */
+inline juce::Array<int> terminatorCandidates (const juce::String& code)
+{
+    const auto c = scriptChars (code);
+    juce::Array<int> cuts;
+    if (const auto lexed = lexedTerminator (c); lexed >= 0)
+        cuts.add (lexed);
+    for (auto i : triviaTerminators (c))
+        if (cuts.size() < kMaxTerminators)
+            cuts.addIfNotAlreadyThere (i);
+    return cuts;
+}
+
+struct EvalCompletionScripts
+{
+    juce::String undefinedTag, nullTag, parsedTag;
+
+    juce::String probes (const juce::String& expr) const
+    {
+        return "(() => { while (0)\n" + expr + "\n; ((\n" + expr + "\n)) });\n";
+    }
+
+    /** The probes, then the expression once with its undefined/null tagged. */
+    juce::String tagged (const juce::String& expr) const
+    {
+        return probes (expr)
+             + "((v) => v === void 0 ? \"" + undefinedTag + "\" : v === null ? \"" + nullTag + "\" : v)((\n"
+             + expr + "\n))";
+    }
+
+    /** Parses `script` and runs none of it; completes with parsedTag if it parsed. */
+    juce::String parseOnly (const juce::String& script) const
+    {
+        return "if (0) {\n" + script + "\n} else \"" + parsedTag + "\"";
+    }
+
+    /** `code` is `expr;rest`: code parses as a script, expr passes the probes, rest is
+        trivia, and expr ends outside any comment or literal, so its `;` is the
+        script's own terminator: last in the request, `)) })` on its last line
+        must close the arrow, which nothing after it could do if expr swallowed it. */
+    juce::String cutProbe (const juce::String& code, const juce::String& expr, const juce::String& rest) const
+    {
+        return parseOnly ("if (0) {\n" + code + "\n}\n" + probes (expr) + "(a.\n" + rest + "\nb);\n"
+                          "(() => { ((\n" + expr + ")) });");
+    }
+};
+
+/** How long one WebView2 request may go unanswered before its evaluation fails. */
+constexpr int kEvalDeadlineMs = 30000;
+
+/** Runs `f` on the message thread after `ms` milliseconds. */
+using ScheduleFn = std::function<void (int ms, std::function<void()> f)>;
+
+/** Wraps a WebView2-style evaluator (top-level undefined, a throw and a script that
+    does not parse all arrive as a null result) so that an expression script reports
+    undefined as var::undefined(). Every code path runs the code at most once, and
+    evaluations run one at a time in arrival order. A request still unanswered after
+    kEvalDeadlineMs fails its evaluation and every one queued behind it (those never
+    ran); a late answer is ignored and later evaluations run as usual. Call it on the
+    message thread. `nonce` makes each request's tags unguessable and `schedule`
+    arms the deadline; tests pass their own. */
+inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
+                                            std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); },
+                                            ScheduleFn schedule = [] (int ms, std::function<void()> f)
+                                            { juce::Timer::callAfterDelay (ms, std::move (f)); })
+{
+    using Callback = WebViewDriver::EvalCallback;
+
+    struct Evaluation
+    {
+        juce::String code;
+        Callback done;
+        EvalCompletionScripts s;
+        juce::Array<int> cuts; // candidate terminators still to try, first first
+        int request = 0;       // the request in flight; earlier answers and deadlines are stale
+        bool settled = false;  // done has been called
+    };
+
+    struct Serial
+    {
+        WebViewDriver::EvalFn run;
+        ScheduleFn schedule;
+        std::deque<std::shared_ptr<Evaluation>> queue;
+        bool busy = false;
+    };
+
+    // Callbacks hold the queue weakly: once the evaluator is dropped (the bridge
+    // stopped), an evaluation in flight sends nothing more.
+    struct Steps
+    {
+        using Q = std::shared_ptr<Serial>;
+        using E = std::shared_ptr<Evaluation>;
+        using Handler = std::function<void (const Q&, bool, juce::var, juce::String)>;
+
+        static void next (const Q& q)
+        {
+            if (q->busy || q->queue.empty())
+                return;
+            q->busy = true;
+            auto e = q->queue.front();
+            q->queue.pop_front();
+
+            if (mayStartExpressionStatement (e->code))
+                tryExpression (q, e, e->code, false);
+            else
+                runAsWritten (q, e);
+        }
+
+        static void settle (const E& e, bool ok, juce::var value, juce::String error)
+        {
+            e->settled = true;
+            e->done (ok, std::move (value), std::move (error));
+        }
+
+        static void finish (const Q& q, const E& e, bool ok, juce::var value, juce::String error)
+        {
+            settle (e, ok, std::move (value), std::move (error));
+            q->busy = false;
+            next (q);
+        }
+
+        // The request in flight never answered: fail it and everything behind it.
+        static void expire (const Q& q, const E& e)
+        {
+            auto behind = std::move (q->queue);
+            q->queue.clear();
+            settle (e, false, juce::var(), "WebView2 did not complete the evaluation within "
+                                               + juce::String (kEvalDeadlineMs / 1000) + " s");
+            for (auto& b : behind)
+                settle (b, false, juce::var(), "not run: an earlier WebView2 evaluation did not complete");
+            q->busy = false;
+            next (q);
+        }
+
+        // Sends one request of `e` and hands its answer to `onAnswer`, unless the
+        // evaluation has settled (its deadline passed) by then.
+        static void send (const Q& q, const E& e, const juce::String& script, Handler onAnswer)
+        {
+            const auto request = ++e->request;
+            std::weak_ptr<Serial> weak = q;
+
+            q->schedule (kEvalDeadlineMs, [weak, e, request]
+            {
+                auto qq = weak.lock();
+                if (qq != nullptr && ! e->settled && e->request == request)
+                    expire (qq, e);
+            });
+
+            q->run (script, [weak, e, request, handle = std::move (onAnswer)] (bool ok, juce::var value, juce::String error)
+            {
+                auto qq = weak.lock();
+                if (qq != nullptr && ! e->settled && e->request == request)
+                    handle (qq, ok, std::move (value), std::move (error));
+            });
+        }
+
+        static void runAsWritten (const Q& q, const E& e)
+        {
+            send (q, e, e->code, [e] (const Q& qq, bool ok, juce::var value, juce::String error)
+            {
+                finish (qq, e, ok, std::move (value), std::move (error));
+            });
+        }
+
+        // `parsed`: a parse-only request has already accepted this expression.
+        static void tryExpression (const Q& q, const E& e, const juce::String& expr, bool parsed)
+        {
+            send (q, e, e->s.tagged (expr), [e, expr, parsed] (const Q& qq, bool ok, juce::var result, juce::String error)
+            {
+                if (ok && result.isString())
+                {
+                    if (result.toString() == e->s.undefinedTag) return finish (qq, e, true, juce::var::undefined(), {});
+                    if (result.toString() == e->s.nullTag)      return finish (qq, e, true, juce::var(), {});
+                }
+                if (ok && ! result.isVoid() && ! result.isUndefined())
+                    return finish (qq, e, true, result, {});
+
+                if (parsed) // the code ran: its value serialises to null, or it threw
+                    return ok ? finish (qq, e, true, juce::var(), {}) : finish (qq, e, false, juce::var(), error);
+
+                send (qq, e, e->s.parseOnly (e->s.tagged (expr)), [e, ok, error] (const Q& q2, bool probeOk, juce::var p, juce::String probeError)
+                {
+                    if (probeOk && p.isString() && p.toString() == e->s.parsedTag)
+                        return ok ? finish (q2, e, true, juce::var(), {}) : finish (q2, e, false, juce::var(), error);
+                    if (! probeOk)
+                        return finish (q2, e, false, juce::var(), probeError);
+
+                    // Nothing ran. Try the semicolons before trailing trivia as the statement's end.
+                    e->cuts = terminatorCandidates (e->code);
+                    tryCut (q2, e);
+                });
+            });
+        }
+
+        static void tryCut (const Q& q, const E& e)
+        {
+            if (e->cuts.isEmpty())
+                return runAsWritten (q, e);
+
+            const auto at   = e->cuts.removeAndReturn (0);
+            const auto expr = e->code.substring (0, at);
+            const auto rest = e->code.substring (at + 1);
+
+            send (q, e, e->s.cutProbe (e->code, expr, rest), [e, expr] (const Q& qq, bool ok, juce::var p, juce::String error)
+            {
+                if (! ok)
+                    return finish (qq, e, false, juce::var(), error);
+                if (p.isString() && p.toString() == e->s.parsedTag)
+                    return tryExpression (qq, e, expr, true);
+                tryCut (qq, e);
+            });
+        }
+    };
+
+    auto serial = std::make_shared<Serial>();
+    serial->run      = std::move (evaluate);
+    serial->schedule = std::move (schedule);
+
+    return [serial, makeNonce = std::move (nonce)] (const juce::String& code, Callback done)
+    {
+        auto e  = std::make_shared<Evaluation>();
+        e->code = code;
+        e->done = std::move (done);
+
+        const auto n = makeNonce();
+        e->s.undefinedTag = n + ":u";
+        e->s.nullTag      = n + ":n";
+        e->s.parsedTag    = n + ":p";
+
+        serial->queue.push_back (std::move (e));
+        Steps::next (serial);
+    };
+}
+
+} // namespace webview_driver::reference_afd313f
+
+#endif // WEBVIEW_DRIVER_ENABLED
