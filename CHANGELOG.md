@@ -14,12 +14,19 @@ commit comparisons are available from the linked GitHub Releases.
 - Locator pointer actions (`click`, `hover`, `dblclick`) now reveal a target
   clipped by a nested scroll container, not only one outside the window, and
   dispatch the events at a point the hit-test reached instead of the element's
-  centre. The hit-test only probes the visible part of the element, so a
-  clipped row no longer counts as clickable because its container sits under
-  the point.
+  centre. The hit-test only probes the part of the element that its scroll
+  containers show (their scrollports, following the containing-block chain of
+  fixed and absolute elements and slotted content), and only the element or its
+  descendants count as hit, so a clipped row no longer counts as clickable
+  because its container sits under the point. If the target stops being
+  hittable between the check and the dispatch, the action waits and retries;
+  `force` still dispatches on the element directly. Read-only calls never
+  scroll.
 - `eval` of an expression whose value is `undefined` no longer hangs until the
   request times out: the host omits `result` from the reply, so
-  `page.evaluate` resolves to `undefined`.
+  `page.evaluate` resolves to `undefined`. On Windows (WebView2, which reports
+  `undefined` as `null`) the host evaluates expressions in a small wrapper to
+  tell the two apart; statements still run unwrapped.
 
 ## [0.8.1] - 2026-10-13
 

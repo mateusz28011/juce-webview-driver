@@ -1168,9 +1168,9 @@ test('click reveals a target clipped by a nested scroll container and clicks it 
   const box = { x: 0, y: 0, w: 200, h: 100 };
   const rowRect = { x: 0, y: 300, w: 200, h: 20 };
   const body = domEl('body', { x: 0, y: 0, w: 800, h: 600 });
-  const scroller = domEl('scroller', box, { style: { overflowY: 'auto' }, parentElement: body });
+  const scroller = domEl('scroller', box, { style: { overflowY: 'auto' }, parentNode: body });
   const scrolls = [];
-  const row = domEl('row', rowRect, { parentElement: scroller,
+  const row = domEl('row', rowRect, { parentNode: scroller,
     scrollIntoView: (o) => { scrolls.push(o.block); rowRect.y = 70; } });
   scroller.contains = (o) => o === scroller || o === row;
   body.contains = (o) => o === body || o === scroller || o === row;
@@ -1185,6 +1185,71 @@ test('click reveals a target clipped by a nested scroll container and clicks it 
     assert.equal(clicks.length, 1, 'the row itself got the click');
     assert.ok(inRect({ x: 0, y: 70, w: 200, h: 20 }, clicks[0].x, clicks[0].y), `at a visible point (${clicks[0].x},${clicks[0].y})`);
     assert.equal(scroller.events.length + body.events.length, 0, 'nothing else was clicked');
+  } finally { server.close(); }
+});
+
+// The nested-scroller fixture of the click test above, with scroll offsets tracked.
+function clippedRowPage() {
+  const box = { x: 0, y: 0, w: 200, h: 100 };
+  const rowRect = { x: 0, y: 300, w: 200, h: 20 };
+  const body = domEl('body', { x: 0, y: 0, w: 800, h: 600 });
+  const scroller = domEl('scroller', box, { style: { overflowY: 'auto' }, parentNode: body, scrollTop: 0 });
+  const scrolls = [];
+  const row = domEl('row', rowRect, { parentNode: scroller,
+    scrollIntoView: (o) => { scrolls.push(o.block); scroller.scrollTop += rowRect.y - 70; rowRect.y = 70; } });
+  scroller.contains = (o) => o === scroller || o === row;
+  body.contains = (o) => o === body || o === scroller || o === row;
+  const overlay = domEl('overlay', box);
+  const page = { blocked: false };
+  const { onEval } = domPage({ elements: { '#row': [row] },
+    elementFromPoint: (x, y) => (page.blocked ? overlay : inRect(box, x, y) ? (inRect(rowRect, x, y) ? row : scroller) : body) });
+  return Object.assign(page, { onEval, row, rowRect, scroller, overlay, body, scrolls });
+}
+
+test('read-only locator calls never scroll a clipped target', async () => {
+  const f = clippedRowPage();
+  const { server, port } = await startMock({ onEval: f.onEval });
+  try {
+    const page = await openPage(port);
+    const loc = page.locator('#row');
+    assert.equal(await loc.isVisible(), true);
+    assert.equal(await loc.count(), 1);
+    assert.equal(await loc.textContent(), 'row');
+    await expect(loc).toBeVisible({ timeout: 300 });
+    await expect(loc).toHaveCount(1, { timeout: 300 });
+    assert.deepEqual(f.scrolls, [], 'no scrollIntoView call');
+    assert.equal(f.scroller.scrollTop, 0, 'scroll offset unchanged');
+    assert.equal(f.rowRect.y, 300, 'the row did not move');
+    await loc.click({ timeout: 500 });
+    assert.deepEqual(f.scrolls, ['nearest'], 'only the action scrolled');
+  } finally { server.close(); }
+});
+
+test('a click whose hit point vanishes before dispatch waits and retries; force dispatches directly', async () => {
+  const f = clippedRowPage();
+  let dispatches = 0;
+  // The first dispatch finds an overlay over the row (a re-render between the probe
+  // and the dispatch); it clears again right after.
+  const onEval = (code, state, ctx) => {
+    const action = code.includes("mse('click'");
+    if (action && ++dispatches === 1) { f.blocked = true; try { return f.onEval(code, state, ctx); } finally { f.blocked = false; } }
+    return f.onEval(code, state, ctx);
+  };
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('#row').click({ timeout: 1000 });
+    assert.equal(dispatches, 2, 'retried once');
+    assert.equal(f.overlay.events.length, 0, 'the overlay got nothing');
+    assert.equal(f.row.events.filter((e) => e.type === 'click').length, 1, 'the row got exactly one click');
+
+    // Covered for good: an ordinary click times out, force still dispatches on the row.
+    f.blocked = true;
+    await assert.rejects(() => page.locator('#row').click({ timeout: 200 }), /not ready for "click"/);
+    f.row.events.length = 0;
+    await page.locator('#row').click({ force: true, timeout: 300 });
+    assert.equal(f.row.events.filter((e) => e.type === 'click').length, 1, 'force reached the row');
+    assert.equal(f.overlay.events.length, 0);
   } finally { server.close(); }
 });
 
@@ -1205,6 +1270,33 @@ test('pointer actions dispatch at the verified hit point, not the centre', async
     }
     assert.equal(dot.events.length, 0, 'the occluder got nothing');
   } finally { server.close(); }
+});
+
+// The WebView2 eval envelope (detail/EvalEnvelope.h) runs under V8 there, as here.
+function envelopeScript(code, nonce = 'N') {
+  const src = fs.readFileSync(new URL('../juce_webview_driver/detail/EvalEnvelope.h', import.meta.url), 'utf8');
+  const open = 'R"WVDENV(', start = src.indexOf(open), end = src.indexOf(')WVDENV"');
+  assert.ok(start >= 0 && end > start, 'envelope raw-literal markers not found');
+  return src.slice(start + open.length, end).replaceAll('@NONCE@', nonce).replace('@CODE@', () => code);
+}
+
+test('the WebView2 eval envelope tells undefined from null and keeps script semantics', () => {
+  const ctx = vm.createContext({ calls: 0 });
+  const run = (code) => JSON.parse(JSON.stringify(vm.runInContext(envelopeScript(code), ctx)));
+  assert.deepEqual(run('void 0'), { __wvdEnvelope: 'N', undefined: true });
+  assert.deepEqual(run('(() => { calls++; })()'), { __wvdEnvelope: 'N', undefined: true });
+  assert.equal(ctx.calls, 1, 'the expression ran exactly once');
+  assert.deepEqual(run('null'), { __wvdEnvelope: 'N', json: 'null' });
+  assert.deepEqual(run('({ a: [1, "x"] })'), { __wvdEnvelope: 'N', json: '{"a":[1,"x"]}' });
+  assert.deepEqual(run('"s" // trailing comment'), { __wvdEnvelope: 'N', json: '"s"' });
+  assert.deepEqual(run('() => 1'), { __wvdEnvelope: 'N', json: null }, 'a function reads as null, as raw');
+  assert.deepEqual(run('(() => { const o = {}; o.o = o; return o; })()'), { __wvdEnvelope: 'N', json: null }, 'cyclic -> null, not a failed envelope');
+  assert.deepEqual(run('(() => { calls++; throw new Error("x"); })()'), { __wvdEnvelope: 'N', threw: true });
+  assert.equal(ctx.calls, 2, 'a throwing expression is not re-run');
+  assert.deepEqual(run('this === globalThis'), { __wvdEnvelope: 'N', json: 'true' }, 'this is the global object');
+  // Statements are a SyntaxError before anything runs; the host then runs them raw.
+  assert.throws(() => vm.runInContext(envelopeScript('calls++; var a = 1; a'), ctx), { name: 'SyntaxError' });
+  assert.equal(ctx.calls, 2, 'nothing ran');
 });
 
 test('evaluate resolves undefined when the host reply carries no result', async () => {
