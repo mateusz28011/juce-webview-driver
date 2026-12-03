@@ -84,6 +84,16 @@ commit comparisons are available from the linked GitHub Releases.
 - A pointer action no longer scrolls containers for a target that is already
   hittable though partly clipped, no longer scrolls the window for a fixed
   target, and undoes a window scroll that did not move a stuck sticky target.
+  A fixed target whose containing block is a transformed `<html>` or `<body>`
+  scrolls with the document, so a positioned action does scroll the window to
+  reveal it.
+- An action without a position finds a small visible corner of a target in a
+  rotated or skewed scrollport (a few pixels in a 45deg one): the hit-test
+  probes the visible polygon (its centre and the points halfway to each
+  vertex) before a grid over its bounding box.
+- `examples/node-test`: when the inner runner crashes or is killed, its
+  workers are stopped on POSIX with the same bounded shutdown as a timeout
+  before its exit status is passed on (on Windows they can outlive it).
 - A locator wait that times out after a retried dispatch reports the timeout it
   was given, not the time that was left.
 - `evaluateAsync` and `fetchResource` no longer lose a live call when the page
