@@ -426,7 +426,9 @@ inside the box.
 
 Actions reject with `<action> failed on "<sel>": <reason>` when the element vanished
 (`gone`) or is the wrong kind (`not-input`, `not-select`, `no-option`,
-`not-checkbox`, `not-focusable`, `failed`).
+`not-checkbox`, `not-focusable`, `failed`). Pointer actions (click, dblclick,
+hover) first start over within their timeout when the element was replaced or its
+hit point covered between the check and the dispatch, since no event was sent yet.
 
 ### Reading
 

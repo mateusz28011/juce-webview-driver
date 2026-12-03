@@ -1880,3 +1880,84 @@ test('click({ position }) and right-click retry when the verified point vanished
     } finally { server.close(); }
   }
 });
+
+test('click retries a dispatch that found the target gone (a rerender between probe and dispatch)', async () => {
+  let dispatches = 0;
+  const onEval = (code) => {
+    if (code.includes('window.__wvd =')) return 'ok';
+    if (code.includes('resolveAll(')) return found();
+    dispatches++;
+    return dispatches === 1 ? 'gone' : 'ok';
+  };
+  const { server, port } = await startMock({ onEval });
+  try {
+    const page = await openPage(port);
+    await page.locator('.pad').click({ position: { x: 3, y: 4 } });
+    assert.equal(dispatches, 2);
+  } finally { server.close(); }
+});
+
+// The generated probe and dispatch code, run for real: PAGE_HELPERS and every
+// eval execute in a vm "page" with a stub DOM, so the exact point, the button
+// and the retry path are checked on what the page would do, not on strings.
+function pointerPage({ rect, viewport = { w: 800, h: 600 } }) {
+  const events = [];
+  class Ev { constructor(type, init) { this.type = type; Object.assign(this, init); } }
+  class MouseEvent extends Ev {}
+  class PointerEvent extends Ev {}
+  const target = {
+    tagName: 'DIV', textContent: 'pad', parentNode: null, children: [], childNodes: [],
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.w, height: rect.h }),
+    scrollIntoView: () => {},
+    dispatchEvent: (e) => { events.push(e); return true; },
+  };
+  target.contains = (o) => o === target;
+  const dom = { present: true };
+  const document = {
+    documentElement: null,
+    querySelectorAll: (s) => (s === '.pad' && dom.present ? [target] : []),
+    elementFromPoint: (x, y) => (x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h ? target : null),
+  };
+  const style = { display: 'block', visibility: 'visible', opacity: '1', position: 'static' };
+  const { ctx, onEval: run } = vmPage({ document, getComputedStyle: () => style, MouseEvent, PointerEvent, innerWidth: viewport.w, innerHeight: viewport.h });
+  return { ctx, run, events, dom };
+}
+
+test('generated click code, run in a stub page: retries a target that vanished, then fires at the exact point', async () => {
+  for (const button of ['left', 'right']) {
+    const p = pointerPage({ rect: { x: 100, y: 50, w: 40, h: 20 } });
+    let dispatches = 0;
+    const onEval = (code) => {
+      const isDispatch = code.includes("mse('mousedown'");
+      if (isDispatch && ++dispatches === 1) p.dom.present = false; // rerendered away...
+      const r = p.run(code);
+      if (isDispatch) p.dom.present = true;                         // ...and back
+      return r;
+    };
+    const { server, port } = await startMock({ onEval });
+    try {
+      const page = await openPage(port);
+      await page.locator('.pad').click({ position: { x: 5, y: 15 }, button });
+      assert.equal(dispatches, 2, `${button}: dispatched again after "gone"`);
+      assert.ok(p.events.length > 0);
+      for (const e of p.events) assert.deepEqual([e.clientX, e.clientY], [105, 65], `${button} ${e.type} at the requested point`);
+      const down = p.events.find((e) => e.type === 'mousedown');
+      assert.equal(down.button, button === 'right' ? 2 : 0);
+      assert.equal(p.events.at(-1).type, button === 'right' ? 'contextmenu' : 'click');
+    } finally { server.close(); }
+  }
+});
+
+test('generated click code, run in a stub page: a point clipped by the viewport is never clicked', async () => {
+  const p = pointerPage({ rect: { x: 780, y: 10, w: 40, h: 20 } });
+  const { server, port } = await startMock({ onEval: (code) => p.run(code) });
+  try {
+    const page = await openPage(port);
+    await page.locator('.pad').click({ position: { x: 10, y: 5 }, timeout: 300 });
+    assert.deepEqual([p.events[0].clientX, p.events[0].clientY], [790, 15], 'the visible part is clickable');
+    p.events.length = 0;
+    await assert.rejects(() => page.locator('.pad').click({ position: { x: 30, y: 5 }, timeout: 300 }), /click/);
+    assert.equal(p.events.length, 0, 'nothing dispatched past the viewport edge');
+  } finally { server.close(); }
+});

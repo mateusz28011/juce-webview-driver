@@ -1456,8 +1456,8 @@ export class Locator {
 
   // Wait until actionable, then dispatch. The dispatch re-checks the hit point (the
   // explicit `position`, when given); if the target stopped being hittable in
-  // between (a re-render, an overlay), it reports 'not-hittable' and the wait
-  // starts over until the timeout.
+  // between (a re-render, an overlay), it reports 'not-hittable', or 'gone' when
+  // the element itself was replaced, and the wait starts over until the timeout.
   private async _pointerAction(what: string, code: (onEl: boolean) => string,
                                { needEnabled = true, force, timeout, position = null }: ActionOptions & { needEnabled?: boolean; position?: Position | null }): Promise<void> {
     const deadline = Date.now() + (timeout ?? this.page.defaultTimeout);
@@ -1465,7 +1465,10 @@ export class Locator {
       await this._waitStable({ needEnabled, force, timeout: Math.max(deadline - Date.now(), 0), what, position });
       const r = await this.page.session.evalWvd(code(!!force));
       if (r === 'ok') return;
-      if (r !== 'not-hittable' || Date.now() >= deadline) throw new Error(`${what} failed on ${JSON.stringify(this.selector)}: ${r}`);
+      // Both outcomes come before any event is dispatched, so the gesture can
+      // safely start over: the hit point vanished, or a rerender replaced the
+      // element between the actionability check and the dispatch.
+      if ((r !== 'not-hittable' && r !== 'gone') || Date.now() >= deadline) throw new Error(`${what} failed on ${JSON.stringify(this.selector)}: ${r}`);
     }
   }
 
