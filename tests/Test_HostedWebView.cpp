@@ -39,8 +39,10 @@
 
 #include <cmath>
 #include <cstring>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -486,6 +488,77 @@ Files topLayerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
+// What runChild saw of a child process.
+struct ChildRun
+{
+    bool started = false;    // the process was launched
+    bool finished = false;   // it ended on its own within the timeout
+    bool terminated = false; // it ended at all (on its own, or killed)
+    bool collected = false;  // its output was read to EOF
+    juce::uint32 exitCode = 0;
+    juce::String output;     // stdout and stderr, as far as read
+};
+
+// Runs a child process while this thread pumps the message loop, for at most
+// timeoutMs, then kills it. Every wait is bounded: a child that a kill does not
+// end, or a pipe that a process the child started keeps open, cannot hold the
+// runner past timeoutMs + kKillWaitMs + kDrainWaitMs.
+constexpr int kKillWaitMs = 10000, kDrainWaitMs = 2000;
+ChildRun runChild (const juce::StringArray& args, int timeoutMs)
+{
+    // Shared with the reader thread, which may outlive this call (detached below).
+    struct Shared
+    {
+        juce::ChildProcess process;
+        std::mutex mutex;
+        std::string output;
+        std::atomic<bool> eof { false };
+    };
+    auto shared = std::make_shared<Shared>();
+
+    ChildRun run;
+    run.started = shared->process.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr);
+    if (! run.started)
+        return run;
+
+    // Drain the pipe while the client runs (a full pipe would stall it). One byte
+    // per read: JUCE's read waits until the buffer is full or the pipe ends, so
+    // this keeps everything written so far readable, whenever the wait gives up.
+    std::thread drain ([shared]
+    {
+        char c;
+        while (shared->process.readProcessOutput (&c, 1) == 1)
+        {
+            std::lock_guard<std::mutex> lk (shared->mutex);
+            shared->output.push_back (c);
+        }
+        shared->eof = true;
+    });
+
+    run.finished = pumpUntil ([&] { return ! shared->process.isRunning(); }, timeoutMs);
+    run.terminated = run.finished;
+    if (! run.finished && shared->process.kill())
+        run.terminated = shared->process.waitForProcessToFinish (kKillWaitMs); // reaps it
+
+    // EOF comes once every writer is gone: the child, and whatever it started.
+    const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) kDrainWaitMs;
+    while (! shared->eof && juce::Time::getMillisecondCounter() < deadline)
+        juce::Thread::sleep (5);
+    run.collected = shared->eof;
+    if (run.collected)
+        drain.join();
+    else
+        drain.detach(); // blocked on a pipe someone else holds; it owns what it uses
+
+    {
+        std::lock_guard<std::mutex> lk (shared->mutex);
+        run.output = juce::String::fromUTF8 (shared->output.data(), (int) shared->output.size());
+    }
+    if (run.terminated)
+        run.exitCode = shared->process.getExitCode();
+    return run;
+}
+
 // Runs a client script (tests/hosted/*.mjs) on Node against page while this
 // thread pumps the message loop the bridge's evals run on, and returns the JSON
 // object it printed last.
@@ -495,28 +568,15 @@ juce::var runClientScript (HostedPage& page, const char* nodePath, const char* s
     if (! node.existsAsFile())
         FAIL (("node not found at " + node.getFullPathName()).toStdString());
 
-    juce::ChildProcess client;
-    REQUIRE (client.start (juce::StringArray { node.getFullPathName(), script.getFullPathName(),
-                                               page.discoveryFile().getFullPathName() },
-                           juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr));
-    // Drain the pipe while the client runs (a full pipe would stall it); the read
-    // ends at EOF, once the client has exited or been killed.
-    juce::String output;
-    std::thread drain ([&] { output = client.readAllProcessOutput(); });
-    const bool finished = pumpUntil ([&] { return ! client.isRunning(); }, 60000);
-    bool terminated = finished;
-    if (! finished)
-    {
-        client.kill();
-        terminated = client.waitForProcessToFinish (10000); // reaps it
-    }
-    drain.join(); // the killed client's end of the pipe is closed: EOF
-    INFO ("client output: " << output);
-    REQUIRE (terminated);
-    REQUIRE (finished);
-    CHECK (client.getExitCode() == 0);
+    const auto run = runChild ({ node.getFullPathName(), script.getFullPathName(), page.discoveryFile().getFullPathName() }, 60000);
+    INFO ("client output: " << run.output);
+    REQUIRE (run.started);
+    REQUIRE (run.terminated);
+    REQUIRE (run.finished);
+    CHECK (run.collected);
+    CHECK (run.exitCode == 0);
 
-    const auto line = juce::StringArray::fromLines (output.trim()).strings.getLast();
+    const auto line = juce::StringArray::fromLines (run.output.trim()).strings.getLast();
     const auto result = juce::JSON::parse (line);
     REQUIRE (result.isObject());
     CHECK (result.getProperty ("error", {}).toString().isEmpty());
@@ -901,6 +961,44 @@ TEST_CASE ("A hosted WebView under a CSP without 'unsafe-eval' evaluates and kee
 
         CHECK_FALSE (page.tookFocus());
     }
+}
+
+// The runner of the client scripts: a child that outlives its timeout is killed,
+// and the runner returns within a bound, with the output read so far, even when
+// a process the child started keeps the output pipe open after the kill.
+TEST_CASE ("The hosted test runner kills a child at its timeout and returns within a bound",
+           "[hosted][runner]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE)
+    FAIL ("node was not found at configure time: this case runs a Node child");
+   #else
+    const juce::String node (WVD_NODE_EXECUTABLE);
+
+    // A child that never ends, and one whose grandchild holds the pipe for 30 s.
+    const juce::String hangs = "process.stdout.write('started\\n'); setInterval(() => {}, 1000);";
+    const juce::String holds = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],"
+                               " { stdio: ['ignore', 'inherit', 'inherit'] });"
+                               " process.stdout.write('started ' + c.pid + '\\n'); setInterval(() => {}, 1000);";
+    for (const auto& code : { hangs, holds })
+    {
+        INFO (code);
+        const auto t0 = juce::Time::getMillisecondCounter();
+        const auto run = runChild ({ node, "-e", code }, 2000);
+        const auto elapsed = juce::Time::getMillisecondCounter() - t0;
+
+        // The grandchild: ended here, whatever the runner did.
+        const auto grandchild = run.output.fromFirstOccurrenceOf ("started ", false, false).getIntValue();
+        if (grandchild > 0)
+            runChild ({ node, "-e", "try { process.kill(" + juce::String (grandchild) + ", 'SIGKILL') } catch (e) {}" }, 10000);
+
+        INFO ("output: " << run.output << ", " << (int) elapsed << " ms");
+        CHECK (run.started);
+        CHECK_FALSE (run.finished);
+        CHECK (run.terminated);
+        CHECK (run.output.startsWith ("started"));
+        CHECK (elapsed < 15000);
+    }
+   #endif
 }
 
 TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, and reveals a clipped target by native scrolling",
