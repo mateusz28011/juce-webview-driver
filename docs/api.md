@@ -182,8 +182,10 @@ underlying connection; its shape is internal).
 JavaScript and return its (small) JSON value. It does **not** await a promise:
 what comes back for one depends on the platform and is never its value (use
 [`evaluateAsync`](#pageevaluateasyncexpr-options)). A value
-of `undefined` resolves to `undefined` on macOS and Linux and to `null` on Windows,
-where WebView2 serialises a top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)). Values over ~100 KB stall WKWebView: use
+of `undefined` resolves to `undefined` everywhere when `code` is one expression
+statement (`void 0`, `f()`, `void 0; // done`); on Windows a script of several
+statements or a declaration still resolves to `null`, since WebView2 serialises a
+top-level `undefined` as `null` ([#30](https://github.com/mateusz28011/juce-webview-driver/issues/30)). Values over ~100 KB stall WKWebView: use
 [`readBig`](#pagereadbigexpr-options). Rejects with `BridgeOpError` (`EVAL_ERROR`)
 on a thrown error (WKWebView; WebView2 reports `null`).
 

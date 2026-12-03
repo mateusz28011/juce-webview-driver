@@ -63,6 +63,9 @@ commit comparisons are available from the linked GitHub Releases.
 
 ### Changed
 
+- The decimal-comma `startedAt` case in `tests/Test_WebViewDriver.cpp` carries
+  the hidden tag `[.locale]`, so a project that compiles the file into its own
+  suite does not need that locale; this repo's ctest runs it explicitly.
 - The tests and the demo plugin fetch JUCE 9.0.6 (was 9.0.4); the module is
   verified with 9.0.6. JUCE 8 remains supported: CI builds and runs the unit
   tests against 8.0.12.
@@ -123,7 +126,11 @@ commit comparisons are available from the linked GitHub Releases.
   (`void 0`, `void 0; // done`, `ok ? void 0 : f()`); the script still runs
   once, as a script of the page, in the order evaluations were sent, and works
   under a CSP without `'unsafe-eval'`. A script of several statements or a
-  declaration (`var x = 1; void 0`) still resolves to `null` there.
+  declaration (`var x = 1; void 0`) still resolves to `null` there. The Windows
+  host now runs evals one at a time: a plain expression takes one WebView2
+  `ExecuteScript` call, a statement script up to seven. A call unanswered for
+  30 s fails its eval and the evals queued behind it, and later evals run as
+  usual.
 
 ## [0.8.1] - 2026-10-13
 
