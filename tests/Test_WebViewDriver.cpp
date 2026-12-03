@@ -692,6 +692,27 @@ TEST_CASE ("keepUndefined runs one evaluation at a time, in the order they arriv
     REQUIRE (finished == std::vector<juce::String> { "first", "second" });
 }
 
+TEST_CASE ("keepUndefined finds the semicolons of a large statement script in linear time",
+           "[webview_driver][eval_completion]")
+{
+    // About 1 MB with one semicolon near the start: the scan for cut points walks
+    // the whole script. Indexing a UTF-8 String per position made it quadratic.
+    const juce::String code = "var big = 1;" + juce::String::repeatedString (" ", 1 << 20) + "big";
+    ScriptedEvaluator page;
+    page.answers = { answer ({}), answer ({}), answer ({}), answer (1) };
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    auto out = evaluateKeepingUndefined (page, code);
+    const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - start;
+
+    REQUIRE (out.ok);
+    REQUIRE ((int) out.value == 1);
+    REQUIRE (page.scripts.size() == 4);                        // tagged, parse-only, one cut, as written
+    REQUIRE (page.scripts[2].contains ("(a.\n" + code.substring (12, 40)));
+    REQUIRE (page.scripts[3] == code);
+    CHECK (elapsedMs < 5000.0);
+}
+
 TEST_CASE ("WebViewDriver eval_big reassembles a large result in one request",
            "[webview_driver][bridge]")
 {
