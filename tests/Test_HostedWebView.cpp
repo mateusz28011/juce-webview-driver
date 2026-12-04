@@ -1217,16 +1217,18 @@ TEST_CASE ("Without :modal, the client clicks only what is drawn: a hidden model
     }
 
     // Slotted into a modeless dialog whose box hides it: only the shadow host,
-    // outside the dialog in the flat tree, is under it. No event, with or
-    // without a position.
-    for (const auto* key : { "slotted", "slottedAt" })
-    {
-        INFO (key);
-        const auto slotted = result.getProperty (key, {});
-        CHECK_FALSE ((bool) slotted.getProperty ("hit", true));
-        CHECK (slotted.getProperty ("result", {}).toString() != "clicked");
-        CHECK (juce::JSON::toString (slotted.getProperty ("clicks", {}), true) == "[]");
-    }
+    // outside the dialog in the flat tree, is under it, so no event lands
+    // there. Without a position there is no click. With one, the point is
+    // hidden where the modeless dialog is drawn, so the box is scrolled until
+    // it shows and the target itself is clicked.
+    const auto slotted = result.getProperty ("slotted", {});
+    CHECK_FALSE ((bool) slotted.getProperty ("hit", true));
+    CHECK (slotted.getProperty ("result", {}).toString() != "clicked");
+    CHECK (juce::JSON::toString (slotted.getProperty ("clicks", {}), true) == "[]");
+    const auto slottedAt = result.getProperty ("slottedAt", {});
+    CHECK_FALSE ((bool) slottedAt.getProperty ("hit", true)); // before the click, as it stood
+    CHECK (slottedAt.getProperty ("result", {}).toString() == "clicked");
+    CHECK (juce::JSON::toString (slottedAt.getProperty ("clicks", {}), true) == "[\"in-slot\"]");
     CHECK_FALSE (page.tookFocus());
    #endif
 }
