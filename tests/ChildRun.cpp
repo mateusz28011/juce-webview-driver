@@ -358,42 +358,53 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
 
    #if defined (__linux__)
     // The subreaper ends everything below it, on its own once the child ends
-    // or when told to stop; its exit code says how (HostedMain.cpp).
+    // or when told to stop; its exit code says how (HostedMain.cpp). It takes
+    // at most kChildKillWaitMs to kill; past that (and a second), a SIGKILL of
+    // its group is the last resort, which has the rest of the budget.
     if (! childEnded)
         kill (pid, SIGTERM);
-    while (! childEnded && ! (childEnded = reaped()) && Clock::now() < treeDeadline)
+    const auto stopDeadline = after (kChildKillWaitMs + 1000);
+    while (! childEnded && ! (childEnded = reaped()) && Clock::now() < stopDeadline)
         nap (2);
     if (! childEnded)
     {
-        kill (-pid, SIGKILL); // a last resort: it did not end
+        kill (-pid, SIGKILL);
         while (! (childEnded = reaped()) && Clock::now() < treeDeadline)
             nap (2);
     }
     const int code = childEnded && WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+    // Stopped before it installed its handler: it started nothing yet.
+    const bool stoppedEarly = childEnded && WIFSIGNALED (status) && WTERMSIG (status) == SIGTERM;
     if (code == 123)
-        run.started = false; // the subreaper could not start the child
+        run.started = false; // the subreaper could not start the child (or exec it)
     run.finished = (code >= 0 && code <= 120) || code == 122;
     if (run.finished)
         run.exitCode = code == 122 ? 0 : code == 120 ? 128 : code; // 120: it died of a signal
     while (! groupGone() && Clock::now() < treeDeadline)
         nap (5);
-    run.terminated = code >= 0 && code != 123 && code != 124 && groupGone();
+    run.terminated = ((code >= 0 && code != 123 && code != 124) || stoppedEarly) && groupGone();
    #else
     run.finished = childEnded;
     // The whole group and every descendant seen, finished or not: nothing the
-    // child started outlives the run.
-   #if defined (__APPLE__)
-    if (! childEnded)
-        tree.track (pid);
-    for (auto descendant : tree.alive()) // only a pid that still names the process seen
-        kill (descendant, SIGKILL);
-   #endif
-    kill (-pid, SIGKILL);
+    // child started outlives the run. Kills the group and every descendant seen that still runs (a pid that
+    // still names the process seen), looking for new ones first: the known
+    // ones and, while it is unreaped, the child.
+    auto killTree = [&]
+    {
+       #if defined (__APPLE__)
+        tree.track (childEnded ? 0 : pid);
+        for (auto descendant : tree.alive())
+            kill (descendant, SIGKILL);
+       #endif
+        kill (-pid, SIGKILL);
+    };
+    killTree();
     while (! childEnded && ! (childEnded = reaped()) && Clock::now() < treeDeadline)
         nap (2);
     auto treeGone = [&]
     {
        #if defined (__APPLE__)
+        killTree(); // one started meanwhile is killed too
         if (! tree.alive().empty())
             return false;
        #endif

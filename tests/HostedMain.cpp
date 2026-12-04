@@ -23,7 +23,7 @@
       120  the workload died of a signal;
       121  the deadline passed (the workload was killed);
       122  the workload passed but left processes behind (killed);
-      123  the subreaper could not start;
+      123  the subreaper could not start (or, with --exec, exec the program);
       124  something below it would not die within the kill deadline;
       125  the subreaper was told to stop.
     It uses no JUCE: nothing of the workload's GUI stack runs in it.
@@ -47,6 +47,7 @@ extern "C" int juce_gtkWebkitMain (int argc, const char* const* argv);
  #include <cstring>
  #include <ctime>
  #include <dirent.h>
+ #include <fcntl.h>
  #include <sys/prctl.h>
  #include <sys/wait.h>
  #include <unistd.h>
@@ -125,6 +126,12 @@ int runAsSubreaper (int argc, char* argv[])
     workloadArgs.insert (workloadArgs.end(), argv + 3, argv + argc);
     workloadArgs.push_back (nullptr);
 
+    // --exec: a byte down this pipe (closed by a successful exec) says the
+    // exec failed, so nothing started.
+    int execFailed[2] = { -1, -1 };
+    if (exec && pipe2 (execFailed, O_CLOEXEC) != 0)
+        return 123;
+
     const auto workload = fork();
     if (workload < 0)
         return 123;
@@ -135,10 +142,30 @@ int runAsSubreaper (int argc, char* argv[])
         signal (SIGHUP, SIG_DFL);
         prctl (PR_SET_PDEATHSIG, 0);
         if (exec)
+        {
+            close (execFailed[0]);
             execv (argv[4], argv + 4);
+            const char failed = 1;
+            [[maybe_unused]] const auto written = write (execFailed[1], &failed, 1);
+        }
         else
+        {
             execv ("/proc/self/exe", workloadArgs.data());
+        }
         _exit (127);
+    }
+    if (exec)
+    {
+        close (execFailed[1]);
+        char failed = 0;
+        ssize_t got;
+        while ((got = read (execFailed[0], &failed, 1)) < 0 && errno == EINTR) {}
+        close (execFailed[0]);
+        if (got == 1)
+        {
+            waitpid (workload, nullptr, 0); // it exits at once
+            return 123;
+        }
     }
 
     // Wait for the workload, reaping the orphans that come here meanwhile.
