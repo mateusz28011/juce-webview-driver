@@ -8,7 +8,10 @@
     from the component's resource provider. A page counts as ready once the
     component's pageFinishedLoading callback has fired and the page's own script
     has sent a native `fixtureReady` event; the message loop is pumped until those
-    callbacks arrive, with a watchdog that reports which one never came.
+    callbacks arrive, with a watchdog that reports which one never came. On
+    Windows a WebView2 that loads nothing before the watchdog fires is replaced
+    by a new one once (a cold runtime start, not the page), and HostedMain.cpp
+    starts one WebView2 before the cases run.
 
     The window is click-through, takes no keyboard focus, has no taskbar entry and
     sits beyond every display. Its placement is checked on the hidden peer before
@@ -39,6 +42,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -173,8 +177,9 @@ enum class Evaluator { asConnected, webView2Style, webView2StyleAfd313f };
 class HostedPage : private juce::FocusChangeListener
 {
 public:
-    HostedPage (Files filesIn, Evaluator evaluator)
+    HostedPage (Files filesIn, Evaluator evaluatorIn)
         : files (std::move (filesIn)),
+          evaluator (evaluatorIn),
           bridge (std::make_shared<WebViewDriver>()),
           browser (std::make_unique<FixtureBrowser> (webview_driver::withCapture (options(), bridge)))
     {
@@ -246,9 +251,25 @@ public:
         if (setupProblem.isNotEmpty()) return setupProblem;
         if (port == 0)                 return "the bridge did not start";
 
-        if (! pumpUntil ([this] { return browser->loads > 0 && pageReady; }))
-            return browser->loads == 0 ? "pageFinishedLoading never fired"
-                                       : "the page's script never sent fixtureReady";
+        const auto ready = [this] { return browser->loads > 0 && pageReady; };
+        auto opened = pumpUntil (ready);
+        juce::String retried;
+       #if JUCE_WINDOWS
+        // A WebView2 that never loads its first page has met a cold runtime, not
+        // the page: start a new one once. A page that loaded but whose script never
+        // reported is not retried.
+        if (! opened && browser->loads == 0)
+        {
+            std::printf ("hosted fixture: no page load within %d s; retrying with a new WebView2\n", watchdogMs / 1000);
+            std::fflush (stdout);
+            recreateBrowser();
+            opened = pumpUntil (ready);
+            retried = " (also on a second WebView2, started after the first never loaded)";
+        }
+       #endif
+        if (! opened)
+            return (browser->loads == 0 ? "pageFinishedLoading never fired"
+                                        : "the page's script never sent fixtureReady") + retried;
 
         if (! socket.connect ("127.0.0.1", port, 2000))
             return "could not connect to the bridge";
@@ -372,9 +393,38 @@ public:
     void reconnect() { installEvaluator (Evaluator::webView2Style); }
 
 private:
+   #if JUCE_WINDOWS
+    /** Replaces the WebView with a new one in a user data folder of its own,
+        wired to the bridge as the first was, and loads the page again. */
+    void recreateBrowser()
+    {
+        holder.removeChildComponent (browser.get());
+        browser.reset();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
+        userDataFolder.deleteRecursively();
+        userDataFolder = newUserDataFolder();
+        pageReady = false;
+
+        browser = std::make_unique<FixtureBrowser> (webview_driver::withCapture (options(), bridge));
+        browser->setWantsKeyboardFocus (false);
+        holder.addAndMakeVisible (*browser);
+        browser->setBounds (holder.getLocalBounds());
+        webview_driver::connect (*bridge, *browser, holder);
+        if (evaluator != Evaluator::asConnected)
+            installEvaluator (evaluator);
+        browser->goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
+    }
+
+    static juce::File newUserDataFolder()
+    {
+        return juce::File::getSpecialLocation (juce::File::tempDirectory)
+                   .getNonexistentChildFile ("wvd_hosted_webview2_" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()), "", false);
+    }
+   #endif
+
     // keepUndefined over the WebView's own evaluator (on Windows, WebView2's,
     // as connect() wires it), with every request it sends recorded.
-    void installEvaluator (Evaluator evaluator)
+    void installEvaluator (Evaluator kind)
     {
         WebViewDriver::EvalFn recorded = [this, inner = webView2StyleEvaluator (*browser)] (const juce::String& script, WebViewDriver::EvalCallback cb) mutable
         {
@@ -384,7 +434,7 @@ private:
             else
                 inner (script, std::move (cb));
         };
-        bridge->setEvalFunction (evaluator == Evaluator::webView2Style
+        bridge->setEvalFunction (kind == Evaluator::webView2Style
                                      ? webview_driver::detail::keepUndefined (std::move (recorded))
                                      : webview_driver::reference_afd313f::keepUndefined (std::move (recorded)));
     }
@@ -421,11 +471,11 @@ private:
 
     juce::Component holder;
     Files files;
+    Evaluator evaluator;
    #if JUCE_WINDOWS
     // Each page's own: a WebView2 environment created while the previous
     // page's browser process still holds a shared folder may never finish.
-    juce::File userDataFolder = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                                    .getNonexistentChildFile ("wvd_hosted_webview2_" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()), "", false);
+    juce::File userDataFolder = newUserDataFolder();
    #endif
     std::shared_ptr<WebViewDriver> bridge;
     std::unique_ptr<FixtureBrowser> browser;

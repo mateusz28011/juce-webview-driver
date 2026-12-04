@@ -27,12 +27,103 @@
       124  something below it would not die within the kill deadline;
       125  the subreaper was told to stop.
     It uses no JUCE: nothing of the workload's GUI stack runs in it.
+
+    On Windows, before the cases run, one WebView2 is started, loads a page and
+    is torn down (warmUpWebView2): the first WebView2 a process creates on a
+    fresh machine waits for the runtime and its browser process to start, which
+    can take longer than a case's watchdog. The time it took is printed.
   ==============================================================================
 */
 
 #define CATCH_CONFIG_RUNNER
 #include <catch2/catch_session.hpp>
 #include <juce_gui_extra/juce_gui_extra.h>
+
+#if JUCE_WINDOWS
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
+ #include <optional>
+ #include <vector>
+
+namespace
+{
+/** Starts one WebView2 the way the hosted cases do (WebView2 backend, a user data
+    folder of its own, a page from the resource provider, an off-display window
+    that takes no focus), waits up to two minutes for its first page and tears it
+    down, so the cases meet a runtime that has started once. Reports how long it
+    took; a timeout is reported and the cases then run and decide. */
+void warmUpWebView2()
+{
+    constexpr int budgetMs = 120000;
+
+    struct Browser : juce::WebBrowserComponent
+    {
+        using WebBrowserComponent::WebBrowserComponent;
+        bool loaded = false;
+        void pageFinishedLoading (const juce::String&) override { loaded = true; }
+    };
+
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    if (displays.displays.isEmpty())
+    {
+        std::printf ("hosted fixture: WebView2 warm-up skipped: no display\n");
+        std::fflush (stdout);
+        return;
+    }
+
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getNonexistentChildFile ("wvd_hosted_webview2_warmup_" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()), "", false);
+    const auto options = juce::WebBrowserComponent::Options{}
+                             .withBackend (juce::WebBrowserComponent::Options::Backend::webview2)
+                             .withWinWebView2Options (juce::WebBrowserComponent::Options::WinWebView2{}.withUserDataFolder (folder))
+                             .withNativeIntegrationEnabled()
+                             .withKeepPageLoadedWhenBrowserIsHidden()
+                             .withResourceProvider ([] (const juce::String&) -> std::optional<juce::WebBrowserComponent::Resource>
+                             {
+                                 const char* page = "<!doctype html><html><head><title>wvd warm-up</title></head><body></body></html>";
+                                 std::vector<std::byte> data ((const std::byte*) page, (const std::byte*) page + std::strlen (page));
+                                 return juce::WebBrowserComponent::Resource { std::move (data), "text/html" };
+                             });
+
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    juce::Component holder;
+    auto browser = std::make_unique<Browser> (options);
+    holder.setWantsKeyboardFocus (false);
+    browser->setWantsKeyboardFocus (false);
+    holder.addAndMakeVisible (*browser);
+    holder.setSize (480, 320);
+    browser->setBounds (holder.getLocalBounds());
+
+    const auto screens = displays.getTotalBounds (false);
+    holder.setTopLeftPosition (screens.getRight() + 2000, screens.getBottom() + 2000);
+    holder.setVisible (false);
+    holder.addToDesktop (juce::ComponentPeer::windowIsTemporary
+                         | juce::ComponentPeer::windowIgnoresKeyPresses
+                         | juce::ComponentPeer::windowIgnoresMouseClicks);
+    holder.setVisible (true);
+    browser->goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
+
+    const auto deadline = started + budgetMs;
+    while (! browser->loaded && juce::Time::getMillisecondCounterHiRes() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+    const auto loadSeconds = (juce::Time::getMillisecondCounterHiRes() - started) / 1000.0;
+
+    if (browser->loaded)
+        std::printf ("hosted fixture: WebView2 warm-up loaded its first page in %.1f s\n", loadSeconds);
+    else
+        std::printf ("hosted fixture: WebView2 warm-up: no page loaded within %d s; the cases run anyway\n", budgetMs / 1000);
+    std::fflush (stdout);
+
+    // Torn down as a case's page is: WebView2 closes its controller and browser
+    // process through posted messages, so let them run.
+    browser.reset();
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
+    holder.removeFromDesktop();
+    folder.deleteRecursively(); // best effort, as for a case's folder
+}
+} // namespace
+#endif
 
 #if JUCE_LINUX || JUCE_BSD
 extern "C" int juce_gtkWebkitMain (int argc, const char* const* argv);
@@ -242,5 +333,8 @@ int main (int argc, char* argv[])
    #endif
 
     juce::ScopedJuceInitialiser_GUI juceInit;
+   #if JUCE_WINDOWS
+    warmUpWebView2();
+   #endif
     return Catch::Session().run (argc, argv);
 }
