@@ -190,5 +190,6 @@ else()
     endif()
 
     add_test(NAME webview_driver_hosted_tests COMMAND webview_driver_hosted_tests)
-    set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 300)
+    # On Windows the run starts with a WebView2 warm-up of up to two minutes.
+    set_tests_properties(webview_driver_hosted_tests PROPERTIES TIMEOUT 480)
 endif()

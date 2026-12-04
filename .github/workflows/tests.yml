@@ -118,9 +118,10 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a ctest --test-dir build/test -C Release --output-on-failure
 
+      # Verbose so a passing run shows the hosted fixture's WebView2 warm-up time.
       - name: Test
         if: runner.os != 'Linux'
-        run: ctest --test-dir build/test -C Release --output-on-failure
+        run: ctest --test-dir build/test -C Release --output-on-failure --verbose
 
   # The demo plugin (examples/demo-plugin) must keep compiling on every platform.
   # Build only: running it needs a desktop session (and, for screenshots, the
