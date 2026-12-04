@@ -115,8 +115,16 @@ int runAsSubreaper (int argc, char* argv[])
     struct sigaction stop {};
     stop.sa_handler = [] (int) { stopRequested = 1; };
     sigemptyset (&stop.sa_mask);
+    sigset_t stopSignals;
+    sigemptyset (&stopSignals);
     for (auto sig : { SIGTERM, SIGINT, SIGHUP })
+    {
         sigaction (sig, &stop, nullptr);
+        sigaddset (&stopSignals, sig);
+    }
+    // Told to stop however the parent left them: a blocked one would never
+    // arrive (and a pending one arrives here, before anything starts).
+    sigprocmask (SIG_UNBLOCK, &stopSignals, nullptr);
 
     // Stop when the test that started this process dies.
     if (prctl (PR_SET_CHILD_SUBREAPER, 1) != 0 || prctl (PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() == 1)
@@ -132,14 +140,19 @@ int runAsSubreaper (int argc, char* argv[])
     if (exec && pipe2 (execFailed, O_CLOEXEC) != 0)
         return 123;
 
+    // Told to stop before the workload starts: start nothing. The stop signals
+    // wait from this check until fork() has returned, so one is either seen
+    // here or arrives after the workload exists (and the wait below kills it).
+    sigprocmask (SIG_BLOCK, &stopSignals, nullptr);
+    if (stopRequested)
+        return 125;
     const auto workload = fork();
-    if (workload < 0)
-        return 123;
     if (workload == 0)
     {
         signal (SIGTERM, SIG_DFL);
         signal (SIGINT, SIG_DFL);
         signal (SIGHUP, SIG_DFL);
+        sigprocmask (SIG_UNBLOCK, &stopSignals, nullptr);
         prctl (PR_SET_PDEATHSIG, 0);
         if (exec)
         {
@@ -154,6 +167,9 @@ int runAsSubreaper (int argc, char* argv[])
         }
         _exit (127);
     }
+    sigprocmask (SIG_UNBLOCK, &stopSignals, nullptr);
+    if (workload < 0)
+        return 123;
     if (exec)
     {
         close (execFailed[1]);
@@ -163,7 +179,8 @@ int runAsSubreaper (int argc, char* argv[])
         close (execFailed[0]);
         if (got == 1)
         {
-            waitpid (workload, nullptr, 0); // it exits at once
+            // It exits at once; a stop signal (no SA_RESTART) must not leave it unreaped.
+            while (waitpid (workload, nullptr, 0) < 0 && errno == EINTR) {}
             return 123;
         }
     }
