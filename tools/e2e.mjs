@@ -466,9 +466,17 @@ export const PAGE_HELPERS = `(() => {
     }
     return v;
   };
-  // Is the viewport point (x, y) on the visible part of el? (v: visibleRect(el))
-  var shows = function (el, v, x, y) {
-    return x >= v.l && x < v.r && y >= v.t && y < v.b && inClips(clippers(el), x, y);
+  // Is the viewport point (x, y) on the visible part of el? (v: visibleRect(el,
+  // through); through: see clippers)
+  var shows = function (el, v, x, y, through) {
+    return x >= v.l && x < v.r && y >= v.t && y < v.b && inClips(clippers(el, through), x, y);
+  };
+  // As shows(), in either geometry when the walk ends at a dialog only assumed
+  // to be top layer (see unproven): a modeless one is drawn where its
+  // ancestors put it.
+  var showsAny = function (el, x, y) {
+    if (shows(el, visibleRect(el), x, y)) return true;
+    return !!clippers(el).unproven && shows(el, visibleRect(el, true), x, y, true);
   };
   // Scroll so the point pos of el is visible: each clipping container, innermost
   // first, centres the point in its scrollport on the axes where it is outside
@@ -481,11 +489,12 @@ export const PAGE_HELPERS = `(() => {
     if (typeof target.scrollBy === 'function') target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
     else { target.scrollLeft += dx; target.scrollTop += dy; }
   };
-  var revealPoint = function (el, pos) {
+  // through: see clippers.
+  var revealPoint = function (el, pos, through) {
     var at = function () { var r = el.getBoundingClientRect(); return { x: r.left + pos.x, y: r.top + pos.y }; };
-    var cl = clippers(el);
+    var cl = clippers(el, through);
     for (var i = 0; i < cl.length; i++) {
-      var p = cl[i].p, sp = scrollport(p), pt = at(), lp = toLocal(sp.m, pt.x, pt.y), b = sp.box;
+      var p = cl[i].p, sp = scrollport(p, cl.through), pt = at(), lp = toLocal(sp.m, pt.x, pt.y), b = sp.box;
       if (!lp) continue;
       var dx = cl[i].x && (lp.x < b.l || lp.x >= b.r) ? lp.x - (b.l + b.r) / 2 : 0;
       var dy = cl[i].y && (lp.y < b.t || lp.y >= b.b) ? lp.y - (b.t + b.b) / 2 : 0;
@@ -546,7 +555,8 @@ export const PAGE_HELPERS = `(() => {
   // Returns the first reachable point and the element under it, or null.
   // With pos ({x, y}: CSS px from the top-left of el's bounding client rect, i.e.
   // after transforms) ONLY that point is tested: it must lie in the visible part
-  // of the box, and what is topmost there must reach el (see reaches).
+  // of the box (in either geometry for a dialog only assumed to be top layer,
+  // as without a position), and what is topmost there must reach el (see reaches).
   // The generated action code calls hitAt/revealAt/stateAt: closures over this
   // bundle's own functions, so an older client that re-injects its bundle (and
   // so replaces hitPoint/visibleRect/state with versions that ignore pos) cannot
@@ -559,7 +569,7 @@ export const PAGE_HELPERS = `(() => {
         var b = el.getBoundingClientRect();
         if (!(pos.x >= 0 && pos.y >= 0 && pos.x < b.width && pos.y < b.height)) return null;
         var px = b.left + pos.x, py = b.top + pos.y;
-        if (!(px >= v.l && px < v.r && py >= v.t && py < v.b && inClips(cl, px, py))) return null;
+        if (!showsAny(el, px, py)) return null;
         var at = document.elementFromPoint(px, py);
         return at && reaches(el, at) ? { x: px, y: py, top: at } : null;
       }
@@ -607,7 +617,7 @@ export const PAGE_HELPERS = `(() => {
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
         // A point outside the box is never hit (see hitAt): no scroll helps.
-        if (pos) return pos.x >= 0 && pos.y >= 0 && pos.x < r.width && pos.y < r.height && !shows(el, v, r.left + pos.x, r.top + pos.y);
+        if (pos) return pos.x >= 0 && pos.y >= 0 && pos.x < r.width && pos.y < r.height && !showsAny(el, r.left + pos.x, r.top + pos.y);
         if (v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5) return true;
         // visibleRect bounds a rotated or skewed scrollport by its bounding rect:
         // the box is unclipped only if its corners (as drawn, half a pixel in)
@@ -625,7 +635,13 @@ export const PAGE_HELPERS = `(() => {
         return false;
       };
       if (!clipped()) return false;
-      if (pos) { revealPoint(el, pos); return true; }
+      if (pos) {
+        revealPoint(el, pos);
+        // Still hidden under a dialog only assumed to be top layer: scroll as
+        // for a modeless one, drawn where its ancestors put it.
+        if (clipped() && clippers(el).unproven) revealPoint(el, pos, true);
+        return true;
+      }
       if (typeof el.scrollIntoView !== 'function') return false;
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       if (!clipped() && hitAt(el, pos)) return true;

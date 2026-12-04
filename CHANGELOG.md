@@ -10,7 +10,10 @@ commit comparisons are available from the linked GitHub Releases.
 - On an engine without `:modal`, a pointer action on content slotted into a
   modeless `<dialog>` that the dialog's box hides no longer lands on the shadow
   host, and a target of a modeless dialog with only a few pixels showing
-  inside the box that clips it is hit there again (as in 0.8.x).
+  inside the box that clips it is hit there again (as in 0.8.x). A pointer
+  action with a `position` on content in a scroller of such a dialog under a
+  mirrored or rotated ancestor is hit, and scrolled into view, where the
+  dialog is drawn, as an action without a `position` already was.
 - On Windows, an `eval_big` read cut short by `connect()` again is still
   cleaned up when `connect()` is called once more before the new evaluator
   completed the cleanup. On every platform, two bridges that evaluate in the

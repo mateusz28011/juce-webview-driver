@@ -508,6 +508,60 @@ test('without :modal, the scroller inside a modeless dialog under a mirrored anc
   assert.equal(W.stateAt(shown).hit, true);
 });
 
+test('without :modal, a positioned point in the scroller of a modeless dialog under a mirrored ancestor is hit where it is drawn', () => {
+  // The layout above. The point (10, 10) of `shown` is (80, 20): inside the
+  // scrollport as drawn through the mirror, where the call without a position
+  // finds it. A positioned call must take the same geometry and scroll nothing.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', scale: '-1 1' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: outer, open: true, matches: noModal, style: { position: 'absolute' } });
+  const scrolled = [];
+  const scrollBy = (o) => scrolled.push(o);
+  const inner = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: dialog, style: { overflowX: 'auto', overflowY: 'auto' },
+    offsetWidth: 100, offsetHeight: 100, clientLeft: 0, clientTop: 0, clientWidth: 50, clientHeight: 100, scrollBy });
+  const shown = el({ tag: 'BUTTON', rect: { x: 70, y: 10, w: 20, h: 20 }, parentNode: inner });
+  dialog.contains = (o) => o === dialog || o === inner || o === shown;
+  inner.contains = (o) => o === inner || o === shown;
+  outer.contains = (o) => o === outer || dialog.contains(o);
+  const efp = (x, y) => (x >= 70 && x < 90 && y >= 10 && y < 30 ? shown : x < 100 && y < 100 ? inner : body);
+  const W = installHelpers({ body, elementFromPoint: efp, viewport: { w: 800, h: 600 }, windowProps: { scrollBy } });
+  const pos = { x: 10, y: 10 };
+  const hit = W.hitAt(shown, pos);
+  assert.ok(hit, 'the positioned point, as drawn through the mirror');
+  assert.deepEqual([hit.x, hit.y, hit.top], [80, 20, shown]);
+  assert.equal(W.stateAt(shown, pos).hit, true);
+  assert.equal(W.revealAt(shown, pos), false, 'actionable as it is: nothing to scroll');
+  assert.deepEqual(scrolled, [], 'no scroller moved');
+});
+
+test('without :modal, revealAt with a position scrolls the scroller of a modeless dialog under a mirrored ancestor as drawn', () => {
+  // The layout above, with `shown` scrolled out: its point (10, 10) is drawn at
+  // (120, 20), right of the mirrored box. Scrolling the inner scroller by dx
+  // moves its content by -dx in its own coordinates, so by +dx as drawn.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', scale: '-1 1' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: outer, open: true, matches: noModal, style: { position: 'absolute' } });
+  const shownRect = { x: 110, y: 10, w: 20, h: 20 };
+  const inner = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: dialog, style: { overflowX: 'auto', overflowY: 'auto' },
+    offsetWidth: 100, offsetHeight: 100, clientLeft: 0, clientTop: 0, clientWidth: 50, clientHeight: 100,
+    scrollBy: (o) => { shownRect.x += o.left; shownRect.y -= o.top; } });
+  const shown = el({ tag: 'BUTTON', rect: shownRect, parentNode: inner });
+  dialog.contains = (o) => o === dialog || o === inner || o === shown;
+  inner.contains = (o) => o === inner || o === shown;
+  outer.contains = (o) => o === outer || dialog.contains(o);
+  const on = (x, y) => x >= shownRect.x && x < shownRect.x + shownRect.w && y >= shownRect.y && y < shownRect.y + shownRect.h;
+  const efp = (x, y) => (x < 100 && y < 100 ? (on(x, y) ? shown : inner) : body);
+  const W = installHelpers({ body, elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  const pos = { x: 10, y: 10 };
+  assert.equal(W.hitAt(shown, pos), null, 'scrolled out');
+  assert.equal(W.revealAt(shown, pos), true);
+  const hit = W.hitAt(shown, pos);
+  assert.ok(hit, `revealed where it is drawn: shown at x ${shownRect.x}`);
+  assert.equal(hit.top, shown);
+});
+
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
   const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
   const host = el({ tag: 'X-LIST', rect: { x: 0, y: 0, w: 400, h: 400 }, parentNode: body });
