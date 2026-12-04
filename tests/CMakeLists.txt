@@ -83,9 +83,9 @@ endif()
 
 enable_testing()
 add_test(NAME webview_driver_tests COMMAND webview_driver_tests)
-# Retired evaluators across JUCE's shutdown and the binary's unload
-# (ShutdownMain.cpp). Its last check runs during static destruction, after
-# main() returned, so the output decides: every check prints FAILED when it fails.
+# Retired evaluators across JUCE's shutdown (ShutdownMain.cpp). It runs JUCE
+# three times, so it has no Catch2; RunShutdownTests.cmake checks both its exit
+# code and its output.
 juce_add_console_app(webview_driver_shutdown_tests PRODUCT_NAME "webview_driver_shutdown_tests")
 target_sources(webview_driver_shutdown_tests PRIVATE ShutdownMain.cpp)
 target_compile_features(webview_driver_shutdown_tests PRIVATE cxx_std_17)
@@ -101,10 +101,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
     set_target_properties(webview_driver_shutdown_tests PROPERTIES JUCE_NEEDS_WEB_BROWSER TRUE)
     target_link_libraries(webview_driver_shutdown_tests PRIVATE juce::pkgconfig_JUCE_BROWSER_LINUX_DEPS)
 endif()
-add_test(NAME webview_driver_shutdown_tests COMMAND webview_driver_shutdown_tests)
-set_tests_properties(webview_driver_shutdown_tests PROPERTIES
-    PASS_REGULAR_EXPRESSION "unload settled and destroyed at unload"
-    FAIL_REGULAR_EXPRESSION "FAILED")
+add_test(NAME webview_driver_shutdown_tests
+         COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:webview_driver_shutdown_tests>
+                 -P ${CMAKE_CURRENT_LIST_DIR}/RunShutdownTests.cmake)
 
 # Hidden from the default run because it needs a decimal-comma locale (on Linux:
 # sudo locale-gen de_DE.UTF-8); here it must run, and fails without one.
