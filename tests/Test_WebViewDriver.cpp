@@ -999,16 +999,31 @@ TEST_CASE ("Evaluators retired on workers before the posted release runs share t
     CHECK (d->settledOn == std::this_thread::get_id());
 }
 
+namespace
+{
+webview_driver::detail::RetiredEvaluatorsDrain* registeredDrain()
+{
+    auto& r = webview_driver::detail::RetiredEvaluators::get();
+    std::lock_guard<std::mutex> lk (r.mutex);
+    return r.drainAtShutdown;
+}
+} // namespace
+
 // A refused post is tried again by the next retirement, and what is held is
-// released by JUCE's shutdown on the message thread (DeletedAtShutdown), so a
-// plugin unload or the leak detector finds nothing held. An evaluator retired
-// twice (a host sharing it) is held once.
+// released by JUCE's shutdown on the message thread: keepUndefined(), called
+// there, registered the drain (a DeletedAtShutdown) before anything could be
+// held, so a plugin unload or the leak detector finds nothing held. A worker
+// retirement registers none of its own. An evaluator retired twice (a host
+// sharing it) is held once.
 TEST_CASE ("Evaluators held after a refused post are tried again and released at JUCE's shutdown",
            "[webview_driver][eval_completion]")
 {
     int refused = 0;
     const webview_driver::detail::PostFn refuse = [&refused] (std::function<void()> f) { f = nullptr; ++refused; return false; };
     auto a = makeRetiree(), b = makeRetiree();
+    auto* drain = registeredDrain();
+    REQUIRE (drain != nullptr); // keepUndefined registered it, here on the message thread
+
     const auto shared = a->fn;
     retireOnWorker (std::move (a->fn), refuse);
     retireOnWorker (shared, refuse); // the same evaluator again
@@ -1018,15 +1033,10 @@ TEST_CASE ("Evaluators held after a refused post are tried again and released at
     {
         std::lock_guard<std::mutex> lk (held.mutex);
         CHECK (held.held.size() == 2);
-        REQUIRE (held.drainAtShutdown != nullptr);
+        CHECK (held.drainAtShutdown == drain); // the workers made no other
     }
     CHECK (a->settledOn == std::thread::id());
 
-    webview_driver::detail::RetiredEvaluatorsDrain* drain = nullptr;
-    {
-        std::lock_guard<std::mutex> lk (held.mutex);
-        drain = held.drainAtShutdown;
-    }
     delete drain; // what JUCE's shutdown does, on the message thread
     for (auto* r : { a.get(), b.get() })
     {
@@ -1037,6 +1047,30 @@ TEST_CASE ("Evaluators held after a refused post are tried again and released at
     std::lock_guard<std::mutex> lk (held.mutex);
     CHECK (held.held.empty());
     CHECK (held.drainAtShutdown == nullptr);
+}
+
+// A DeletedAtShutdown constructed off the message thread would race JUCE's
+// shutdown, which clears its list unlocked while the MessageManager still
+// exists, and could be dropped undeleted. So a worker retirement never
+// registers the drain, even when none is registered; the message thread does.
+TEST_CASE ("A worker retirement never registers the shutdown drain",
+           "[webview_driver][eval_completion]")
+{
+    auto a = makeRetiree();
+    delete registeredDrain(); // none registered from here on (what JUCE's shutdown leaves)
+    REQUIRE (registeredDrain() == nullptr);
+
+    retireOnWorker (std::move (a->fn), [] (std::function<void()> f) { f = nullptr; return false; });
+    CHECK (registeredDrain() == nullptr);
+    CHECK (a->settledOn == std::thread::id());
+
+    webview_driver::detail::releaseRetiredEvaluators(); // the message thread
+    CHECK (a->settledOn == std::this_thread::get_id());
+    CHECK (a->destroyedOn == std::this_thread::get_id());
+
+    auto b = makeRetiree(); // keepUndefined on the message thread registers it again
+    CHECK (registeredDrain() != nullptr);
+    webview_driver::detail::retireEvaluator (std::move (b->fn), "not completed: evaluator replaced");
 }
 
 // The eval_big cleanup that goes to the bridge's current evaluator is sent
