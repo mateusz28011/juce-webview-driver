@@ -19,7 +19,7 @@
 #     cmake -S tests -B build/test -DWVD_JUCE_DIR=/path/to/JUCE
 # ==============================================================================
 cmake_minimum_required(VERSION 3.22)
-project(webview_driver_tests VERSION 0.9.0 LANGUAGES C CXX)
+project(webview_driver_tests VERSION 0.9.1 LANGUAGES C CXX)
 
 include(FetchContent)
 
