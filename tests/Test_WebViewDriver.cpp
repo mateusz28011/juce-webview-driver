@@ -32,6 +32,7 @@
 #include <clocale>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <map>
 #include <regex>
@@ -997,6 +998,74 @@ TEST_CASE ("Evaluators retired on workers before the posted release runs share t
     REQUIRE (posted.size() == 2); // released: the next retirement posts again
     posted[1]();
     CHECK (d->settledOn == std::this_thread::get_id());
+}
+
+// A retirement that joins a post JUCE then refuses is not left waiting for the
+// next retirement: the worker whose post was refused posts once more.
+TEST_CASE ("A retirement that joined a post JUCE then refused is posted again",
+           "[webview_driver][eval_completion]")
+{
+    auto a = makeRetiree(), b = makeRetiree();
+    std::vector<std::function<void()>> accepted;
+    int calls = 0;
+    webview_driver::detail::PostFn post;
+    post = [&] (std::function<void()> f)
+    {
+        if (++calls > 1)
+        {
+            accepted.push_back (std::move (f));
+            return true;
+        }
+        // While A's post is under way, B is retired on another worker: it joins that post.
+        retireOnWorker (std::move (b->fn), post);
+        f = nullptr; // then JUCE refuses A's post
+        return false;
+    };
+    retireOnWorker (std::move (a->fn), post);
+    REQUIRE (accepted.size() == 1);
+    CHECK (calls == 2);
+    accepted[0](); // the message thread runs it
+    for (auto* r : { a.get(), b.get() })
+    {
+        CHECK (r->settledOn == std::this_thread::get_id());
+        CHECK (r->destroyedOn == std::this_thread::get_id());
+    }
+}
+
+// A post refused after its release already ran, and a newer post was made,
+// leaves that newer post in place: later retirements join it.
+TEST_CASE ("A post refused late leaves the newer post in flight for later retirements to join",
+           "[webview_driver][eval_completion]")
+{
+    auto a = makeRetiree(), b = makeRetiree(), c = makeRetiree();
+    std::vector<std::function<void()>> accepted;
+    const webview_driver::detail::PostFn accept = [&accepted] (std::function<void()> f) { accepted.push_back (std::move (f)); return true; };
+    std::promise<void> inPost, resume;
+    auto posting = inPost.get_future();
+    auto resumed = resume.get_future().share();
+    const webview_driver::detail::PostFn refuseLate = [&inPost, resumed] (std::function<void()> f)
+    {
+        inPost.set_value();
+        resumed.wait();
+        f = nullptr;
+        return false;
+    };
+    std::thread worker ([&] { webview_driver::detail::retireEvaluator (std::move (a->fn), "not completed: evaluator replaced", refuseLate); });
+    posting.wait();
+    webview_driver::detail::releaseRetiredEvaluators(); // the message thread releases A meanwhile
+    retireOnWorker (std::move (b->fn), accept);          // and B's post is accepted
+    REQUIRE (accepted.size() == 1);
+    resume.set_value(); // A's post comes back refused
+    worker.join();
+
+    retireOnWorker (std::move (c->fn), accept);
+    CHECK (accepted.size() == 1); // C joined B's post, still in flight
+    accepted[0]();
+    for (auto* r : { a.get(), b.get(), c.get() })
+    {
+        CHECK (r->settledOn == std::this_thread::get_id());
+        CHECK (r->destroyedOn == std::this_thread::get_id());
+    }
 }
 
 namespace
