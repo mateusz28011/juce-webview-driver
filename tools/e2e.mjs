@@ -614,10 +614,26 @@ export const PAGE_HELPERS = `(() => {
       // With pos, only that point has to be visible, and it is that point that
       // is scrolled into view: revealing the whole element can leave the point
       // clipped (a row wider than its scrollport) or move it away.
+      // With pos: is the point hidden in one geometry (through: see clippers)?
+      // A point outside the box is never hit (see hitAt): no scroll helps.
+      var hiddenIn = function (through) {
+        var r = el.getBoundingClientRect();
+        return pos.x >= 0 && pos.y >= 0 && pos.x < r.width && pos.y < r.height
+          && !shows(el, visibleRect(el, through), r.left + pos.x, r.top + pos.y, through);
+      };
+      if (pos) {
+        // Each geometry on its own: under a dialog only assumed to be top
+        // layer (see unproven), the point may be shown taken for top layer and
+        // hidden where a modeless one is drawn, or the other way round.
+        var unprovenTop = !!clippers(el).unproven;
+        var hidden = hiddenIn(false);
+        if (!hidden && !(unprovenTop && hiddenIn(true))) return false;
+        if (hidden) revealPoint(el, pos);
+        if (unprovenTop && !hitAt(el, pos) && hiddenIn(true)) revealPoint(el, pos, true);
+        return true;
+      }
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);
-        // A point outside the box is never hit (see hitAt): no scroll helps.
-        if (pos) return pos.x >= 0 && pos.y >= 0 && pos.x < r.width && pos.y < r.height && !showsAny(el, r.left + pos.x, r.top + pos.y);
         if (v.l > r.left + 0.5 || v.t > r.top + 0.5 || v.r < r.left + r.width - 0.5 || v.b < r.top + r.height - 0.5) return true;
         // visibleRect bounds a rotated or skewed scrollport by its bounding rect:
         // the box is unclipped only if its corners (as drawn, half a pixel in)
@@ -635,13 +651,6 @@ export const PAGE_HELPERS = `(() => {
         return false;
       };
       if (!clipped()) return false;
-      if (pos) {
-        revealPoint(el, pos);
-        // Still hidden under a dialog only assumed to be top layer: scroll as
-        // for a modeless one, drawn where its ancestors put it.
-        if (clipped() && clippers(el).unproven) revealPoint(el, pos, true);
-        return true;
-      }
       if (typeof el.scrollIntoView !== 'function') return false;
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       if (!clipped() && hitAt(el, pos)) return true;
