@@ -805,6 +805,8 @@ private:
     }
 };
 
+inline void registerRetiredEvaluatorsDrain(); // below, with what it registers
+
 /** Wraps a WebView2-style evaluator (top-level undefined, a throw and a script that
     does not parse all arrive as a null result) so that an expression script reports
     undefined as var::undefined(). Every code path runs the code at most once, and
@@ -816,13 +818,16 @@ private:
     it at once with no deadline. When the evaluator is replaced or the bridge stops,
     the bridge retires it on its own thread (late answers dispatch nothing from then
     on) and cancels it on the message thread. Dropping it without cancel() fails
-    what it still owes. Call it on the message thread. `nonce` makes each request's
-    tags unguessable and `schedule` arms the deadline; tests pass their own. */
+    what it still owes. Call it on the message thread: it also registers, there,
+    what releases retired evaluators at JUCE's shutdown (RetiredEvaluatorsDrain).
+    `nonce` makes each request's tags unguessable and `schedule` arms the
+    deadline; tests pass their own. */
 inline WebViewDriver::EvalFn keepUndefined (WebViewDriver::EvalFn evaluate,
                                             std::function<juce::String()> nonce = [] { return juce::Uuid().toString(); },
                                             ScheduleFn schedule = [] (int ms, std::function<void()> f)
                                             { juce::Timer::callAfterDelay (ms, std::move (f)); })
 {
+    registerRetiredEvaluatorsDrain();
     auto q      = std::make_shared<KeepUndefinedQueue>();
     q->run      = std::move (evaluate);
     q->schedule = std::move (schedule);
@@ -841,28 +846,22 @@ struct RetiredEvaluatorsDrain;
 
 /** Retired evaluators waiting for the message thread, which settles what they
     owe and destroys them (releaseRetiredEvaluators): a release it runs, the next
-    retirement there, or JUCE's own shutdown (DeletedAtShutdown, on the message
-    thread, before the leak detector runs). */
+    retirement there, or JUCE's own shutdown (the RetiredEvaluatorsDrain that
+    keepUndefined() registered, deleted on the message thread before the leak
+    detector runs). Never destroyed, so neither the drain nor a late retirement
+    can reach it after static destruction; anything still held then has no
+    message thread left to be settled on and is left as it is. */
 struct RetiredEvaluators
 {
     std::mutex mutex;
     std::vector<WebViewDriver::EvalFn> held;   // each queue at most once
     bool releasePosted = false;                // a posted release has not run yet
-    RetiredEvaluatorsDrain* drainAtShutdown = nullptr;
+    RetiredEvaluatorsDrain* drainAtShutdown = nullptr; // set and cleared on the message thread only
 
     static RetiredEvaluators& get()
     {
-        static RetiredEvaluators r;
-        return r;
-    }
-
-    // Static destruction, after JUCE's shutdown has drained the list: nothing is
-    // held then. Anything still here has no message thread left to be settled
-    // on, so it is left as it is rather than destroyed on this thread.
-    ~RetiredEvaluators()
-    {
-        if (! held.empty())
-            new std::vector<WebViewDriver::EvalFn> (std::move (held));
+        static auto* r = new RetiredEvaluators();
+        return *r;
     }
 };
 
@@ -898,6 +897,22 @@ struct RetiredEvaluatorsDrain : juce::DeletedAtShutdown
     }
 };
 
+/** Message thread only: registers the drain if a MessageManager exists and none
+    is registered. Never off the message thread, where constructing a
+    DeletedAtShutdown would race JUCE's shutdown (deleteAll() clears its list
+    without the lock while the MessageManager still exists) and could be dropped
+    undeleted. Every evaluator that can be held comes from keepUndefined(),
+    which calls this, so one is registered before any can be held. */
+inline void registerRetiredEvaluatorsDrain()
+{
+    if (! juce::MessageManager::existsAndIsCurrentThread())
+        return;
+    auto& r = RetiredEvaluators::get();
+    std::lock_guard<std::mutex> lk (r.mutex);
+    if (r.drainAtShutdown == nullptr)
+        r.drainAtShutdown = new RetiredEvaluatorsDrain();
+}
+
 /** An evaluator that was replaced or stopped: keepUndefined()'s is retired before
     this returns, on any thread, so a late answer dispatches nothing (no eval_big
     chunk read or cleanup through it) and no request reaches its WebView. It is
@@ -909,7 +924,11 @@ struct RetiredEvaluatorsDrain : juce::DeletedAtShutdown
     thread (the bridge's stop() there) or at JUCE's shutdown, never settled or
     destroyed on another thread, where an eval_big cleanup it owes would reach
     the replacement WebView. An evaluator is held once however often it is
-    retired. Any other evaluator is let go of here, as before. */
+    retired; a retirement of one already held drops its own copy under the lock,
+    while the held copy keeps the queue alive, so a worker never holds its last
+    reference. No DeletedAtShutdown is constructed here: keepUndefined() has
+    registered the drain on the message thread. Any other evaluator is let go of
+    here, as before. */
 inline void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why, const PostFn& post = postToMessageThread)
 {
     auto* k = old != nullptr ? old.target<KeepUndefined>() : nullptr;
@@ -927,10 +946,10 @@ inline void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why,
         };
         if (std::none_of (r.held.begin(), r.held.end(), same))
             r.held.push_back (std::move (old));
+        else
+            old = nullptr; // held already: that copy keeps the queue alive, so it is not destroyed here
         if (! onMessageThread)
         {
-            if (r.drainAtShutdown == nullptr && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
-                r.drainAtShutdown = new RetiredEvaluatorsDrain();
             postNow = ! r.releasePosted;
             r.releasePosted = true;
         }
