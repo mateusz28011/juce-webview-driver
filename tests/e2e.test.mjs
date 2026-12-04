@@ -2071,6 +2071,9 @@ test('fetchResource page code, run against a stub fetch: text, json, bytes and a
 // readBig carries ONE absolute deadline. The page's replies come back at once
 // here, but each one moves the client's clock (Date.now) forward, so a budget is
 // used up by successive replies without any request timing out on its own.
+// Each request also arms a real timer for what is left of the budget, so the
+// budget and the skew are seconds: what is left for a request is never so
+// short that a slow runner times it out before the mock's reply arrives.
 async function withSkewedClock(fn) {
   // Frozen apart from the skew: real elapsed time on a slow runner must not use up the budget.
   const realNow = Date.now;
@@ -2088,16 +2091,16 @@ test('readBig (chunk fallback): successive chunks that use up the budget reject;
       if (code.includes('window.__wvd =')) return 'ok';
       if (code.includes('__wvd.bufInit(')) { seen.init = code; return value.length; }
       const m = code.match(/__wvd\.bufAt\("[^"]+", (\d+), (\d+)\)/);
-      if (m) { seen.at++; clock.skew += 4; return value.slice(+m[1], +m[1] + +m[2]); }
+      if (m) { seen.at++; clock.skew += 4000; return value.slice(+m[1], +m[1] + +m[2]); }
       if (code.includes('__wvd.bufFree(')) { seen.free++; return 1; }
       return 'ok';
     };
     const { server, port } = await startMock({ onEval, hello: { ops: DEFAULT_OPS.filter((o) => o !== 'eval_big') } });
     try {
       const page = await openPage(port);
-      await assert.rejects(() => page.readBig('window.big', { chunk: 2, timeoutMs: 10 }), /timeout/);
-      assert.equal(seen.at, 3, 'no chunk is requested once the 10 ms are spent (3 x 4 ms)');
-      assert.match(seen.init, /\n\), 10000\)/, 'the buffer gets a lease, so a disconnected client cannot pin it');
+      await assert.rejects(() => page.readBig('window.big', { chunk: 2, timeoutMs: 10000 }), /timeout/);
+      assert.equal(seen.at, 3, 'no chunk is requested once the 10 s are spent (3 x 4 s)');
+      assert.match(seen.init, /\n\), 15000\)/, 'the buffer gets a lease (the budget plus a margin), so a disconnected client cannot pin it');
       assert.ok(await until(() => seen.free === 1), 'the buffer is freed anyway');
     } finally { server.close(); }
   });
@@ -2107,14 +2110,14 @@ test('readBig (eval_big): a re-injection that uses up the budget rejects without
   await withSkewedClock(async (clock) => {
     let injections = 0, bigs = 0;
     const onEval = (code) => {
-      if (code.includes('window.__wvd =') && ++injections > 1) clock.skew += 20;
+      if (code.includes('window.__wvd =') && ++injections > 1) clock.skew += 20000;
       return 'ok';
     };
     const onEvalBig = () => { bigs++; return '__wvd_helpers_missing__'; };
     const { server, port } = await startMock({ onEval, onEvalBig });
     try {
       const page = await openPage(port);
-      await assert.rejects(() => page.readBig('window.big', { timeoutMs: 10 }), /timeout/);
+      await assert.rejects(() => page.readBig('window.big', { timeoutMs: 10000 }), /timeout/);
       assert.equal(bigs, 1);
     } finally { server.close(); }
   });
