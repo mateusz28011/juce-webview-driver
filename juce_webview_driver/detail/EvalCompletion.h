@@ -937,6 +937,8 @@ struct RetiredEvaluatorsAtUnload
             releaseRetiredEvaluators();
     }
 };
+// Referenced where evaluators are held (retireEvaluator): MSVC leaves out an
+// inline variable nothing references, and its destructor with it.
 inline RetiredEvaluatorsAtUnload retiredEvaluatorsAtUnload;
 
 /** How many posts one retirement makes when JUCE refuses them while other
@@ -979,6 +981,7 @@ inline void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why,
     std::uint64_t claim = 0; // the post this retirement makes, if any
     if (k != nullptr)
     {
+        static_cast<void> (&retiredEvaluatorsAtUnload); // keeps the unload release in the binary
         k->retire (why);
         auto& r = RetiredEvaluators::get();
         std::lock_guard<std::mutex> lk (r.mutex);
