@@ -225,9 +225,19 @@ public:
     {
         bridge->stop();
         browser.reset();
+       #if JUCE_WINDOWS
+        // WebView2 closes its controller and browser process through posted
+        // messages: let them run before the next page creates its own.
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
+       #endif
         holder.removeFromDesktop();
         juce::Desktop::getInstance().removeFocusChangeListener (this);
         discovery.deleteFile();
+       #if JUCE_WINDOWS
+        // Best effort: a browser process still shutting down may hold files in
+        // it, and a folder left in the temp directory harms no later page.
+        userDataFolder.deleteRecursively();
+       #endif
     }
 
     /** Empty when the page is ready and the client is authenticated; else why not. */
@@ -404,13 +414,19 @@ private:
        #if JUCE_WINDOWS
         o = o.withBackend (juce::WebBrowserComponent::Options::Backend::webview2)
              .withWinWebView2Options (juce::WebBrowserComponent::Options::WinWebView2{}
-                 .withUserDataFolder (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("wvd_hosted_webview2")));
+                 .withUserDataFolder (userDataFolder));
        #endif
         return o;
     }
 
     juce::Component holder;
     Files files;
+   #if JUCE_WINDOWS
+    // Each page's own: a WebView2 environment created while the previous
+    // page's browser process still holds a shared folder may never finish.
+    juce::File userDataFolder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                    .getNonexistentChildFile ("wvd_hosted_webview2_" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()), "", false);
+   #endif
     std::shared_ptr<WebViewDriver> bridge;
     std::unique_ptr<FixtureBrowser> browser;
     juce::File discovery;
