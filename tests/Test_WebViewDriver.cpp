@@ -1142,6 +1142,54 @@ TEST_CASE ("A worker retirement never registers the shutdown drain",
     webview_driver::detail::retireEvaluator (std::move (b->fn), "not completed: evaluator replaced");
 }
 
+// A drain registered anew (JUCE started again: keepUndefined() on the message
+// thread finds none) releases what is held at once, there. A worker whose post
+// is refused meanwhile, with another retirement joined to it, then finds
+// nothing left to post for: nothing is held and no post is in flight.
+TEST_CASE ("A drain registered anew releases what is held, also while a refused post races it",
+           "[webview_driver][eval_completion]")
+{
+    auto a = makeRetiree(), b = makeRetiree();
+    delete registeredDrain(); // what JUCE's shutdown leaves: no drain
+
+    std::promise<void> inPost, resume;
+    auto posting = inPost.get_future();
+    auto resumed = resume.get_future().share();
+    int calls = 0;
+    const webview_driver::detail::PostFn refuseLate = [&calls, &inPost, resumed] (std::function<void()> f)
+    {
+        if (++calls == 1)
+        {
+            inPost.set_value();
+            resumed.wait();
+        }
+        f = nullptr;
+        return false;
+    };
+    std::thread worker ([&] { webview_driver::detail::retireEvaluator (std::move (a->fn), "not completed: evaluator replaced", refuseLate); });
+    posting.wait();
+    retireOnWorker (std::move (b->fn), refuseLate); // joins A's post
+    CHECK (a->settledOn == std::thread::id());
+
+    auto c = makeRetiree(); // keepUndefined on the message thread: a new drain, which releases A and B here
+    for (auto* r : { a.get(), b.get() })
+    {
+        CHECK (r->settledOn == std::this_thread::get_id());
+        CHECK (r->destroyedOn == std::this_thread::get_id());
+        CHECK (r->error == "not completed: evaluator replaced");
+    }
+    resume.set_value(); // A's post comes back refused
+    worker.join();
+    CHECK (calls == 1); // nothing left to post for
+    {
+        auto& r = webview_driver::detail::RetiredEvaluators::get();
+        std::lock_guard<std::mutex> lk (r.mutex);
+        CHECK (r.held.empty());
+        CHECK_FALSE (r.releasePosted);
+    }
+    webview_driver::detail::retireEvaluator (std::move (c->fn), "not completed: evaluator replaced");
+}
+
 // The eval_big cleanup that goes to the bridge's current evaluator is sent
 // again when that evaluator is retired before it completes it (connect() once
 // more): the evaluator set then gets it.

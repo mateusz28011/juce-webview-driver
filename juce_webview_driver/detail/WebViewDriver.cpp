@@ -1347,7 +1347,9 @@ struct WebViewDriver::Impl : public std::enable_shared_from_this<WebViewDriver::
     // before it answered), the one set since gets it; any other answer is ignored.
     void evalOnCurrent (const juce::String& script)
     {
-        if (! running.load())
+        // Never off the message thread: an evaluator's callback that arrives
+        // elsewhere must not reach the current evaluator and its WebView there.
+        if (! running.load() || ! detail::onMessageThread())
             return;
         EvalFn fn;
         std::uint64_t generation = 0;

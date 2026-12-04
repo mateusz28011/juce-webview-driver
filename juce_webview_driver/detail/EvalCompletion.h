@@ -845,16 +845,27 @@ inline bool postToMessageThread (std::function<void()> f)
 
 struct RetiredEvaluatorsDrain;
 
-/** Retired evaluators waiting for the message thread, which settles what they
-    owe and destroys them (releaseRetiredEvaluators): a release it runs, the next
-    retirement there, or JUCE's own shutdown (the RetiredEvaluatorsDrain that
-    keepUndefined() registered, deleted on the message thread before the leak
-    detector runs). Once JUCE has shut down there is no MessageManager and so
-    no WebView: a retirement then releases at once, on its own thread, and what
-    a lost post left held is released when the binary unloads
-    (RetiredEvaluatorsAtUnload). Never destroyed, so neither the drain, a late
-    retirement nor the unload can reach it after its destruction; it is one
-    small block per load of the binary. */
+/** True on the message thread of a running JUCE; one read of the instance. */
+inline bool onMessageThread()
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    return mm != nullptr && mm->isThisTheMessageThread();
+}
+
+/** Retired evaluators waiting for the message thread, the only thread that
+    settles what they owe and destroys them (releaseRetiredEvaluators): a
+    release it runs, the next retirement there, a keepUndefined() there that
+    registers the drain anew (JUCE started again), or JUCE's own shutdown (the
+    RetiredEvaluatorsDrain, deleted on the message thread before the leak
+    detector runs). Settling anywhere else is unsafe: it races the queue's
+    message-thread state, an eval_big cleanup it owes would reach the bridge's
+    current evaluator (a WebView may outlive JUCE's shutdown), and at static
+    destruction or a DLL unload it would run callbacks and JUCE code under the
+    loader lock or after JUCE's statics are gone. So what is retired when no
+    message thread will run again (after JUCE's shutdown, or a release lost
+    while JUCE shut down) stays held: a deliberate leak, per load of the
+    binary, until JUCE runs again in it. Never destroyed, so neither the drain
+    nor a late retirement can reach it after its destruction. */
 struct RetiredEvaluators
 {
     std::mutex mutex;
@@ -908,46 +919,23 @@ struct RetiredEvaluatorsDrain : juce::DeletedAtShutdown
     DeletedAtShutdown would race JUCE's shutdown (deleteAll() clears its list
     without the lock while the MessageManager still exists) and could be dropped
     undeleted. Every evaluator that can be held comes from keepUndefined(),
-    which calls this, so one is registered before any can be held. */
+    which calls this, so one is registered before any can be held. A new one
+    means this is the first, or JUCE shut down since the last: what that left
+    held (a release lost during the shutdown, a retirement after it) is
+    released here, on the message thread, which also ends a post from before
+    the shutdown that will never run. */
 inline void registerRetiredEvaluatorsDrain()
 {
-    if (! juce::MessageManager::existsAndIsCurrentThread())
+    if (! onMessageThread())
         return;
-    auto& r = RetiredEvaluators::get();
-    std::lock_guard<std::mutex> lk (r.mutex);
-    if (r.drainAtShutdown == nullptr)
     {
+        auto& r = RetiredEvaluators::get();
+        std::lock_guard<std::mutex> lk (r.mutex);
+        if (r.drainAtShutdown != nullptr)
+            return;
         r.drainAtShutdown = new RetiredEvaluatorsDrain();
-        // None registered: the first here, or JUCE shut down since the last.
-        // A release posted before that shutdown never runs, so it no longer
-        // counts as in flight (at worst a post is made twice).
-        r.releasePosted = false;
     }
-}
-
-/** At static destruction (the process exiting, or a plugin binary unloading),
-    with no MessageManager left: releases what is still held, which a release
-    posted while JUCE shut down (after the drain ran) left there. With a
-    MessageManager still present, nothing is touched. */
-struct RetiredEvaluatorsAtUnload
-{
-    ~RetiredEvaluatorsAtUnload()
-    {
-        if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
-            releaseRetiredEvaluators();
-    }
-};
-
-/** Arms RetiredEvaluatorsAtUnload, once: a function-local static, whose
-    destructor every compiler registers when it is first reached (an inline
-    variable's is not run by MSVC). retireEvaluator() calls it before it holds
-    anything, so it is destroyed before anything constructed earlier, such as a
-    ScopedJuceInitialiser_GUI with static storage duration (then a
-    MessageManager still exists and it touches nothing). */
-inline void releaseRetiredEvaluatorsAtUnload()
-{
-    static RetiredEvaluatorsAtUnload atUnload;
-    static_cast<void> (atUnload);
+    releaseRetiredEvaluators();
 }
 
 /** How many posts one retirement makes when JUCE refuses them while other
@@ -963,34 +951,35 @@ constexpr int kMaxReleasePosts = 3;
     none, and the others join it. If JUCE refuses it (a quit is under way), the
     retirement that made it posts again when another joined it meanwhile (at most
     kMaxReleasePosts posts), and otherwise leaves it to the next retirement; a
-    refusal that comes back after a newer post was made leaves that post in
-    place. What is held is released by the next retirement on the message thread
-    (the bridge's stop() there) or at JUCE's shutdown, never settled or destroyed
-    on another thread while a MessageManager exists, where an eval_big cleanup it
-    owes would reach the replacement WebView. With none (JUCE has shut down, as
-    for a bridge with static storage duration or one that outlives its
-    ScopedJuceInitialiser_GUI), there is no WebView and no message thread to wait
-    for: it is released here, with whatever else is held. An evaluator is held
-    once however often it is retired; a retirement of one already held drops its
-    own copy under the lock, while the held copy keeps the queue alive, so a
-    worker never holds its last reference. No DeletedAtShutdown is constructed
-    here: keepUndefined() has registered the drain on the message thread. Any
-    other evaluator is let go of here, as before.
+    refusal that comes back after a newer post was made, or after the message
+    thread released what was held, leaves things as they are.
 
-    Not covered (each needs JUCE's shutdown to call into this module): an
-    evaluator held while a MessageManager still exists during static
-    destruction (the drain gone, a post lost) stays held when the binary
-    unloads; and keepUndefined() called from a DeletedAtShutdown destructor,
-    during JUCE's shutdown, registers a drain that JUCE never deletes. */
+    Guaranteed: a retired evaluator is settled and destroyed on the message
+    thread only, never on the retiring thread or any other (see
+    RetiredEvaluators for why), and while JUCE runs, what is held is released
+    by the next retirement on the message thread (the bridge's stop() there), a
+    posted release, or JUCE's shutdown. Left held, deliberately: what is
+    retired when no message thread will run again (after JUCE's shutdown, as
+    for a bridge with static storage duration or one that outlives its
+    ScopedJuceInitialiser_GUI, or a release lost while JUCE shut down); it is
+    released if JUCE starts again in this binary (keepUndefined() there), else
+    it stays until the process ends. Also not covered: keepUndefined() called
+    from a DeletedAtShutdown destructor, during JUCE's shutdown, registers a
+    drain that JUCE never deletes.
+
+    An evaluator is held once however often it is retired; a retirement of one
+    already held drops its own copy under the lock, while the held copy keeps
+    the queue alive, so a worker never holds its last reference. No
+    DeletedAtShutdown is constructed here: keepUndefined() has registered the
+    drain on the message thread. Any other evaluator is let go of here, as
+    before. */
 inline void retireEvaluator (WebViewDriver::EvalFn old, const juce::String& why, const PostFn& post = postToMessageThread)
 {
     auto* k = old != nullptr ? old.target<KeepUndefined>() : nullptr;
-    const bool releaseHere = juce::MessageManager::getInstanceWithoutCreating() == nullptr
-                          || juce::MessageManager::existsAndIsCurrentThread();
+    const bool releaseHere = onMessageThread();
     std::uint64_t claim = 0; // the post this retirement makes, if any
     if (k != nullptr)
     {
-        releaseRetiredEvaluatorsAtUnload();
         k->retire (why);
         auto& r = RetiredEvaluators::get();
         std::lock_guard<std::mutex> lk (r.mutex);

@@ -4,13 +4,15 @@
 
     webview_driver_shutdown_tests: retired evaluators across JUCE's shutdown,
     in one process, as a plugin binary sees them. JUCE is initialised and shut
-    down three times (a host loading the plugin again without unloading it);
-    an evaluator is retired after JUCE shut down (a bridge with static storage
-    duration, or one declared before its ScopedJuceInitialiser_GUI); a release
-    is posted while JUCE shuts down and never runs; and what is still held when
-    the binary unloads is released then. No Catch2: the last check runs during
-    static destruction, so every check prints a line, `FAILED` on failure, and
-    ctest matches the output (tests/CMakeLists.txt).
+    down three times (a host loading the plugin again without unloading it).
+    Between the runs an evaluator is retired with no message thread (a bridge
+    with static storage duration, or one declared before its
+    ScopedJuceInitialiser_GUI), and during a shutdown a release is posted that
+    never runs. Retired evaluators are settled and destroyed on the message
+    thread only: what no running JUCE can release stays held, and the next run
+    of JUCE releases it. No Catch2 (JUCE is initialised here, three times):
+    every check prints a line, `FAILED` on failure, and the process exits
+    non-zero then (RunShutdownTests.cmake checks both).
   ==============================================================================
 */
 
@@ -20,6 +22,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -29,6 +32,7 @@ namespace detail = webview_driver::detail;
 namespace
 {
 int failures = 0;
+std::thread::id messageThread; // the main thread: every ScopedJuceInitialiser_GUI below runs here
 
 void check (bool ok, const char* what)
 {
@@ -39,37 +43,34 @@ void check (bool ok, const char* what)
 }
 
 // A keepUndefined evaluator with one eval in flight that its WebView let go
-// of: only `fn` holds it. Leaked on purpose: the last one is released during
-// static destruction, and its callbacks write here.
+// of: only `fn` holds it. Where it was settled and destroyed is recorded.
 struct Retiree
 {
-    const char* name = "";
-    bool settled = false, destroyed = false;
+    std::thread::id settledOn, destroyedOn;
     juce::String error;
     WebViewDriver::EvalFn fn;
+
+    bool settled() const   { return settledOn != std::thread::id(); }
+    bool destroyed() const { return destroyedOn != std::thread::id(); }
+    bool releasedOnMessageThread() const
+    {
+        return settledOn == messageThread && destroyedOn == messageThread && error == "not completed: evaluator replaced";
+    }
 };
 
-Retiree* makeRetiree (const char* name, bool reportAtUnload = false)
+// Leaked on purpose: one is still held when the process ends.
+Retiree* makeRetiree()
 {
     struct Probe
     {
         Retiree* r = nullptr;
-        bool report = false;
-        ~Probe()
-        {
-            r->destroyed = true;
-            if (report && r->settled && r->error == "not completed: evaluator replaced")
-                std::printf ("%s settled and destroyed at unload\n", r->name);
-            std::fflush (stdout);
-        }
+        ~Probe() { r->destroyedOn = std::this_thread::get_id(); }
     };
     auto* r = new Retiree();
-    r->name = name;
     std::vector<WebViewDriver::EvalCallback> waiting;
     {
         auto probe = std::make_shared<Probe>();
         probe->r = r;
-        probe->report = reportAtUnload;
         r->fn = detail::keepUndefined (
             [probe, &waiting] (const juce::String&, WebViewDriver::EvalCallback cb) { waiting.push_back (std::move (cb)); },
             [] { return juce::String ("N"); },
@@ -77,7 +78,7 @@ Retiree* makeRetiree (const char* name, bool reportAtUnload = false)
     }
     r->fn.target<detail::KeepUndefined>()->asWritten ("stuck()", [r] (bool, juce::var, juce::String e)
     {
-        r->settled = true;
+        r->settledOn = std::this_thread::get_id();
         r->error = e;
     });
     waiting.clear(); // the WebView lets go of the request
@@ -112,50 +113,61 @@ struct RetiresDuringShutdown : juce::DeletedAtShutdown
 
 int main()
 {
+    messageThread = std::this_thread::get_id();
+
+    Retiree* refused = nullptr;
     Retiree* outlives = nullptr;
+    Retiree* outlivesOnWorker = nullptr;
     {
         juce::ScopedJuceInitialiser_GUI init;
-        auto* refused = makeRetiree ("refused");
-        outlives = makeRetiree ("outlives");
+        refused = makeRetiree();
+        outlives = makeRetiree();
+        outlivesOnWorker = makeRetiree();
         retireOnWorker (std::move (refused->fn), [] (std::function<void()> f) { f = nullptr; return false; });
-        check (! refused->settled, "an evaluator whose release JUCE refused is held");
+        check (! refused->settled() && ! refused->destroyed(), "an evaluator whose release JUCE refused is held, not settled on the worker");
     } // JUCE shuts down: the drain releases it
-    check (isHeld() == false, "JUCE's shutdown released what was held");
+    check (refused->releasedOnMessageThread(), "JUCE's shutdown released it on the message thread");
+    check (! isHeld(), "nothing is held after JUCE's shutdown");
 
-    // A bridge that outlives JUCE stops: no MessageManager, no WebView.
+    // A bridge that outlives JUCE stops, on the main thread and on a worker:
+    // no message thread will run, so nothing is settled or destroyed there.
     detail::retireEvaluator (std::move (outlives->fn), "not completed: evaluator replaced");
-    check (outlives->settled && outlives->error == "not completed: evaluator replaced",
-           "an evaluator retired after JUCE shut down is settled at once");
-    check (outlives->destroyed, "and destroyed at once");
+    retireOnWorker (std::move (outlivesOnWorker->fn), detail::postToMessageThread);
+    check (! outlives->settled() && ! outlives->destroyed(), "an evaluator retired after JUCE shut down is held, not settled");
+    check (! outlivesOnWorker->settled() && ! outlivesOnWorker->destroyed(), "also when retired on a worker");
+    check (isHeld(), "both are held");
 
     Retiree* lostAtShutdown = nullptr;
     {
         juce::ScopedJuceInitialiser_GUI init;
         auto* late = new RetiresDuringShutdown();
-        late->r = lostAtShutdown = makeRetiree ("lost"); // registers this run's drain, after `late`
-    } // `late` retires it after the drain ran, and the release is lost
-    check (! lostAtShutdown->settled && isHeld(), "a release lost at JUCE's shutdown leaves the evaluator held");
+        late->r = lostAtShutdown = makeRetiree(); // registers this run's drain, after `late`
+        check (outlives->releasedOnMessageThread() && outlivesOnWorker->releasedOnMessageThread(),
+               "JUCE running again releases what was held, on the message thread");
+    } // `late` retires `lostAtShutdown` after the drain ran, and the release is lost
+    check (! lostAtShutdown->settled() && ! lostAtShutdown->destroyed() && isHeld(),
+           "a release lost at JUCE's shutdown leaves the evaluator held, not settled");
 
-    Retiree* atUnload = nullptr;
+    Retiree* atExit = nullptr;
     {
         juce::ScopedJuceInitialiser_GUI init;
         auto* late = new RetiresDuringShutdown();
-        auto* next = makeRetiree ("next"); // JUCE again: this run's drain
-        late->r = atUnload = makeRetiree ("unload", true);
+        auto* next = makeRetiree(); // this run's drain: releases what the lost release left
+        check (lostAtShutdown->releasedOnMessageThread(), "JUCE running again releases what a lost release left held");
+        late->r = atExit = makeRetiree();
 
         // The release lost at the last shutdown no longer counts as in flight.
         std::vector<std::function<void()>> posted;
         retireOnWorker (std::move (next->fn), [&posted] (std::function<void()> f) { posted.push_back (std::move (f)); return true; });
-        check (posted.size() == 1, "after JUCE starts again, a worker retirement posts a release");
+        check (posted.size() == 1 && ! next->settled(), "a worker retirement posts a release and settles nothing");
         if (! posted.empty())
             posted[0](); // the message thread runs it
-        check (next->settled && lostAtShutdown->settled, "which releases what the lost release left held");
-    } // `late` retires `atUnload` after the drain ran, and the release is lost
-    check (! atUnload->settled && isHeld(), "a release lost at the last shutdown leaves the evaluator held at exit");
+        check (next->releasedOnMessageThread(), "which releases it on the message thread");
+    } // `late` retires `atExit` after the drain ran, and the release is lost
+    check (! atExit->settled() && ! atExit->destroyed() && isHeld(),
+           "what no running JUCE can release stays held at exit, not settled");
 
     std::printf ("%d failed\n", failures);
     std::fflush (stdout);
     return failures == 0 ? 0 : 1;
-    // Static destruction: RetiredEvaluatorsAtUnload releases `atUnload`, which prints
-    // "unload settled and destroyed at unload".
 }
