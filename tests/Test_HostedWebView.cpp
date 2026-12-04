@@ -1390,6 +1390,51 @@ TEST_CASE ("The teardown subreaper kills and reaps all a crashing or hanging wor
         CHECK_FALSE (processExists (sleeper));
     }
 }
+
+// A stop signal that reaches the subreaper before it starts its workload (here
+// one pending, blocked across exec, which the subreaper unblocks once its
+// handlers are in place) ends it with 125, and nothing is started.
+TEST_CASE ("A subreaper told to stop before it starts its workload starts nothing",
+           "[hosted][teardown]")
+{
+    const auto marker = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile ("wvd_subreaper_started_" + juce::String (juce::Random::getSystemRandom().nextInt (1 << 30)));
+    marker.deleteFile();
+    auto self = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName().toStdString();
+    const std::string script = "echo started > '" + marker.getFullPathName().toStdString() + "'";
+
+    // Nothing that allocates after fork.
+    std::vector<char*> argv { self.data(), const_cast<char*> ("--wvd-subreaper"), const_cast<char*> ("60000"), const_cast<char*> ("--exec"),
+                              const_cast<char*> ("/bin/sh"), const_cast<char*> ("-c"), const_cast<char*> (script.c_str()), nullptr };
+    const auto subreaper = fork();
+    REQUIRE (subreaper >= 0);
+    if (subreaper == 0)
+    {
+        sigset_t term;
+        sigemptyset (&term);
+        sigaddset (&term, SIGTERM);
+        sigprocmask (SIG_BLOCK, &term, nullptr);
+        raise (SIGTERM); // pending until the subreaper unblocks it
+        execv (argv[0], argv.data());
+        _exit (127);
+    }
+
+    int status = 0;
+    const auto until = juce::Time::getMillisecondCounter() + 30000u;
+    pid_t done = 0;
+    while ((done = waitpid (subreaper, &status, WNOHANG)) == 0 && juce::Time::getMillisecondCounter() < until)
+        juce::Thread::sleep (20);
+    if (done != subreaper)
+    {
+        kill (subreaper, SIGKILL);
+        waitpid (subreaper, &status, 0);
+    }
+    REQUIRE (done == subreaper);
+    CHECK (WIFEXITED (status));
+    CHECK (WEXITSTATUS (status) == 125);
+    CHECK_FALSE (marker.exists()); // the workload never ran
+    marker.deleteFile();
+}
 #endif
 
 #if JUCE_BSD
