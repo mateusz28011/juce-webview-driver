@@ -291,7 +291,9 @@ export const PAGE_HELPERS = `(() => {
   // getBoxQuads gives it directly where a browser has it; else the linear part
   // is composed from p's and its ancestors' computed transforms, scaled to match
   // the bounding rect (page zoom), and the offset solved from that rect.
-  var frameOf = function (p, pr, w, h) {
+  // through: compose past an open dialog only assumed to be top layer (see
+  // clippers), whose ancestors' transforms then apply to it.
+  var frameOf = function (p, pr, w, h, through) {
     if (typeof p.getBoxQuads === 'function') {
       try {
         var q = p.getBoxQuads({ box: 'border' })[0];
@@ -310,7 +312,7 @@ export const PAGE_HELPERS = `(() => {
     for (var n = p; n && n.nodeType !== 9; n = flatParent(n)) {
       var cs = null; try { cs = getComputedStyle(n); } catch (e) {}
       if (cs && transformable(n, cs)) L = mul(ownLinear(cs), L);
-      if (topLayer(n)) break;
+      if (topLayer(n) && !(through && unproven(n))) break;
     }
     var span = function (m) {
       var xs = [0, m[0] * w, m[2] * h, m[0] * w + m[2] * h], ys = [0, m[1] * w, m[3] * h, m[1] * w + m[3] * h];
@@ -325,8 +327,8 @@ export const PAGE_HELPERS = `(() => {
   // The box an overflow container clips to: its scrollport (padding box minus
   // scrollbars) in its own border-box coordinates, with the frame that maps
   // them to the viewport (see frameOf), so a mirrored, rotated or skewed
-  // container clips on the side it is drawn on.
-  var scrollport = function (p) {
+  // container clips on the side it is drawn on. through: see frameOf.
+  var scrollport = function (p, through) {
     var pr = p.getBoundingClientRect();
     // Only an HTML element has a scrollport. A non-HTML clipper (an <svg> with
     // display:block gets overflow:hidden from the UA sheet) has no offset box
@@ -335,7 +337,7 @@ export const PAGE_HELPERS = `(() => {
         || typeof p.offsetWidth !== 'number' || typeof p.offsetHeight !== 'number')
       return { m: [1, 0, 0, 1, 0, 0], box: { l: pr.left, t: pr.top, r: pr.left + pr.width, b: pr.top + pr.height } };
     var l = p.clientLeft || 0, t = p.clientTop || 0;
-    return { m: frameOf(p, pr, p.offsetWidth, p.offsetHeight), box: { l: l, t: t, r: l + p.clientWidth, b: t + p.clientHeight } };
+    return { m: frameOf(p, pr, p.offsetWidth, p.offsetHeight, through), box: { l: l, t: t, r: l + p.clientWidth, b: t + p.clientHeight } };
   };
   // A viewport point in a frame's local coordinates; null for a degenerate frame.
   var toLocal = function (m, x, y) {
@@ -347,7 +349,7 @@ export const PAGE_HELPERS = `(() => {
   // Is the viewport point inside every clipper's scrollport, on its clipped axes?
   var inClips = function (cl, x, y) {
     for (var i = 0; i < cl.length; i++) {
-      var sp = scrollport(cl[i].p), lp = toLocal(sp.m, x, y);
+      var sp = scrollport(cl[i].p, cl.through), lp = toLocal(sp.m, x, y);
       if (!lp) return false;
       if (cl[i].x && !(lp.x > sp.box.l - EPS && lp.x < sp.box.r + EPS)) return false;
       if (cl[i].y && !(lp.y > sp.box.t - EPS && lp.y < sp.box.b + EPS)) return false;
@@ -371,7 +373,7 @@ export const PAGE_HELPERS = `(() => {
       poly = out;
     };
     for (var i = 0; i < cl.length && poly.length; i++) {
-      var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
+      var sp = scrollport(cl[i].p, cl.through), m = sp.m, bx = sp.box;
       if (!toLocal(m, 0, 0)) return [];
       var lx = function (pt) { return toLocal(m, pt[0], pt[1]).x; }, ly = function (pt) { return toLocal(m, pt[0], pt[1]).y; };
       if (cl[i].x) { keep(function (pt) { return lx(pt) - bx.l; }); keep(function (pt) { return bx.r - lx(pt); }); }
@@ -389,8 +391,10 @@ export const PAGE_HELPERS = `(() => {
   // when the window scrolls, whatever its ancestors' transforms.
   // through: walk on past an open dialog only assumed to be top layer (see
   // unproven), as past any other box. out.unproven: the walk ended at one.
+  // out.through: through, which the scrollports of out then follow too.
   var clippers = function (el, through) {
     var de = document.documentElement, out = [];
+    out.through = !!through;
     var pos = getComputedStyle(el).position;
     var mode = pos === 'fixed' ? 'fixed' : pos === 'absolute' ? 'abs' : 'flow';
     var ends = function (n) {
@@ -450,7 +454,7 @@ export const PAGE_HELPERS = `(() => {
     if (vp.w && vp.h) { v.l = Math.max(v.l, 0); v.t = Math.max(v.t, 0); v.r = Math.min(v.r, vp.w); v.b = Math.min(v.b, vp.h); }
     var cl = clippers(el, through);
     for (var i = 0; i < cl.length; i++) {
-      var sp = scrollport(cl[i].p), m = sp.m, bx = sp.box;
+      var sp = scrollport(cl[i].p, cl.through), m = sp.m, bx = sp.box;
       var xs = [], ys = [], cs = [[bx.l, bx.t], [bx.r, bx.t], [bx.l, bx.b], [bx.r, bx.b]];
       for (var j = 0; j < 4; j++) { xs.push(m[0] * cs[j][0] + m[2] * cs[j][1] + m[4]); ys.push(m[1] * cs[j][0] + m[3] * cs[j][1] + m[5]); }
       var q = { l: Math.min.apply(null, xs), r: Math.max.apply(null, xs), t: Math.min.apply(null, ys), b: Math.max.apply(null, ys) };

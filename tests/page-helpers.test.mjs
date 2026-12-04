@@ -485,6 +485,29 @@ test('inside a top-layer dialog under a mirrored ancestor, the inner scroller cl
   assert.equal(W.stateAt(right).hit, false, 'under the scrollbar: the inner clip applies');
 });
 
+test('without :modal, the scroller inside a modeless dialog under a mirrored ancestor clips on the side it is drawn on', () => {
+  // A modeless dialog is drawn under the mirrored (scale: -1 1) clipping box,
+  // so its inner scroller's scrollport (its left half, a 50 px scrollbar on
+  // the right) shows on the right. The probes that take the dialog for an
+  // ordinary box must map the scrollport through the mirror too.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const outer = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: body, style: { overflowX: 'hidden', overflowY: 'hidden', scale: '-1 1' } });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: outer, open: true, matches: noModal, style: { position: 'absolute' } });
+  const inner = el({ rect: { x: 0, y: 0, w: 100, h: 100 }, parentNode: dialog, style: { overflowX: 'auto', overflowY: 'auto' },
+    offsetWidth: 100, offsetHeight: 100, clientLeft: 0, clientTop: 0, clientWidth: 50, clientHeight: 100 });
+  const shown = el({ tag: 'BUTTON', rect: { x: 70, y: 10, w: 20, h: 20 }, parentNode: inner });
+  dialog.contains = (o) => o === dialog || o === inner || o === shown;
+  inner.contains = (o) => o === inner || o === shown;
+  outer.contains = (o) => o === outer || dialog.contains(o);
+  const efp = (x, y) => (x >= 70 && x < 90 && y >= 10 && y < 30 ? shown : x < 100 && y < 100 ? inner : body);
+  const W = installHelpers({ body, elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  const hit = W.hitAt(shown);
+  assert.ok(hit, 'in the scrollport as drawn, through the mirror');
+  assert.equal(hit.top, shown);
+  assert.equal(W.stateAt(shown).hit, true);
+});
+
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
   const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
   const host = el({ tag: 'X-LIST', rect: { x: 0, y: 0, w: 400, h: 400 }, parentNode: body });
