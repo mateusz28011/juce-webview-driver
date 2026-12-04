@@ -489,17 +489,26 @@ export const PAGE_HELPERS = `(() => {
     if (typeof target.scrollBy === 'function') target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
     else { target.scrollLeft += dx; target.scrollTop += dy; }
   };
-  // through: see clippers.
+  // through: see clippers; then only an axis a user can scroll (overflow
+  // auto or scroll) is scrolled, and the window is left alone: a box that
+  // hides an open dialog's content (overflow hidden or clip) is not one a
+  // click may scroll on the mere assumption that the dialog is modeless.
+  // Returns whether a container was asked to scroll.
   var revealPoint = function (el, pos, through) {
     var at = function () { var r = el.getBoundingClientRect(); return { x: r.left + pos.x, y: r.top + pos.y }; };
-    var cl = clippers(el, through);
+    var cl = clippers(el, through), moved = false;
+    var scrollable = function (o) { return o === 'auto' || o === 'scroll'; };
     for (var i = 0; i < cl.length; i++) {
       var p = cl[i].p, sp = scrollport(p, cl.through), pt = at(), lp = toLocal(sp.m, pt.x, pt.y), b = sp.box;
       if (!lp) continue;
-      var dx = cl[i].x && (lp.x < b.l || lp.x >= b.r) ? lp.x - (b.l + b.r) / 2 : 0;
-      var dy = cl[i].y && (lp.y < b.t || lp.y >= b.b) ? lp.y - (b.t + b.b) / 2 : 0;
+      var cs = through ? getComputedStyle(p) : null;
+      var sx = cl[i].x && (!through || scrollable(cs.overflowX)), sy = cl[i].y && (!through || scrollable(cs.overflowY));
+      var dx = sx && (lp.x < b.l || lp.x >= b.r) ? lp.x - (b.l + b.r) / 2 : 0;
+      var dy = sy && (lp.y < b.t || lp.y >= b.b) ? lp.y - (b.t + b.b) / 2 : 0;
+      if (dx || dy) moved = true;
       scrollBy(p, dx, dy);
     }
+    if (through) return moved;
     var vp = viewportSize(), q = at();
     if (!vp.w || !vp.h || cl.fixed) return;
     var dwx = q.x < 0 || q.x >= vp.w ? q.x - vp.w / 2 : 0, dwy = q.y < 0 || q.y >= vp.h ? q.y - vp.h / 2 : 0;
@@ -625,12 +634,15 @@ export const PAGE_HELPERS = `(() => {
         // Each geometry on its own: under a dialog only assumed to be top
         // layer (see unproven), the point may be shown taken for top layer and
         // hidden where a modeless one is drawn, or the other way round.
+        // Taken for a modeless one, only a scroller a user can scroll is
+        // scrolled (see revealPoint): a box that hides the point stays as it
+        // is, as without a position, and the point is not clicked.
         var unprovenTop = !!clippers(el).unproven;
         var hidden = hiddenIn(false);
         if (!hidden && !(unprovenTop && hiddenIn(true))) return false;
         if (hidden) revealPoint(el, pos);
-        if (unprovenTop && !hitAt(el, pos) && hiddenIn(true)) revealPoint(el, pos, true);
-        return true;
+        var moved = unprovenTop && !hitAt(el, pos) && hiddenIn(true) && revealPoint(el, pos, true);
+        return hidden || !!moved;
       }
       var clipped = function () {
         var r = el.getBoundingClientRect(), v = visibleRect(el);

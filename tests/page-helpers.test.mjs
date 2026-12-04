@@ -615,6 +615,28 @@ test('without :modal, revealAt with a position scrolls an ancestor that clips a 
   assert.equal(hit.top, shown);
 });
 
+test('without :modal, revealAt with a position leaves a box that hides a modeless dialog\'s target as it is', () => {
+  // As the scroller above, but the ancestor is overflow:hidden: it hides the
+  // point where the modeless dialog is drawn. Without a position nothing is
+  // scrolled there, and with one neither: the target is not clicked.
+  const noModal = (sel) => { if (sel === ':modal' || sel === ':popover-open') throw new SyntaxError(sel); return false; };
+  const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
+  const scrolled = [];
+  const frame = el({ rect: { x: 0, y: 0, w: 60, h: 20 }, parentNode: body, style: { position: 'absolute', overflowX: 'hidden', overflowY: 'hidden', transform: 'translate(0, 0)' },
+    offsetWidth: 60, offsetHeight: 20, clientLeft: 0, clientTop: 0, clientWidth: 60, clientHeight: 20, scrollBy: (o) => scrolled.push(o) });
+  const dialog = el({ tag: 'DIALOG', rect: { x: 0, y: 0, w: 300, h: 40 }, parentNode: frame, open: true, matches: noModal, style: { position: 'absolute' } });
+  const target = el({ tag: 'DIV', rect: { x: 100, y: 5, w: 120, h: 30 }, parentNode: dialog });
+  dialog.contains = (o) => o === dialog || o === target;
+  frame.contains = (o) => o === frame || dialog.contains(o);
+  const efp = (x, y) => (x < 60 && y < 20 ? dialog : body);
+  const W = installHelpers({ body, elementFromPoint: efp, viewport: { w: 800, h: 600 } });
+  assert.equal(W.hitAt(target), null);
+  assert.equal(W.revealAt(target), false, 'without a position: nothing to scroll');
+  assert.equal(W.hitAt(target, { x: 5, y: 5 }), null);
+  assert.equal(W.revealAt(target, { x: 5, y: 5 }), false, 'with one: nothing scrolled either');
+  assert.deepEqual(scrolled, []);
+});
+
 test('clipping follows composed ancestry: a slotted row is clipped by a scroller inside the shadow root', () => {
   const body = el({ tag: 'BODY', rect: { x: 0, y: 0, w: 800, h: 600 } });
   const host = el({ tag: 'X-LIST', rect: { x: 0, y: 0, w: 400, h: 400 }, parentNode: body });
