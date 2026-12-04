@@ -18,7 +18,8 @@ commit comparisons are available from the linked GitHub Releases.
 - On Windows, an evaluator replaced or stopped on another thread while JUCE
   refuses to post to the message thread (a quit is under way) no longer
   completes its pending evals, or sends an `eval_big` cleanup to the WebView,
-  from that thread.
+  from that thread. They complete on the message thread, at the latest when
+  JUCE shuts down.
 - `connect({ instance })` with a record that has no token (a host started with
   `allowUnauthenticatedLoopback`) now authenticates as well, so a port since
   taken by a bridge that requires a token is reported as port reuse, not as a
