@@ -497,7 +497,7 @@ Files topLayerPage()
                               + pageGlobals + "</script></body></html>" } };
 }
 
-// An engine without :modal and :popover-open (they throw), with three dialogs;
+// An engine without :modal and :popover-open (they throw), with five dialogs;
 // every click records the id of each element it reaches (capture phase).
 // - #mless: modeless, in #frame (60x20, transformed, overflow hidden), its
 //   target (a div: show() focuses no button, so the frame does not scroll to
@@ -1068,6 +1068,22 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
         }
     }
    #endif
+}
+
+// A program that cannot be run is reported as not started, not as a child that
+// ran and failed (on Linux the subreaper's exec of it is what fails).
+TEST_CASE ("The hosted test runner reports a program it cannot run as not started", "[hosted][runner]")
+{
+    const auto missing = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                             .getNonexistentChildFile ("wvd_no_such_program", "");
+    const auto t0 = juce::Time::getMillisecondCounter();
+    const auto run = runChild ({ missing.getFullPathName() }, 5000);
+    const auto elapsed = juce::Time::getMillisecondCounter() - t0;
+
+    INFO ((int) elapsed << " ms");
+    CHECK_FALSE (run.started);
+    CHECK_FALSE (run.finished);
+    CHECK (elapsed < 5000); // it does not wait for the timeout
 }
 
 TEST_CASE ("The client clicks a small visible corner in a rotated scrollport, and reveals a clipped target by native scrolling",
