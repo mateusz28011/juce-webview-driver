@@ -234,6 +234,16 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
         }
         return Clock::now() >= deadline;
     };
+    // Once the whole output is read: a child that printed its start line and
+    // ended at once may have done so after the last check above.
+    auto recheckSignal = [&]
+    {
+        if (started && ! signalled && started (run.output))
+        {
+            signalled = true;
+            run.signalledAfterMs = (int) std::chrono::duration_cast<std::chrono::milliseconds> (Clock::now() - launched).count();
+        }
+    };
 
 #if defined (_WIN32)
     SECURITY_ATTRIBUTES inherit { sizeof (SECURITY_ATTRIBUTES), nullptr, TRUE };
@@ -310,6 +320,7 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
     }
 
     finishReading (out, reader, run);
+    recheckSignal();
     CloseHandle (readEnd);
     CloseHandle (pi.hProcess);
     CloseHandle (job);
@@ -455,6 +466,7 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
    #endif
 
     finishReading (out, reader, run);
+    recheckSignal();
     close (fds[0]);
 #endif
     return run;

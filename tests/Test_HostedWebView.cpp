@@ -1097,6 +1097,27 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
    #endif
 }
 
+// A child that prints its start line and ends at once still has its start
+// signal recorded: the output is checked again once it is all read.
+TEST_CASE ("The hosted test runner records the start signal of a child that prints it and ends at once", "[hosted][runner]")
+{
+   #if ! defined (WVD_NODE_EXECUTABLE)
+    FAIL ("node was not found at configure time: this case runs a Node child");
+   #else
+    const std::string node (WVD_NODE_EXECUTABLE);
+    const wvd_tests::StartSignal started = [] (const std::string& output) { return output.find ('\n') != std::string::npos; };
+    const auto run = wvd_tests::runChildTree ({ node, "-e", "process.stdout.write('started\\n')" }, 5000,
+                                              [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (5); },
+                                              started, 60000);
+    INFO ("output: " << run.output);
+    CHECK (run.started);
+    CHECK (run.finished);
+    CHECK (run.exitCode == 0);
+    CHECK (run.output == "started\n");
+    CHECK (run.signalledAfterMs >= 0);
+   #endif
+}
+
 // A program that cannot be run is reported as not started, not as a child that
 // ran and failed (on Linux the subreaper's exec of it is what fails).
 TEST_CASE ("The hosted test runner reports a program it cannot run as not started", "[hosted][runner]")
