@@ -195,11 +195,45 @@ struct Descendants
 
 ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, const std::function<void()>& idle)
 {
+    return runChildTree (args, timeoutMs, idle, nullptr, 0);
+}
+
+ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, const std::function<void()>& idle,
+                       const StartSignal& started, int startBudgetMs)
+{
     ChildRun run;
     if (args.empty())
         return run;
     auto wait = [&idle] { if (idle) idle(); else nap (5); };
     Output out;
+
+    // The run's deadline: timeoutMs from the launch, or with a start signal,
+    // startBudgetMs from the launch until the signal and timeoutMs from it.
+    Clock::time_point launched, deadline;
+    bool signalled = false;
+    auto launch = [&]
+    {
+        launched = Clock::now();
+        deadline = after (started ? startBudgetMs : timeoutMs);
+    };
+    auto expired = [&]
+    {
+        if (started && ! signalled)
+        {
+            std::string sofar;
+            {
+                std::lock_guard<std::mutex> lk (out.mutex);
+                sofar = out.text;
+            }
+            if (started (sofar))
+            {
+                signalled = true;
+                run.signalledAfterMs = (int) std::chrono::duration_cast<std::chrono::milliseconds> (Clock::now() - launched).count();
+                deadline = after (timeoutMs);
+            }
+        }
+        return Clock::now() >= deadline;
+    };
 
 #if defined (_WIN32)
     SECURITY_ATTRIBUTES inherit { sizeof (SECURITY_ATTRIBUTES), nullptr, TRUE };
@@ -239,6 +273,7 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
     }
     if (! AssignProcessToJobObject (job, pi.hProcess))
         TerminateProcess (pi.hProcess, 1);
+    launch();
     ResumeThread (pi.hThread);
     CloseHandle (pi.hThread);
 
@@ -256,9 +291,9 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
         }
     });
 
-    const auto deadline = after (timeoutMs);
-    while (! (run.finished = WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) && Clock::now() < deadline)
+    while (! (run.finished = WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) && ! expired())
         wait();
+    static_cast<void> (expired()); // a child that ended at once still records its start signal
 
     // The whole job, finished or not: nothing the child started outlives the run.
     TerminateJobObject (job, 1);
@@ -302,7 +337,8 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
     // process below it stays below it however its parent dies, and it kills them
     // all when the child ends or it is told to stop. Its own deadline comes
     // after this runner's.
-    std::vector<std::string> spawned { "/proc/self/exe", "--wvd-subreaper", std::to_string (timeoutMs + 60000), "--exec" };
+    std::vector<std::string> spawned { "/proc/self/exe", "--wvd-subreaper",
+                                       std::to_string (timeoutMs + (started ? startBudgetMs : 0) + 60000), "--exec" };
     spawned.insert (spawned.end(), args.begin(), args.end());
    #else
     const auto& spawned = args;
@@ -312,6 +348,7 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
         argv.push_back (const_cast<char*> (a.c_str()));
     argv.push_back (nullptr);
     pid_t pid = 0;
+    launch();
     run.started = posix_spawn (&pid, spawned[0].c_str(), &actions, &attrs, argv.data(), environ) == 0;
     posix_spawn_file_actions_destroy (&actions);
     posix_spawnattr_destroy (&attrs);
@@ -345,15 +382,15 @@ ChildRun runChildTree (const std::vector<std::string>& args, int timeoutMs, cons
    #if defined (__APPLE__)
     Descendants tree;
    #endif
-    const auto deadline = after (timeoutMs);
     bool childEnded = false;
-    while (! (childEnded = reaped()) && Clock::now() < deadline)
+    while (! (childEnded = reaped()) && ! expired())
     {
         wait();
        #if defined (__APPLE__)
         tree.track (pid);
        #endif
     }
+    static_cast<void> (expired()); // a child that ended at once still records its start signal
     const auto treeDeadline = after (2 * kChildKillWaitMs);
 
    #if defined (__linux__)

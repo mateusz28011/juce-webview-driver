@@ -1057,21 +1057,32 @@ TEST_CASE ("The hosted test runner kills a child's whole process tree at its tim
         INFO (c.code);
         const juce::TemporaryFile pidFile (".pid"); // unique: runs of this case may overlap
         const auto t0 = juce::Time::getMillisecondCounter();
-        // 5 s: a cold Node start on a hosted Windows runner can take over 2 s,
-        // and the child must have printed before it is killed.
-        const auto run = c.pidFile ? runChild ({ node, "-e", c.code, pidFile.getFile().getFullPathName() }, 5000)
-                                   : runChild ({ node, "-e", c.code }, 5000);
-        const auto elapsed = juce::Time::getMillisecondCounter() - t0;
+        // The 5 s timeout runs from the child's start signal (its line, or its
+        // pid file), which it has 60 s to give: a cold Node start on a hosted
+        // runner can take seconds, and that is not what is tested here.
+        const auto file = pidFile.getFile();
+        const wvd_tests::StartSignal started = [&c, file] (const std::string& output)
+        {
+            return c.pidFile ? file.loadFileAsString().getIntValue() > 0
+                             : output.find ('\n') != std::string::npos;
+        };
+        std::vector<std::string> args { node.toStdString(), "-e", c.code.toStdString() };
+        if (c.pidFile)
+            args.push_back (file.getFullPathName().toStdString());
+        const auto run = wvd_tests::runChildTree (args, 5000, [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (5); },
+                                                  started, 60000);
+        const auto elapsed = (int) (juce::Time::getMillisecondCounter() - t0);
         const auto output = juce::String::fromUTF8 (run.output.data(), (int) run.output.size());
 
-        INFO ("output: " << output << ", " << (int) elapsed << " ms");
+        INFO ("output: " << output << ", " << elapsed << " ms, start signal after " << run.signalledAfterMs << " ms");
         CHECK (run.started);
+        REQUIRE (run.signalledAfterMs >= 0); // it started within the budget
         CHECK (run.finished == c.finishes);
         if (c.finishes)
             CHECK (run.exitCode == 0);
         CHECK (run.terminated); // the child and everything it started have ended
         CHECK (run.collected);  // so the pipe reached EOF and the reader was joined
-        CHECK (elapsed < 18000);
+        CHECK (elapsed - run.signalledAfterMs < 18000); // from the start signal: the timeout, the kill and the drain
         if (! c.pidFile)
             CHECK (output.startsWith ("started"));
 
